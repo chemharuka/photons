@@ -5238,11 +5238,12 @@ public final class LoupeController: NSViewController, HeadroomSource {
 
     public func canvasContextMenu(for event: NSEvent) -> NSMenu? {
         _ = event
-        guard let session, session.mode == .loupe, session.anchorID != nil else { return nil }
-        let menu = NSMenu()
-        menu.autoenablesItems = false
-        AutoAdjustMenuBuilder.attach(to: menu, session: session, target: autoAdjustMenuTarget)
-        return menu
+        // 2026-11-28（用户口径）：「对着画布右键，不要出现『自动调整』，暂时不提供对画布右键的选项」。
+        // 整个画布右键菜单**暂时关掉**：`LoupeCanvasView.menu(for:)` 拿到 nil 会落到 `super`（同样是
+        // nil），所以右键在画布上什么都不弹。`autoAdjustMenuTarget` / `AutoAdjustMenuBuilder` 原样留着
+        // ——网格、胶片条、浏览器那三个面的右键菜单不经过这里，不受影响。
+        // 恢复时把下面这行换回：guard … → NSMenu → `AutoAdjustMenuBuilder.attach(to:session:target:)`。
+        return nil
     }
 
     /// The projection the crop layout is built from at the current camera.
