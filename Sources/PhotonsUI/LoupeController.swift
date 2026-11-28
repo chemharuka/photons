@@ -1823,7 +1823,13 @@ public final class LoupeController: NSViewController, HeadroomSource {
         // re-read on `.canvasBackdropDidChange` (`observeCanvasBackdrop`).
         container.layer?.backgroundColor = NSColor.canvasMatte.cgColor
         // 2026-11-27 — stand-in 被拿掉（真帧上屏 / 换图 / 换照片）时，那段 180 ms 的 own-bridge 立刻作废。
-        canvasView.onFirstFramePlaceholderHidden = { [weak self] in self?.stopStandInBridge() }
+        canvasView.onFirstFramePlaceholderHidden = { [weak self] in
+            guard let self else { return }
+            self.stopStandInBridge()
+            // 2026-11-28 — 真帧上屏（或换照片/离开放大器）：撤下「低清预览」这一行。
+            self.statusChip.showsLowResPreview = false
+            self.layoutStatusChip()
+        }
         canvasView.frame = container.bounds
         canvasView.autoresizingMask = [.width, .height]
         canvasView.controller = self
@@ -7321,6 +7327,10 @@ public final class LoupeController: NSViewController, HeadroomSource {
         firstFramePlaceholderPixelSize = pixels
         canvasView.showFirstFramePlaceholder(placeholder,
                                             contentRect: firstFramePlaceholderContentRect(imageSize: pixels))
+        // 2026-11-28（用户口径）：「全尺寸照片未加载时，要出『低清预览』的提示」——画布上此刻是 1920
+        // stand-in，状态条加一行说明；真帧上屏时由 `onFirstFramePlaceholderHidden` 撤下。
+        statusChip.showsLowResPreview = true
+        layoutStatusChip()
         presentation.show(.placeholder(ThumbFrame(photo: photo, pixelSize: pixels)), reason: "standin")
         firstFramePlaceholderMilliseconds = (CACurrentMediaTime() - startedAt) * 1000
     }
