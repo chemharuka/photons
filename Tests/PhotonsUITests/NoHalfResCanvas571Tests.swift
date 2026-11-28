@@ -14,7 +14,7 @@ import PhotonsCore
 ///      development lands.
 ///   3. A held 细节 slider requests **no** development; the settle after the hand stops does exactly
 ///      one full development, and the canvas keeps the previous full frame in between.
-///   4. A canvas-cache entry at 0.5 does not answer a 1.0 request (floor 1.0).
+///   4. A canvas-cache entry at 0.5 does not answer a 1.0 request.
 ///   5. A whole-picture frame still hits the ladder's own cache on the second request.
 @MainActor
 final class NoHalfResCanvas571Tests: XCTestCase {
@@ -150,14 +150,11 @@ final class NoHalfResCanvas571Tests: XCTestCase {
 
     // MARK: - 4. a coarser cache entry is not served
 
-    /// 571-A §7.3 — with `coarserRungFloor = 1.0` a 0.5 entry is rejected by the earlier decode-scale
-    /// check, so `missReasons[.coarserRung]` is unreachable here; the miss is named `.decodeScaleChanged`.
-    /// The `.coarserRung` branch and counter stay for 571-B to delete.
+    /// 571-A §7.3 — a 0.5 entry is rejected by the decode-scale check; the miss is named
+    /// `.decodeScaleChanged`.
     func testNoHalfRes571CoarseCacheEntryMisses() throws {
         guard let device = MTLCreateSystemDefaultDevice() else { throw XCTSkip("no Metal device") }
         let cache = CanvasFrameCache(device: device)
-        XCTAssertEqual(CanvasFrameCache.coarserRungFloor, 1.0,
-                       "571-A ships the floor at 1.0 (the shipped default is the gate)")
 
         let key = CanvasFrameCache.Key(
             photo: "nohalf571-cache", decodeInputs: "neutral", editDigest: "digest",
