@@ -470,10 +470,10 @@ func cmdRender(_ a: Args) throws {
     let nrActive = edits.contains {
         $0.effects.nonBayerLuminanceNR != 0 || $0.effects.nonBayerColorNR != 0
     }
-    // The reference frame of a comparison (`--nr 0 --cnr 0 --scale 0.5`) has to come off the same
-    // rung as the denoised frame, or the metric would divide a full-resolution denoise by a picture
-    // the decoder already averaged at the coarse rung. So the explicit pair also pins rung 1.
-    let pinRung = nrActive || a.value("--nr") != nil || a.value("--cnr") != nil
+    // The reference frame of a comparison (`--nr 0 --cnr 0 --scale 0.5`) must stay on today's ladder:
+    // pinning it to rung 1 changed the *reference* bytes and broke the 0/0 identity (§20). Only a
+    // frame that actually denoises needs the full-resolution source.
+    let pinRung = nrActive
     let decodeScale = a.value("--decode-scale").flatMap(Float.init)
         ?? (pinRung ? 1.0 : decodeScaleLadder(scale))
     let (decoded, identity) = try decodeForRender(a, url: url, decodeScale: decodeScale,
