@@ -2958,14 +2958,14 @@ public struct EffectsGroup: Sendable, Equatable, Codable {
     /// He/Sun/Tang (2010) with a measured airlight `A` (`Kernels/s1_9_dehaze.metal`). Negative
     /// **adds** the veil back.
     public var dehaze: Double
-    /// 164 / 566-A — **去噪** (0…100, **default 50**): the scene-linear GMW luminance strength.
-    /// `k = 1 + amount/100 · 2`, so the resting position 50 is `k = 2` and an explicit 0 is the
-    /// pre-566 S3.9-off frame byte for byte (both denoises at 0 ⇒ no S1.5 pass at all). The number
-    /// itself and its 0…100 travel are unchanged from 164; only the operator moved.
+    /// 164 / 566-A — **去噪** (0…100, **default 0**): the scene-linear GMW luminance amount.
+    /// The operator is pinned at `k = 2` (§13); the slider is a linear output mix,
+    /// `out = in + amount/100 · (denoised − in)`, so 0 is the pre-566 frame byte for byte, 100 is the
+    /// accepted strength, and 25/50/75 are the steps between. 0/0 means no S1.5 pass at all.
     public var nonBayerLuminanceNR: Double
-    /// 164 / 566-A — **去彩噪** (0…100, **default 50**): the GMW chroma strength,
-    /// `k_c = 1 + amount/100 · 5`. It works on `K = R − G` / `M = B − G`, so a grey card stays
-    /// neutral and the luma is held.
+    /// 164 / 566-A — **去彩噪** (0…100, **default 0**): the GMW chroma amount, same mix. The operator
+    /// is pinned at `k_c = 1.5` and works on `K = R − G` / `M = B − G`, so a grey card stays neutral,
+    /// the luma is held, and one joint vector weight keeps the hue.
     public var nonBayerColorNR: Double
 
     public static let identity = EffectsGroup()
@@ -3000,8 +3000,10 @@ public struct EffectsGroup: Sendable, Equatable, Codable {
         "tx=\(k(texture));cl=\(k(clarity))"
     }
 
-    /// 566-A — S1.5's material. The GMW pass runs between S1.6 and S1.7, so its two strengths ride
-    /// the curve link; an empty token at the explicit 0/0 pair keeps the pre-566 chain byte for byte.
+    /// 566-A — S1.5's material. The GMW pass now runs on the decoded source buffer (§12), so every
+    /// stage key also carries this token via `RenderGraph.gmwMaterialSuffix`; here it rides the
+    /// curve link so the document-level key chain still states the two amounts. An empty token at
+    /// the explicit 0/0 pair keeps the pre-566 chain byte for byte.
     public var postDenoiseKeyString: String {
         guard nonBayerLuminanceNR != 0 || nonBayerColorNR != 0 else { return "" }
         return ";gmw=\(k(nonBayerLuminanceNR));gmwc=\(k(nonBayerColorNR))"
