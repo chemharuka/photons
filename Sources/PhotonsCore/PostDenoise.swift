@@ -18,7 +18,10 @@ import Metal
 ///      only blended in inside the soft 12-px dilation of the frame's strong edges (`|∇y| ≥ max(p97,
 ///      5σ)`), so flat fields and fine texture never pay for it. Running it in linear `y` at 2.5σ
 ///      was the §20 defect: in the bright half 2.5σ is only a fraction of the local shot noise, so
-///      the band barely moved. `√y` makes the same threshold mean the same thing everywhere;
+///      the band barely moved. `√y` makes the same threshold mean the same thing everywhere. The
+///      step line itself (`|∇y| ≥ 1.5·t`, fully at `3·t`, with `t` the p97 threshold) is handed back
+///      to the Wiener reconstruction (566-A §21): a step's 10–90 % rise must not be averaged, and
+///      the band's grain lives a few pixels away, which is where the acceptance measures it;
 ///   2. three full-resolution à-trous B3 levels (steps 1 / 2 / 4) of that bilateral output, each
 ///      detail shrunk by its own Wiener weight `w = d²/(d² + (kY·σY·2^(i/2))²)`. Nothing is skipped
 ///      at an edge: the weight is continuous, and a quarter-resolution **fraction-above-1.2σ** map
@@ -55,7 +58,7 @@ enum PostDenoise {
     /// 566-A — the operator generation. Any change that moves a pixel of the S1.5 result must bump
     /// this, because the graph's source-sized result cache is keyed by it: a cached texture from a
     /// previous arithmetic must never answer a request written by this one.
-    static let tuningVersion = 7
+    static let tuningVersion = 8
 
     /// ── parameters, mirrored byte for byte by the shader below ─────────────────────────────────
     private struct Params {
@@ -197,8 +200,7 @@ enum PostDenoise {
                        cfg: SIMD4(kY, kC, 0, 0),
                        dim: SIMD4(1, Int32(samples), 4, 0),
                        f: SIMD4(lumaOn, chromaOn, amountY, amountC),
-                       tex: SIMD4(tuning("GMW_TY_LO", 0.55), tuning("GMW_TY_HI", 0.65),
-                                  0, 0),
+                       tex: SIMD4(tuning("GMW_TY_LO", 0.55), tuning("GMW_TY_HI", 0.65), 0, 0),
                        xtra: SIMD4(tuning("GMW_SR", 4.0), tuning("GMW_EDGE_MULT", 5.0), 0, 0))
 
         func run(_ name: String, _ configure: (MTLComputeCommandEncoder) -> Void,
@@ -313,6 +315,7 @@ enum PostDenoise {
             e.setTexture(planes, index: 0)
             e.setTexture(mask, index: 1)
             e.setTexture(bilateral, index: 2)
+            e.setTexture(grad, index: 3)
             e.setBytes(&p, length: MemoryLayout<Params>.stride, index: 0)
             e.setBuffer(stats, offset: 0, index: 1)
         }, width: w, height: h)
@@ -552,7 +555,8 @@ enum PostDenoise {
         // far above 5σ, so the clamp only removes those false edges (§20). A 4-px checker's own step
         // is ~1.4σ, so it no longer seeds a band either.
         float t = max(gmw_quantile(histG, total, 0.97f), p.xtra.y * st->s.x);
-        st->g = float4(t, st->g.y, 0.0f, 0.0f);    }
+        st->g = float4(t, st->g.y, st->g.z, 0.0f);
+    }
 
     // p97 threshold and a separable ±12 max: a 25×25 square dilation, the same 12-px band the
     // acceptance measures. The two blur passes below taper the band edge so the bilateral blend has
@@ -743,6 +747,7 @@ enum PostDenoise {
     kernel void gmw_luma_bilateral(texture2d<float, access::read> src [[texture(0)]],
                                    texture2d<float, access::read> mask [[texture(1)]],
                                    texture2d<float, access::write> out [[texture(2)]],
+                                   texture2d<float, access::read> gradTex [[texture(3)]],
                                    constant GMWParams &p [[buffer(0)]],
                                    device const GMWStats *st [[buffer(1)]],
                                    uint2 tid [[thread_position_in_threadgroup]],
@@ -765,6 +770,13 @@ enum PostDenoise {
         // The 5σ floor in `gmw_edge_reduce` keeps a low-contrast texture's own edges (≈2σ) out of
         // the mask, so the band is real steps only and needs no second texture gate here.
         float m = clamp(mask.read(uint2(gx, gy)).x, 0.0f, 1.0f);
+        float gradLinear = gradTex.read(uint2(gx, gy)).x;
+        // 566-A §21 — don't filter the step line itself. The 10–90 % rise lives on the
+        // highest-gradient texels; handing those back to the unfiltered input keeps the edge crisp
+        // without giving up the band's grain averaging a few pixels away (which is where the
+        // acceptance measures it). This is not a sharpening term: the value written is the input's.
+        float stepMask = smoothstep(1.5f * st->g.x, 3.0f * st->g.x, gradLinear);
+        m *= 1.0f - stepMask;
         int ci = int(tid.y) + r, cj = int(tid.x) + r;
         float zc = sY[ci * rw + cj];
         float yc = zc * zc;
