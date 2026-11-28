@@ -1821,7 +1821,13 @@ public final class LoupeController: NSViewController, HeadroomSource {
         // re-read on `.canvasBackdropDidChange` (`observeCanvasBackdrop`).
         container.layer?.backgroundColor = NSColor.canvasMatte.cgColor
         // 2026-11-27 — stand-in 被拿掉（真帧上屏 / 换图 / 换照片）时，那段 180 ms 的 own-bridge 立刻作废。
-        canvasView.onFirstFramePlaceholderHidden = { [weak self] in self?.stopStandInBridge() }
+        canvasView.onFirstFramePlaceholderHidden = { [weak self] in
+            guard let self else { return }
+            self.stopStandInBridge()
+            // 2026-11-28 — 真帧上屏（或换照片/离开放大器）：撤下「低清预览」这一行。
+            self.statusChip.showsLowResPreview = false
+            self.layoutStatusChip()
+        }
         canvasView.frame = container.bounds
         canvasView.autoresizingMask = [.width, .height]
         canvasView.controller = self
@@ -5128,11 +5134,12 @@ public final class LoupeController: NSViewController, HeadroomSource {
 
     public func canvasContextMenu(for event: NSEvent) -> NSMenu? {
         _ = event
-        guard let session, session.mode == .loupe, session.anchorID != nil else { return nil }
-        let menu = NSMenu()
-        menu.autoenablesItems = false
-        AutoAdjustMenuBuilder.attach(to: menu, session: session, target: autoAdjustMenuTarget)
-        return menu
+        // 2026-11-28（用户口径）：「对着画布右键，不要出现『自动调整』，暂时不提供对画布右键的选项」。
+        // 整个画布右键菜单**暂时关掉**：`LoupeCanvasView.menu(for:)` 拿到 nil 会落到 `super`（同样是
+        // nil），所以右键在画布上什么都不弹。`autoAdjustMenuTarget` / `AutoAdjustMenuBuilder` 原样留着
+        // ——网格、胶片条、浏览器那三个面的右键菜单不经过这里，不受影响。
+        // 恢复时把下面这行换回：guard … → NSMenu → `AutoAdjustMenuBuilder.attach(to:session:target:)`。
+        return nil
     }
 
     /// The projection the crop layout is built from at the current camera.
@@ -7207,6 +7214,10 @@ public final class LoupeController: NSViewController, HeadroomSource {
         firstFramePlaceholderPixelSize = pixels
         canvasView.showFirstFramePlaceholder(placeholder,
                                             contentRect: firstFramePlaceholderContentRect(imageSize: pixels))
+        // 2026-11-28（用户口径）：「全尺寸照片未加载时，要出『低清预览』的提示」——画布上此刻是 1920
+        // stand-in，状态条加一行说明；真帧上屏时由 `onFirstFramePlaceholderHidden` 撤下。
+        statusChip.showsLowResPreview = true
+        layoutStatusChip()
         presentation.show(.placeholder(ThumbFrame(photo: photo, pixelSize: pixels)), reason: "standin")
         firstFramePlaceholderMilliseconds = (CACurrentMediaTime() - startedAt) * 1000
     }

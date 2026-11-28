@@ -21,6 +21,10 @@ final class LoupeStatusChip: NSView {
 
     let infoLabel = LoupeStatusChip.makeLineLabel("")
     let originalLabel = LoupeStatusChip.makeLineLabel(Loc.t("修改前"))
+    /// 2026-11-28（用户口径）：「全尺寸照片未加载时，要出『低清预览』的提示」。
+    /// 画布上摆的是 1920 stand-in 时这一行是起的；真帧上屏（`hideFirstFramePlaceholder`）就撤下。
+    /// 与 `修改前` 同一套字体/行距，所以它是**这一条读数条的一行**，不是第二种样式。
+    let previewLabel = LoupeStatusChip.makeLineLabel(Loc.t("低清预览"))
 
     /// 547 — whether the `修改前` line is up. Hidden, not blank: the text stays on the control so a
     /// test can tell "the badge is off" from "the badge exists and says nothing".
@@ -31,6 +35,17 @@ final class LoupeStatusChip: NSView {
             needsLayout = true
         }
     }
+
+    /// Whether the 低清预览 line is up (the canvas is showing the 1920 stand-in, not the full frame).
+    /// Same rule as `showsOriginal`: hidden, never blanked.
+    var showsLowResPreview: Bool = false {
+        didSet {
+            guard showsLowResPreview != oldValue else { return }
+            previewLabel.isHidden = !showsLowResPreview
+            needsLayout = true
+        }
+    }
+
 
     var text: String {
         get { infoLabel.stringValue }
@@ -51,8 +66,10 @@ final class LoupeStatusChip: NSView {
         layer?.backgroundColor = NSColor.black.withAlphaComponent(0.55).cgColor
         layer?.cornerRadius = Metrics.cornerRadius
         originalLabel.isHidden = true
+        previewLabel.isHidden = true
         addSubview(infoLabel)
         addSubview(originalLabel)
+        addSubview(previewLabel)
     }
 
     required init?(coder: NSCoder) { fatalError("no nibs in this app") }
@@ -77,21 +94,30 @@ final class LoupeStatusChip: NSView {
     func layout(in bounds: CGRect) {
         infoLabel.sizeToFit()
         originalLabel.sizeToFit()
+        previewLabel.sizeToFit()
         let padding = Metrics.padding
         let infoHeight = infoLabel.frame.height
         let badgeHeight = originalLabel.frame.height
-        let height = padding.height * 2 + infoHeight
-            + (showsOriginal ? Metrics.lineSpacing + badgeHeight : 0)
-        let width = max(infoLabel.frame.width,
-                        showsOriginal ? originalLabel.frame.width : 0) + padding.width * 2
+        let previewHeight = previewLabel.frame.height
+        // The rows stack in the order a reader meets them: the readout, then 「修改前」 (comparing), then
+        // 「低清预览」 (the stand-in is the picture). A row that is off costs nothing.
+        var height = padding.height * 2 + infoHeight
+        if showsOriginal { height += Metrics.lineSpacing + badgeHeight }
+        if showsLowResPreview { height += Metrics.lineSpacing + previewHeight }
+        let width = max(max(infoLabel.frame.width,
+                            showsOriginal ? originalLabel.frame.width : 0),
+                        showsLowResPreview ? previewLabel.frame.width : 0) + padding.width * 2
         frame = CGRect(x: bounds.minX + Metrics.edgeInset,
                        y: bounds.maxY - height - Metrics.edgeInset,
                        width: width, height: height)
         infoLabel.frame = CGRect(x: padding.width, y: padding.height,
                                  width: infoLabel.frame.width, height: infoHeight)
-        originalLabel.frame = CGRect(x: padding.width,
-                                     y: infoLabel.frame.maxY + Metrics.lineSpacing,
+        var rowY = infoLabel.frame.maxY + Metrics.lineSpacing
+        originalLabel.frame = CGRect(x: padding.width, y: rowY,
                                      width: originalLabel.frame.width, height: badgeHeight)
+        if showsOriginal { rowY += badgeHeight + Metrics.lineSpacing }
+        previewLabel.frame = CGRect(x: padding.width, y: rowY,
+                                    width: previewLabel.frame.width, height: previewHeight)
     }
 
     /// Flipped so its two rows run downward from the chip's top edge — the same order a reader sees,
