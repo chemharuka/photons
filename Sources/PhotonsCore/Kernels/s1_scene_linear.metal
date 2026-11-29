@@ -3,12 +3,15 @@
 #include "tone_shape.metal"
 using namespace metal;
 
-// S1 — scene linear: black/white **end points**, the linear black offset, exposure gain, white-balance
-// gains, highlight recovery.
+// S1 — scene linear: black/white **end points**, exposure gain, white-balance gains, highlight
+// recovery.
+//
+// 566-A §24 — 071's linear black **offset** is no longer added here. It is a separate pointwise pass
+// on the decoded source buffer, *before* this stage (`s1_4_black_offset.metal`), so the offset is
+// scaled by this pass' gain exactly as it always was (`(v + c)·gain`) and the denoiser, S0 and every
+// later stage already see the lifted values. This file's `p.e.x` slot is kept and written as 0.
 //
 // Order (派单 019's, with 073's end-point model where 019's affine level used to be):
-//   ① absolute levels (派单 030, dropper only)  v = (v − blk)/max(wht − blk, 1e−3)
-//   ①b linear black **offset** (071):          v = v + blackOffset          additive, linear units
 //   ② exposure gain + WB gains:                v *= gain · wb              multiplicative
 //   ③ blacks:  EV (first half of the travel), then EV + **level** (second half, 073C)
 //   ④ whites:  EV (138: 0 below −2 EV, rising monotonically to 1.2 EV at +2 EV and above display
@@ -126,13 +129,14 @@ using namespace metal;
 // that spelling moving 2980/12309 samples of the push document by an ULP. So the body is one templated
 // function and the CPU picks an entry point:
 //
-//     kKnee  kHybrid  kTrim   entry point                      dispatched when
-//     false  false    false   s1_scene_linear                   no sliders, no trim
-//     false  false    true    s1_scene_linear_trim              071's trim only
-//     true   false    false   s1_scene_linear_knee              sliders ≠ 0, |blacks| ≤ 50
-//     true   false    true    s1_scene_linear_knee_trim
-//     true   true     false   s1_scene_linear_hybrid            073C: |blacks| > 50
-//     true   true     true    s1_scene_linear_hybrid_trim
+//     kKnee  kHybrid  entry point                        dispatched when
+//     false  false    s1_scene_linear                     no sliders
+//     true   false    s1_scene_linear_knee                sliders ≠ 0, |blacks| ≤ 50
+//     true   true     s1_scene_linear_hybrid              073C: |blacks| > 50
+//
+// 566-A §24 removed the three `_trim` twins (and their `_cal` twins): the black offset is no longer
+// this stage's arithmetic, so a document that only lifted its black level dispatches the plain
+// entry above — the source buffer it reads is already lifted.
 //
 // **`kLevels` and 030's dropper are gone (schema 11).** `s1_scene_linear_levels(_trim)` was the affine
 // remap `(v − blackLevel)/span` for a document that carried an absolute level from the 042 dropper.
@@ -146,19 +150,21 @@ using namespace metal;
 //
 // **The matte is not a shadow here either** (派单 008 B, moved from S2 by 019). S1 dispatches the whole
 // canvas and S0 writes 0 into everything outside the picture, so a lifted black point maps that 0 to a
-// positive value and the letterbox would turn grey. The knee model keeps 0 at 0 (multiplicative), but
-// the level path (dropper) and 071's offset still move it, so both guards stay here, unchanged and in
-// the same order: alpha 0 says "there is no photograph at this pixel" (S0's background), and the
-// content rect is the canvas guard for a window whose rect covers the canvas. They are exact
-// write-throughs, not epsilons, so a test can assert the bars are exactly 0
-// (`MatteIsNotPartOfThePictureTests`, `ToneMapTests`).
+// positive value and the letterbox would turn grey. The knee model keeps 0 at 0 (multiplicative), and
+// since 566-A §24 the additive offset runs on the decoded source *before* S0, so the letterbox does
+// not exist yet when it is added. Both guards still stay here, unchanged and in the same order: alpha 0
+// says "there is no photograph at this pixel" (S0's background), and the content rect is the canvas
+// guard for a window whose rect covers the canvas. They are exact write-throughs, not epsilons, so a
+// test can assert the bars are exactly 0 (`MatteIsNotPartOfThePictureTests`, `ToneMapTests`).
 
 struct S1Params {
     float4 a;   // gain, wbR, wbG, wbB
     float4 b;   // recovery, identity, blacks, whites
     float4 c;   // contentOrigin.xy, contentSize.xy (canvas pixels) — the letterbox guard
-    // 派单 071 — the linear black offset in scene-linear units (x). 147 — the S1 exposure gain (y),
-    // handed to `s1_end_points` so whites' EV window is read on the unexposed light.
+    // 566-A §24 — x is **reserved and always 0**: 071's black offset is a pass of its own on the
+    // decoded buffer now (`s1_4_black_offset.metal`). The slot stays so the uniform's width, and the
+    // material strings that name it, keep their shape. 147 — the S1 exposure gain (y), handed to
+    // `s1_end_points` so whites' EV window is read on the unexposed light.
     // 195 — z is the "this frame's white balance is a matrix" flag (see the three rows below).
     float4 e;
     // 195 — the **calibrated white-balance matrix**, row-major, in working primaries, for the drag
@@ -225,7 +231,7 @@ static inline float calibration_smoothstep(float e0, float e1, float x) {
 // numbers, and a second copy of a constant is a second meaning waiting to happen. Nothing about this
 // kernel's arithmetic changed when they moved.
 
-// One body, seven instantiations. All four flags are compile-time constants, so an instantiation that
+// One body, five instantiations. All three flags are compile-time constants, so an instantiation that
 // is not for them contains none of their arithmetic — not "the arithmetic with a zero in it".
 //
 // 073C's `kHybrid` is the level half of the blacks travel. It is a separate flag rather than a
@@ -233,7 +239,7 @@ static inline float calibration_smoothstep(float e0, float e1, float x) {
 // (`|blacks| > 50`) is exactly where `m` is 0, so the two instantiations agree bit for bit at the
 // boundary and the untouched one keeps 073B's source verbatim.
 
-template <bool kKnee, bool kHybrid, bool kTrim, bool kCalib>
+template <bool kKnee, bool kHybrid, bool kCalib>
 static inline void s1_body(texture2d<float, access::read> src,
                            texture2d<float, access::write> dst,
                            constant S1Params &p,
@@ -260,12 +266,6 @@ static inline void s1_body(texture2d<float, access::read> src,
     }
 
     float3 v = c.rgb;
-
-    // ① 071 — the additive linear trim, **before** the gain so it is scaled by the same gain the
-    //    negative samples are (see 071's header: -0.01 at +1.6 EV is -0.03).
-    if (kTrim) {
-        v += float3(p.e.x);
-    }
 
     // ② The gain. The WB gains are literally (1, 1, 1) since white balance became a decode setting
     //    (派单 006) — the old Planckian fit here would be a second correction on top of the decoder's.
@@ -339,20 +339,12 @@ static inline void s1_body(texture2d<float, access::read> src,
 }
 
 // The default path: 019's arithmetic with an identity level, byte for byte. `RenderGraph` picks this
-// one only when there is no dropper level, no slider travel and no trim.
+// one only when there is no slider travel.
 kernel void s1_scene_linear(texture2d<float, access::read> src [[texture(0)]],
                             texture2d<float, access::write> dst [[texture(1)]],
                             constant S1Params &p [[buffer(0)]],
                             uint2 gid [[thread_position_in_grid]]) {
-    s1_body<false, false, false, false>(src, dst, p, nullptr, gid);
-}
-
-// 071: the same body with the offset in it.
-kernel void s1_scene_linear_trim(texture2d<float, access::read> src [[texture(0)]],
-                                 texture2d<float, access::write> dst [[texture(1)]],
-                                 constant S1Params &p [[buffer(0)]],
-                                 uint2 gid [[thread_position_in_grid]]) {
-    s1_body<false, false, true, false>(src, dst, p, nullptr, gid);
+    s1_body<false, false, false>(src, dst, p, nullptr, gid);
 }
 
 // 073B: the black/white end points. Picked only when `blacks != 0 || whites != 0`.
@@ -360,14 +352,7 @@ kernel void s1_scene_linear_knee(texture2d<float, access::read> src [[texture(0)
                                  texture2d<float, access::write> dst [[texture(1)]],
                                  constant S1Params &p [[buffer(0)]],
                                  uint2 gid [[thread_position_in_grid]]) {
-    s1_body<true, false, false, false>(src, dst, p, nullptr, gid);
-}
-
-kernel void s1_scene_linear_knee_trim(texture2d<float, access::read> src [[texture(0)]],
-                                      texture2d<float, access::write> dst [[texture(1)]],
-                                      constant S1Params &p [[buffer(0)]],
-                                      uint2 gid [[thread_position_in_grid]]) {
-    s1_body<true, false, true, false>(src, dst, p, nullptr, gid);
+    s1_body<true, false, false>(src, dst, p, nullptr, gid);
 }
 
 // 073C: the second half of the blacks travel — the same EV toe plus the black-point level move.
@@ -377,21 +362,14 @@ kernel void s1_scene_linear_hybrid(texture2d<float, access::read> src [[texture(
                                    texture2d<float, access::write> dst [[texture(1)]],
                                    constant S1Params &p [[buffer(0)]],
                                    uint2 gid [[thread_position_in_grid]]) {
-    s1_body<true, true, false, false>(src, dst, p, nullptr, gid);
+    s1_body<true, true, false>(src, dst, p, nullptr, gid);
 }
 
-kernel void s1_scene_linear_hybrid_trim(texture2d<float, access::read> src [[texture(0)]],
-                                        texture2d<float, access::write> dst [[texture(1)]],
-                                        constant S1Params &p [[buffer(0)]],
-                                        uint2 gid [[thread_position_in_grid]]) {
-    s1_body<true, true, true, false>(src, dst, p, nullptr, gid);
-}
-
-// ── 179 — the six `_cal` twins ────────────────────────────────────────────────────────────────────
+// ── 179 — the three `_cal` twins ──────────────────────────────────────────────────────────────────
 //
 // One for each entry point above, differing only in `kCalib = true` and in declaring the calibration
 // uniform at `buffer(1)`. They are separate *kernels*, not a runtime `if`, for the reason the file has
-// six entry points already: the calibration-free documents must not carry the matrix's arithmetic in
+// three entry points already: the calibration-free documents must not carry the matrix's arithmetic in
 // their compiled body, and a document with all seven numbers at 0 has no `CalParams` written for it
 // at all (see `RenderGraph`'s S1 case).
 
@@ -400,15 +378,7 @@ kernel void s1_scene_linear_cal(texture2d<float, access::read> src [[texture(0)]
                                 constant S1Params &p [[buffer(0)]],
                                 constant CalParams &cp [[buffer(1)]],
                                 uint2 gid [[thread_position_in_grid]]) {
-    s1_body<false, false, false, true>(src, dst, p, &cp, gid);
-}
-
-kernel void s1_scene_linear_trim_cal(texture2d<float, access::read> src [[texture(0)]],
-                                     texture2d<float, access::write> dst [[texture(1)]],
-                                     constant S1Params &p [[buffer(0)]],
-                                     constant CalParams &cp [[buffer(1)]],
-                                     uint2 gid [[thread_position_in_grid]]) {
-    s1_body<false, false, true, true>(src, dst, p, &cp, gid);
+    s1_body<false, false, true>(src, dst, p, &cp, gid);
 }
 
 kernel void s1_scene_linear_knee_cal(texture2d<float, access::read> src [[texture(0)]],
@@ -416,15 +386,7 @@ kernel void s1_scene_linear_knee_cal(texture2d<float, access::read> src [[textur
                                      constant S1Params &p [[buffer(0)]],
                                      constant CalParams &cp [[buffer(1)]],
                                      uint2 gid [[thread_position_in_grid]]) {
-    s1_body<true, false, false, true>(src, dst, p, &cp, gid);
-}
-
-kernel void s1_scene_linear_knee_trim_cal(texture2d<float, access::read> src [[texture(0)]],
-                                          texture2d<float, access::write> dst [[texture(1)]],
-                                          constant S1Params &p [[buffer(0)]],
-                                          constant CalParams &cp [[buffer(1)]],
-                                          uint2 gid [[thread_position_in_grid]]) {
-    s1_body<true, false, true, true>(src, dst, p, &cp, gid);
+    s1_body<true, false, true>(src, dst, p, &cp, gid);
 }
 
 kernel void s1_scene_linear_hybrid_cal(texture2d<float, access::read> src [[texture(0)]],
@@ -432,13 +394,5 @@ kernel void s1_scene_linear_hybrid_cal(texture2d<float, access::read> src [[text
                                        constant S1Params &p [[buffer(0)]],
                                        constant CalParams &cp [[buffer(1)]],
                                        uint2 gid [[thread_position_in_grid]]) {
-    s1_body<true, true, false, true>(src, dst, p, &cp, gid);
-}
-
-kernel void s1_scene_linear_hybrid_trim_cal(texture2d<float, access::read> src [[texture(0)]],
-                                            texture2d<float, access::write> dst [[texture(1)]],
-                                            constant S1Params &p [[buffer(0)]],
-                                            constant CalParams &cp [[buffer(1)]],
-                                            uint2 gid [[thread_position_in_grid]]) {
-    s1_body<true, true, true, true>(src, dst, p, &cp, gid);
+    s1_body<true, true, true>(src, dst, p, &cp, gid);
 }
