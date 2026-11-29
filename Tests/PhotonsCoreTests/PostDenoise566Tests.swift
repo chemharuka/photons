@@ -646,4 +646,95 @@ final class PostDenoise566Tests: XCTestCase {
         XCTAssertEqual(on.sha256(), off.sha256(),
                        "σ = 0 must copy the frame verbatim, not invent a black level")
     }
+
+    // MARK: - §25: negative channels are information, not a clamp target
+
+    private func sharedTexture(_ device: MTLDevice, w: Int, h: Int,
+                               format: MTLPixelFormat = .rgba16Float) throws -> MTLTexture {
+        let d = MTLTextureDescriptor.texture2DDescriptor(pixelFormat: format, width: w, height: h,
+                                                         mipmapped: false)
+        d.usage = [.shaderRead, .shaderWrite]
+        d.storageMode = .shared
+        return try XCTUnwrap(device.makeTexture(descriptor: d))
+    }
+
+    /// CIRAWFilter works in linear sRGB, so an out-of-gamut saturated colour has a negative channel
+    /// while its luma is still positive (546's deepest B: R +0.741 / G +0.524 / B −0.083 / y +0.526),
+    /// and the deep-shadow band is all-negative. Before §25 the operator clamped the triple to 0
+    /// both before `K/M` and when rebuilding it, so 546 lost all 46.8 % of its negative pixels.
+    ///
+    /// This drives the operator itself (not the display chain, which clamps at present time): the
+    /// output must keep the bright pixel's B negative and its R/G within 2 %, and the dark half must
+    /// stay all-negative. Every assertion is on the operator's own source-sized buffer.
+    func testNegativeChannelsSurviveTheOperator() throws {
+        guard let device = MTLCreateSystemDefaultDevice() else { throw XCTSkip("no Metal device") }
+        let w = 256, h = 192
+        var rng = Noise(0x25)
+        var rgba = [Float16](repeating: 0, count: w * h * 4)
+        for y in 0..<h {
+            for x in 0..<w {
+                let base: (Double, Double, Double) = y < h / 2
+                    ? (0.741, 0.524, -0.083)     // bright, out of gamut: luma positive, B negative
+                    : (-0.004, -0.005, -0.006)   // deep shadow: all three negative
+                let i = (y * w + x) * 4
+                rgba[i] = Float16(base.0 + rng.symmetric(0.004))
+                rgba[i + 1] = Float16(base.1 + rng.symmetric(0.004))
+                rgba[i + 2] = Float16(base.2 + rng.symmetric(0.004))
+                rgba[i + 3] = 1
+            }
+        }
+        let src = try sharedTexture(device, w: w, h: h)
+        rgba.withUnsafeBytes { raw in
+            src.replace(region: MTLRegionMake2D(0, 0, w, h), mipmapLevel: 0,
+                        withBytes: raw.baseAddress!, bytesPerRow: w * 8)
+        }
+        let base = try sharedTexture(device, w: w, h: h)
+        let out = try sharedTexture(device, w: w, h: h)
+        let queue = try XCTUnwrap(device.makeCommandQueue())
+        let cb = try XCTUnwrap(queue.makeCommandBuffer())
+        try PostDenoise.encodeBase(cb: cb, source: src, destination: base,
+                                   scratch: { _, ww, hh, fmt in
+                                       try self.sharedTexture(device, w: ww, h: hh, format: fmt)
+                                   })
+        try PostDenoise.mix(cb: cb, source: src, base: base, destination: out,
+                            lumaNR: 50, chromaNR: 50)
+        cb.commit()
+        cb.waitUntilCompleted()
+        if let error = cb.error { XCTFail("S1.5 command buffer: \(error)") }
+
+        var result = [Float16](repeating: 0, count: w * h * 4)
+        result.withUnsafeMutableBytes { raw in
+            out.getBytes(raw.baseAddress!, bytesPerRow: w * 8,
+                         from: MTLRegionMake2D(0, 0, w, h), mipmapLevel: 0)
+        }
+        XCTAssertTrue(result.allSatisfy { $0.isFinite }, "§25: no NaN")
+
+        func anyNegative(_ a: [Float16]) -> Double {
+            var n = 0
+            for i in stride(from: 0, to: a.count, by: 4) where a[i] < 0 || a[i + 1] < 0 || a[i + 2] < 0 {
+                n += 1
+            }
+            return Double(n) / Double(w * h)
+        }
+        let before = anyNegative(rgba), after = anyNegative(result)
+        print(String(format: "566 §25 · negative pixels %.2f %% → %.2f %%", 100 * before, 100 * after))
+        XCTAssertGreaterThanOrEqual(after, before - 0.01,
+                                    "a negative channel is gamut information, not noise to remove")
+
+        // The real 546 sample point: R/G may move ≤2 %, B must stay clearly negative.
+        let bright = ((h / 4) * w + w / 2) * 4
+        print(String(format: "566 §25 · bright (R,G,B) %.4f/%.4f/%.4f → %.4f/%.4f/%.4f",
+                     Double(rgba[bright]), Double(rgba[bright + 1]), Double(rgba[bright + 2]),
+                     Double(result[bright]), Double(result[bright + 1]), Double(result[bright + 2])))
+        XCTAssertEqual(Double(result[bright]), 0.741, accuracy: 0.741 * 0.02)
+        XCTAssertEqual(Double(result[bright + 1]), 0.524, accuracy: 0.524 * 0.02)
+        XCTAssertLessThan(Double(result[bright + 2]), -0.05,
+                          "an out-of-gamut B must not be clamped to 0")
+
+        // The dark half used to be flattened to 0 by `sqrt(max(y, 0))`; it must survive signed.
+        let dark = ((h * 3 / 4) * w + w / 2) * 4
+        XCTAssertLessThan(Double(result[dark]), 0)
+        XCTAssertLessThan(Double(result[dark + 1]), 0)
+        XCTAssertLessThan(Double(result[dark + 2]), 0)
+    }
 }
