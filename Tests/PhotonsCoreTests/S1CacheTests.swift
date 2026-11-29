@@ -168,7 +168,9 @@ final class S1CacheTests: XCTestCase {
               + "cached[last]=\(cached[cached.count - 1].prefix(16)) "
               + "frames=\(cached.count) s1Passes=\(warm.s1Passes)")
         for (i, (a, b)) in zip(cached, reference).enumerated() {
-            XCTAssertEqual(a, b, "frame \\(i) of the sequence differs between the cached and the cold path")
+            XCTAssertEqual(a, b,
+                           "frame \(i) of the sequence differs between the cached and the cold path "
+                           + "(\(a.prefix(16)) vs \(b.prefix(16)))")
         }
         // And the sequence really did exercise both kinds of step.
         XCTAssertGreaterThanOrEqual(warm.s1Passes, 4, "the red steps must have re-run S1")

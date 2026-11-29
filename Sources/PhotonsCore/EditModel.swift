@@ -1052,9 +1052,11 @@ public struct EditModel: Sendable, Equatable, Codable {
             // output changes and everything below it must miss. The tokens are the same ones S2 used
             // to carry, in the same order, so a document's numbers read the same in a log line.
             //
-            // schema 11: 030's `blL`/`whL` tokens are gone with the fields they named. A document
-            // written by an earlier build re-keys once (the level it named no longer renders) and
-            // never again — `boff` below is the one remaining black-point token.
+            // schema 11: 030's `blL`/`whL` tokens are gone with the fields they named. 566-A §24:
+            // 071's `boff` token left this material with the arithmetic — the black offset is a
+            // dedicated pass on the decoded source now (`s1_4_black_offset.metal`), and its value is
+            // part of every stage key through `RenderGraph.blackOffsetMaterialSuffix`. S1 itself no
+            // longer reads the offset, so a document that only moved 黑电平 must not miss this stage.
             // 346: the kernel token is the **mapped** value (`blacksKernelValue`), not the slider number:
             // new −30 renders old −50's pixels, so it must also answer old −50's cache entry, and the
             // reverse must miss. `blacks == 0 → 0`, so a document that never touched the slider keeps
@@ -1063,11 +1065,10 @@ public struct EditModel: Sendable, Equatable, Codable {
                 + ";tint=\(light.tint.map { k($0) } ?? "shot")"
                 + ";hlr=\(k(light.highlightRecovery))"
                 + ";wh=\(k(light.whites));bl=\(k(LightGroup.blacksKernelValue(light.blacks)))"
-            // 071: appended **only when non-zero**, the `asp`/`car`/`blL` discipline. A document that
-            // never used the trim keeps the S1 material of every document written before 071 byte for
-            // byte — the pinned vectors in `WindowTests` / `MaskTests` and every recorded golden depend
-            // on it. `boff` is the clamped value, i.e. the number the kernel actually adds.
-            if light.blackOffset != 0 { m += ";boff=\(k(light.clampedBlackOffset))" }
+            // 566-A §24 — 071's `;boff=` token is **not** here any more: S1 does not add the offset,
+            // so this material must not claim to name it. The value still moves every frame (it
+            // shifts the source buffer before S1.5/S0/S1), and it is named by the offset pass' own
+            // token in `RenderGraph.blackOffsetMaterialSuffix`.
             // 179: the 原色校准 matrix. Appended **only when it is not the unit matrix** (the
             // `asp`/`car`/`boff` discipline): a document with all seven numbers at 0 renders through
             // S1's calibration-free instantiation, so its material — and therefore the neutral

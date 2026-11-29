@@ -11,6 +11,11 @@ import Metal
 /// out = in + amount/100 · (denoised − in)      // per axis, amount ∈ 0…100
 /// ```
 ///
+/// 566-A §24 — the buffer handed in is the decoder's own picture **with `light.blackOffset` already
+/// added** (`s1_4_black_offset.metal`), so the all-negative band CIRAWFilter produces for deep
+/// shadow enters the histogram and the filters instead of being clamped to 0 at `sqrt(max(y, 0))`.
+/// The offset is not this operator's business: it neither knows nor re-adds it.
+///
 /// §17/§18/§19/§20 — the luma path is:
 ///
 ///   1. one **edge-band bilateral** (`r = 4`, `σs = 4 px`, `σr = 2.5·σ√y`) on the **raw** luma, in the
@@ -60,7 +65,7 @@ enum PostDenoise {
     /// 566-A — the operator generation. Any change that moves a pixel of the S1.5 result must bump
     /// this, because the graph's source-sized result cache is keyed by it: a cached texture from a
     /// previous arithmetic must never answer a request written by this one.
-    static let tuningVersion = 9
+    static let tuningVersion = 10
 
     /// ── parameters, mirrored byte for byte by the shader below ─────────────────────────────────
     private struct Params {

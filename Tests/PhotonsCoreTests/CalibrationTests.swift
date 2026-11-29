@@ -214,17 +214,17 @@ final class CalibrationTests: XCTestCase {
     /// The dispatch decision: a document that never touched the panel runs the **same kernel name**
     /// it ran before this lane existed — that name is the identity's real proof.
     func testTheCalibrationFreeDocumentDispatchesThePreexistingEntryPoint() {
-        XCTAssertEqual(RenderGraph.s1EntryPoint(knee: false, hybrid: false, trim: false,
+        XCTAssertEqual(RenderGraph.s1EntryPoint(knee: false, hybrid: false,
                                                 calibrated: false), "s1_scene_linear")
-        XCTAssertEqual(RenderGraph.s1EntryPoint(knee: true, hybrid: false, trim: false,
+        XCTAssertEqual(RenderGraph.s1EntryPoint(knee: true, hybrid: false,
                                                 calibrated: false), "s1_scene_linear_knee")
-        XCTAssertEqual(RenderGraph.s1EntryPoint(knee: true, hybrid: true, trim: true,
-                                                calibrated: false), "s1_scene_linear_hybrid_trim")
+        XCTAssertEqual(RenderGraph.s1EntryPoint(knee: true, hybrid: true,
+                                                calibrated: false), "s1_scene_linear_hybrid")
         // …and a calibrated document takes the `_cal` twin of the same body.
-        XCTAssertEqual(RenderGraph.s1EntryPoint(knee: false, hybrid: false, trim: false,
+        XCTAssertEqual(RenderGraph.s1EntryPoint(knee: false, hybrid: false,
                                                 calibrated: true), "s1_scene_linear_cal")
-        XCTAssertEqual(RenderGraph.s1EntryPoint(knee: true, hybrid: true, trim: true,
-                                                calibrated: true), "s1_scene_linear_hybrid_trim_cal")
+        XCTAssertEqual(RenderGraph.s1EntryPoint(knee: true, hybrid: true,
+                                                calibrated: true), "s1_scene_linear_hybrid_cal")
     }
 
     /// One number moved = one `;cal` token, in the S1 link only.

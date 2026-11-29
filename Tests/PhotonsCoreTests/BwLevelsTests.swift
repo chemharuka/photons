@@ -880,7 +880,7 @@ final class BwLevelsTests: XCTestCase {
 /// quantisation. `S1Params` is mirrored field for field — Metal and Swift share no declaration, so a
 /// field that drifts shows up as a number, and the stride assertion catches the gross case.
 struct MetalKernelHarness {
-    enum Entry { case `default`, knee, hybrid, trim, kneeTrim, hybridTrim, levels, levelsTrim, auto }
+    enum Entry { case `default`, knee, hybrid, levels, levelsTrim, auto }
 
     struct Params {
         var a: SIMD4<Float>   // gain, wbR, wbG, wbB
@@ -907,9 +907,8 @@ struct MetalKernelHarness {
         // is not the one that ships.
         let source = try KernelLibrary.expandingLocalIncludes(of: url)
         let library = try device.makeLibrary(source: source, options: nil)
-        for name in ["s1_scene_linear", "s1_scene_linear_knee", "s1_scene_linear_trim",
-                     "s1_scene_linear_knee_trim", "s1_scene_linear_hybrid",
-                     "s1_scene_linear_hybrid_trim"] {
+        for name in ["s1_scene_linear", "s1_scene_linear_knee",
+                     "s1_scene_linear_hybrid"] {
             guard let fn = library.makeFunction(name: name) else {
                 throw XCTSkip("\(name) is not in the shipped source")
             }
@@ -933,9 +932,6 @@ struct MetalKernelHarness {
         case .default: return "s1_scene_linear"
         case .knee: return "s1_scene_linear_knee"
         case .hybrid: return "s1_scene_linear_hybrid"
-        case .trim: return "s1_scene_linear_trim"
-        case .kneeTrim: return "s1_scene_linear_knee_trim"
-        case .hybridTrim: return "s1_scene_linear_hybrid_trim"
         case .levels: return "s1_scene_linear_levels"
         case .levelsTrim: return "s1_scene_linear_levels_trim"
         case .auto: return Self.productionEntry(blacks: blacks, whites: whites)
