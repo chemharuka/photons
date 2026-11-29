@@ -64,24 +64,6 @@ final class ChromaticAberrationTests: XCTestCase {
                            colorSpace: "extendedLinearSRGB", decoderVersion: "synthetic")
     }
 
-    /// A hard vertical edge at `edgeX` in all three channels: the frame whose corner displacement can
-    /// be measured to a fraction of a pixel.
-    private func stepImage(width: Int, height: Int, edgeX: Int) -> LinearImage {
-        var rgba = [Float16](repeating: 0, count: width * height * 4)
-        for y in 0..<height {
-            for x in 0..<width {
-                let o = (y * width + x) * 4
-                let v: Float = x >= edgeX ? 1 : 0
-                rgba[o] = Float16(v)
-                rgba[o + 1] = Float16(v)
-                rgba[o + 2] = Float16(v)
-                rgba[o + 3] = 1
-            }
-        }
-        return LinearImage(width: width, height: height, rgba: rgba,
-                           colorSpace: "extendedLinearSRGB", decoderVersion: "synthetic")
-    }
-
     private func flatImage(_ value: Float, width: Int, height: Int) -> LinearImage {
         var rgba = [Float16](repeating: Float16(value), count: width * height * 4)
         for i in stride(from: 3, to: rgba.count, by: 4) { rgba[i] = 1 }
@@ -97,6 +79,15 @@ final class ChromaticAberrationTests: XCTestCase {
     private func render(_ graph: RenderGraph, _ edit: EditModel) throws -> DisplayImage {
         let result = try graph.render(edit, options: RenderOptions(scale: 1, useCache: false,
                                                                   wantsPixels: true))
+        return try XCTUnwrap(result.display)
+    }
+
+    /// 566-A §26 — CA now runs on the **working-primaries** buffer (the source pass converted the
+    /// decoder's sRGB before S0). This helper stops before S1, i.e. it returns S0's output in
+    /// Rec.2020 with no display matrix and no OETF, which is where the CA displacement lives.
+    private func renderWorking(_ graph: RenderGraph, _ edit: EditModel) throws -> DisplayImage {
+        let result = try graph.render(edit, options: RenderOptions(
+            scale: 1, useCache: false, wantsPixels: true, stopBefore: .sceneLinear))
         return try XCTUnwrap(result.display)
     }
 
@@ -328,32 +319,52 @@ final class ChromaticAberrationTests: XCTestCase {
 
     /// A hard edge at a known radius moves by `α · r` when the channel is resampled at `r · (1 + α)`.
     ///
+    /// 566-A §26 — the step is now built **in the working primaries** so the measurement is made on
+    /// the exact buffer CA touches. The decoder's source is the preimage of a Rec.2020
+    /// `(1, 0, 1)` step under `M_sRGB→Rec2020`; the source pass reconstructs that step, S0 samples
+    /// R and B at `r·(1 + α)`, and the `stopBefore: .sceneLinear` readback exposes the sample values
+    /// directly — no display OETF to invert.
+    ///
     /// Measured, not interpolated across a jump: the edge is placed so that each channel has **one
-    /// pixel** that straddles it, and that pixel's linear value *is* the source sample position
-    /// (`value = s − 999`), so inverting the sRGB curve recovers `s` to a thousandth of a pixel. The
-    /// implied scale `(s − axis)/(px − axis)` is then `1 + α` — no half-pixel guesswork.
+    /// pixel** that straddles it, and that pixel's value *is* the source sample position
+    /// (`value = s − 999`), so the implied scale `(s − axis)/(px − axis)` is `1 + α` — no half-pixel
+    /// guesswork.
     func testOffsetIsAlphaTimesRadius() throws {
         let w = 1201, h = 1201, edgeX = 1000
         let axis = Double(w) * 0.5                  // 600.5 — a pixel centre, the optical axis
         let caRed = 0.0013, caBlue = -0.0009        // chosen so each channel gets a straddling pixel
-        let g = try graph(stepImage(width: w, height: h, edgeX: edgeX))
-        let on = try render(g, ca(caRed, caBlue))
+
+        // A Rec.2020 step from 0 to (R = 1, B = 1); green stays 0 by construction, so "green is the
+        // un-resampled reference" is checkable without relying on the display matrix.
+        let toSource = ColorPrimaries.conversion(from: .rec2020, to: .sRGB)
+        let hi = toSource.applying(to: SIMD3<Double>(1, 0, 1))
+        var rgba = [Float16](repeating: 0, count: w * h * 4)
+        for y in 0..<h {
+            for x in 0..<w {
+                let o = (y * w + x) * 4
+                if x >= edgeX {
+                    rgba[o] = Float16(hi.x)
+                    rgba[o + 1] = Float16(hi.y)
+                    rgba[o + 2] = Float16(hi.z)
+                }
+                rgba[o + 3] = 1
+            }
+        }
+        let image = LinearImage(width: w, height: h, rgba: rgba,
+                                colorSpace: "extendedLinearSRGB", decoderVersion: "synthetic")
+        let g = try graph(image)
+        let on = try renderWorking(g, ca(caRed, caBlue))
+        let off = try renderWorking(g, caBase)
         let row = h / 2
 
-        /// sRGB decode of one display code, in `Double`.
-        func linear(_ v: Float16) -> Double {
-            let x = Double(Float(v))
-            return x <= 0.04045 ? x / 12.92 : pow((x + 0.055) / 1.055, 2.4)
-        }
-
         /// The source **sample coordinate** `u` (the coordinate the kernel hands to `sample_bilinear`)
-        /// that the pixel at `px` was taken from, recovered from its own value.
+        /// that the pixel at `px` was taken from, recovered from its own working-primaries value.
         ///
         /// `sample_bilinear` computes `p = u − 0.5` and blends texels `⌊p⌋` and `⌊p⌋+1`, so for a step
         /// at texels 999/1000 the value *is* `p − 999 = u − 999.5`.
         func samplePosition(_ image: DisplayImage, channel: Int, near: Int) throws -> (u: Double, px: Double) {
             for i in (near - 3)...(near + 3) {
-                let v = linear(image.rgba[(row * w + i) * 4 + channel])
+                let v = Double(Float(image.rgba[(row * w + i) * 4 + channel]))
                 if v > 0.05 && v < 0.95 {
                     return (999.5 + v, Double(i) + 0.5)
                 }
@@ -382,13 +393,20 @@ final class ChromaticAberrationTests: XCTestCase {
         XCTAssertEqual(abs(measuredRed) * halfDiagonal, caRed * halfDiagonal, accuracy: 0.02,
                        "corner displacement at the half diagonal")
 
-        // Green is the reference channel: its sampling coordinate is an integer texel index for every
-        // pixel, so the edge is a hard 0/1 jump with no blend (the display code for linear 1 is
-        // 0.9995 because of the transfer function's float arithmetic, hence the 1 % window).
+        // Green is the reference channel: the working step is exactly `(R = 1, G = 0, B = 1)`, so
+        // green must be zero on both sides of the edge, with no resampling of its own.
         for i in (edgeX - 3)...(edgeX + 2) {
-            let v = linear(on.rgba[(row * w + i) * 4 + 1])
-            XCTAssertTrue(v < 0.01 || v > 0.99, "green is not a hard edge at x = \(i) (v = \(v))")
+            let v = Double(Float(on.rgba[(row * w + i) * 4 + 1]))
+            XCTAssertEqual(v, 0, accuracy: 1e-4, "green moved at x = \(i) (v = \(v))")
         }
+
+        // Only R and B move: green is identical in the CA-on and CA-off working buffers, while the
+        // red/blue step blocks genuinely shift (a no-op fast path would pass the green check alone).
+        XCTAssertEqual(greenHash(on), greenHash(off), "CA moved green")
+        // Green is exactly zero everywhere in both, so this block differs iff R or B moved.
+        XCTAssertNotEqual(blockHash(on, x: edgeX - 8, y: row, size: 16),
+                          blockHash(off, x: edgeX - 8, y: row, size: 16),
+                          "the red/blue step did not move")
     }
 
     // MARK: - path C: CA on top of a crop

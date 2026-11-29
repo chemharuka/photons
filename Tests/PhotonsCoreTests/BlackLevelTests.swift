@@ -1,5 +1,6 @@
 import XCTest
 import Metal
+import simd
 @testable import PhotonsCore
 
 /// 派单 071 — 黑电平校正：S1 线性域里一个**加性**的细粒度黑电平微调。
@@ -110,6 +111,15 @@ final class BlackLevelTests: XCTestCase {
                        "唯一的差别是算法版本号")
         XCTAssertEqual(RenderGraph.blackOffsetKeyToken(edit), "",
                        "0 时源缓冲那趟不存在，键 token 也必须缺席")
+        // 566-A §26 — the source pass itself always exists now (it carries the primaries matrix), so
+        // its token is non-empty even at offset 0; only the additive half is conditional.
+        XCTAssertEqual(RenderGraph.sourcePassKeyToken(offset: 0),
+                       "|src=p\(RenderGraph.primariesVersion)")
+        XCTAssertEqual(RenderGraph.sourcePassKeyToken(offset: 0.007),
+                       "|src=p\(RenderGraph.primariesVersion)|boff=0.00700")
+        XCTAssertTrue(RenderGraph.denoiseBaseKey(identity: "raw-1", blackOffset: 0)
+                        .contains("|src=p\(RenderGraph.primariesVersion)"),
+                      "S1.5's memo must move when the source pass's matrix generation does")
 
         // 非 0：S1 的 material **不动**（它不读这个数了），源缓冲的 token 追加，而且追加的是
         // **内核真正加的那个数**（clamped）。
@@ -345,6 +355,96 @@ final class BlackLevelTests: XCTestCase {
         let resolved = minLuma(try harness.runOffset(source: subBlack, offset: 0.01))
         XCTAssertGreaterThanOrEqual(resolved, 0, "负样本必须被抬到 0 以上：\(resolved)")
         XCTAssertEqual(resolved, 0.004, accuracy: 1e-4)
+    }
+
+    /// 566-A §26 — the source pass now carries 075's exit matrix. The matrix is white-point
+    /// preserving (row sums 1), so a neutral `(v, v, v)` must come out with three equal channels;
+    /// the assertion is on the **shipped kernel**, not on the Swift matrix, because the pass is the
+    /// only place the conversion runs now.
+    func testWorkingPrimariesPassKeepsNeutralGreyNeutral() throws {
+        let harness = try KernelHarness()
+        let matrix = RenderGraph.primariesMatrix(from: ColorPrimaries.decoded,
+                                                 to: ColorPrimaries.working)
+        let greys: [[Float]] = [0.002, 0.05, 0.18, 0.5, 0.9].map { [$0, $0, $0, 1] }
+        let out = try harness.runSourcePass(source: greys, offset: 0, matrix: matrix)
+        let spread = out.map { max($0[0], $0[1], $0[2]) - min($0[0], $0[1], $0[2]) }.max() ?? 0
+        print(String(format: "SOURCE PASS WHITE POINT: max |Δchannel| on neutral grey = %.3e", spread))
+        for (i, row) in out.enumerated() {
+            XCTAssertEqual(row[0], row[1], accuracy: 1e-6,
+                           "neutral \(greys[i][0]) moved R≠G: \(row)")
+            XCTAssertEqual(row[1], row[2], accuracy: 1e-6,
+                           "neutral \(greys[i][0]) moved G≠B: \(row)")
+            XCTAssertEqual(row[3], 1, accuracy: 0, "alpha must ride through untouched")
+        }
+    }
+
+    /// 566-A §26 — the source pass is 「解码 → Rec2020 → 黑电平」, and the offset is additive in the
+    /// **working** primaries. Rendering a synthetic neutral frame and stopping before S1 gives the
+    /// S0 output, i.e. exactly the buffer the offset lands in: the two offsets must differ by 0.006
+    /// on every channel (Rec.2020 domain), and the neutral source must stay neutral.
+    func testTheSourcePassMovesTheBlackOffsetIntoTheWorkingPrimaries() throws {
+        guard MTLCreateSystemDefaultDevice() != nil else { throw XCTSkip("no Metal device") }
+        let w = 16, h = 8
+        var rgba = [Float16](repeating: 0, count: w * h * 4)
+        for i in 0 ..< w * h {
+            rgba[i * 4] = 0.05; rgba[i * 4 + 1] = 0.05
+            rgba[i * 4 + 2] = 0.05; rgba[i * 4 + 3] = 1
+        }
+        let image = LinearImage(width: w, height: h, rgba: rgba,
+                                colorSpace: "extendedLinearSRGB", decoderVersion: "synthetic")
+        func sample(offset: Double) throws -> [Float] {
+            var edit = EditModel.neutral
+            edit.light.blackOffset = offset
+            let graph = try RenderGraph(input: RenderInput(image: image,
+                                                          identity: "source-pass-\(offset)"))
+            let r = try graph.render(edit, options: RenderOptions(
+                scale: 1,
+                display: DisplayOptions(primaries: .sRGB, bitDepth: 16, headroom: 16),
+                useCache: false, wantsPixels: true, stopBefore: .sceneLinear))
+            let img = try XCTUnwrap(r.display)
+            let o = ((h / 2) * w + w / 2) * 4
+            return (0 ..< 3).map { Float(img.rgba[o + $0]) }
+        }
+        let zero = try sample(offset: 0)
+        let lifted = try sample(offset: 0.006)
+        print(String(format: "SOURCE PASS ADD: zero %.6f/%.6f/%.6f lifted %.6f/%.6f/%.6f Δ %.6f/%.6f/%.6f",
+                     zero[0], zero[1], zero[2], lifted[0], lifted[1], lifted[2],
+                     lifted[0] - zero[0], lifted[1] - zero[1], lifted[2] - zero[2]))
+        for c in 0 ..< 3 {
+            XCTAssertEqual(lifted[c] - zero[c], 0.006, accuracy: 1e-4,
+                           "channel \(c): \(zero) → \(lifted)；偏移必须整 0.006")
+        }
+        for c in 1 ..< 3 {
+            XCTAssertEqual(zero[c], zero[0], accuracy: 1e-6,
+                           "中性灰过 Rec2020 矩阵后三通道必须相等：\(zero)")
+        }
+    }
+
+    /// 566-A §26 — a bright, out-of-sRGB-gamut pixel keeps its negative channel through the source
+    /// pass; the matrix must not be paired with a clamp. The sample is the 546 fixture documented in
+    /// §25 (`R 0.741 G 0.524 B −0.083`).
+    func testTheSourcePassKeepsAnOutOfGamutNegativeChannel() throws {
+        guard MTLCreateSystemDefaultDevice() != nil else { throw XCTSkip("no Metal device") }
+        let w = 8, h = 8
+        var rgba = [Float16](repeating: 0, count: w * h * 4)
+        for i in 0 ..< w * h {
+            rgba[i * 4] = 0.741; rgba[i * 4 + 1] = 0.524
+            rgba[i * 4 + 2] = -0.083; rgba[i * 4 + 3] = 1
+        }
+        let image = LinearImage(width: w, height: h, rgba: rgba,
+                                colorSpace: "extendedLinearSRGB", decoderVersion: "synthetic")
+        var edit = EditModel.neutral
+        edit.light.blackOffset = 0
+        let graph = try RenderGraph(input: RenderInput(image: image, identity: "source-pass-gamut"))
+        let r = try graph.render(edit, options: RenderOptions(
+            scale: 1, display: DisplayOptions(primaries: .sRGB, bitDepth: 16, headroom: 16),
+            useCache: false, wantsPixels: true, stopBefore: .sceneLinear))
+        let img = try XCTUnwrap(r.display)
+        let o = ((h / 2) * w + w / 2) * 4
+        print(String(format: "SOURCE PASS GAMUT: in (0.741, 0.524, -0.083) → out (%.5f, %.5f, %.5f)",
+                     Float(img.rgba[o]), Float(img.rgba[o + 1]), Float(img.rgba[o + 2])))
+        XCTAssertLessThan(img.rgba[o + 2], 0,
+                          "超色域负值必须在源缓冲里活下来，而不是被夹成 0：\(img.rgba[o])")
     }
 
     // MARK: - ③b 缓存键：黑电平必须重算，不能命中旧结果（§24.3）
@@ -841,15 +941,42 @@ final class BlackLevelTests: XCTestCase {
             return rows
         }
 
+        /// 566-A §26 — the source pass with a real primaries matrix, for the white-point assertion.
+        func runSourcePass(source: [[Float]], offset: Float,
+                           matrix: simd_float4x4) throws -> [[Float]] {
+            var flat = [Float]()
+            for p in source { flat += p }
+            let src = try texture(width: source.count, height: 1)
+            flat.withUnsafeBytes { buf in
+                src.replace(region: MTLRegionMake2D(0, 0, source.count, 1), mipmapLevel: 0,
+                            withBytes: buf.baseAddress!, bytesPerRow: source.count * 16)
+            }
+            let dst = try texture(width: source.count, height: 1)
+            var value = offset
+            try dispatch(offsetPipeline, from: src, to: dst,
+                         width: source.count, height: 1, params: &value, matrix: matrix)
+            let out = try readback(dst, width: source.count, height: 1)
+            var rows: [[Float]] = []
+            for i in 0 ..< source.count {
+                rows.append(Array(out[(i * 4) ..< (i * 4 + 4)]))
+            }
+            return rows
+        }
+
         private func dispatch<T>(_ pipeline: MTLComputePipelineState, from src: MTLTexture,
                                  to dst: MTLTexture, width: Int, height: Int,
-                                 params: inout T) throws {
+                                 params: inout T,
+                                 matrix: simd_float4x4 = simd_float4x4(diagonal: SIMD4<Float>(repeating: 1))) throws {
             guard let cb = queue.makeCommandBuffer(),
                   let enc = cb.makeComputeCommandEncoder() else { throw XCTSkip("no command buffer") }
             enc.setComputePipelineState(pipeline)
             enc.setTexture(src, index: 0)
             enc.setTexture(dst, index: 1)
             enc.setBytes(&params, length: MemoryLayout<T>.stride, index: 0)
+            // 566-A §26 — the source pass also carries the primaries matrix. This harness feeds
+            // either the identity (the additive-tail cases) or the real matrix (the white-point case).
+            var m = matrix
+            enc.setBytes(&m, length: MemoryLayout<simd_float4x4>.stride, index: 1)
             let threads = MTLSize(width: width, height: height, depth: 1)
             let group = MTLSize(width: min(pipeline.maxTotalThreadsPerThreadgroup, 32), height: 1, depth: 1)
             enc.dispatchThreads(threads, threadsPerThreadgroup: group)
