@@ -13,9 +13,9 @@ import Metal
 ///
 /// §17/§18/§19/§20 — the luma path is:
 ///
-///   1. one **edge-band bilateral** (`r = 4`, `σs = 4 px`, `σr = 4·σ√y`) on the **raw** luma, in the
+///   1. one **edge-band bilateral** (`r = 4`, `σs = 4 px`, `σr = 2.5·σ√y`) on the **raw** luma, in the
 ///      variance-stabilised `√y` domain. It averages along a step rather than across it, and it is
-///      only blended in inside the soft 12-px dilation of the frame's strong edges (`|∇y| ≥ max(p97,
+///      only blended in inside the soft 6-px dilation of the frame's strong edges (`|∇y| ≥ max(p97,
 ///      5σ)`), so flat fields and fine texture never pay for it. Running it in linear `y` at 2.5σ
 ///      was the §20 defect: in the bright half 2.5σ is only a fraction of the local shot noise, so
 ///      the band barely moved. `√y` makes the same threshold mean the same thing everywhere. The
@@ -26,9 +26,11 @@ import Metal
 ///      detail shrunk by its own Wiener weight `w = d²/(d² + (kY·σY·2^(i/2))²)`. Nothing is skipped
 ///      at an edge: the weight is continuous, and a quarter-resolution **fraction-above-1.2σ** map
 ///      pushes `w` back to 1 on busy texture (a lone step does not fill a cell; texture does);
-///   3. the reconstruction is `smoothC + Σ w·d` outside the band and the **bilateral itself** inside
-///      it: the three-level Wiener mixes the two sides of a step across its coarse support and would
-///      widen it by up to 8 px, while the bilateral averages along the step. The soft mask makes the
+///   3. the reconstruction is `smoothC + Σ w·d` outside the band and a **half-and-half** blend of the
+///      bilateral and that reconstruction inside it (566-A §22: the band keeps half of the Wiener
+///      output so the bilateral's own halo cannot take over the texture beside a step). The
+///      three-level Wiener mixes the two sides of a step across its coarse support and would widen
+///      it by up to 8 px, while the bilateral averages along the step. The soft mask makes the
 ///      hand-off continuous.
 ///
 /// The base operator (both axes at 100 %) is calibrated so the real frames' flat grain falls
@@ -58,7 +60,7 @@ enum PostDenoise {
     /// 566-A — the operator generation. Any change that moves a pixel of the S1.5 result must bump
     /// this, because the graph's source-sized result cache is keyed by it: a cached texture from a
     /// previous arithmetic must never answer a request written by this one.
-    static let tuningVersion = 8
+    static let tuningVersion = 9
 
     /// ── parameters, mirrored byte for byte by the shader below ─────────────────────────────────
     private struct Params {
@@ -67,7 +69,7 @@ enum PostDenoise {
         var dim: SIMD4<Int32>    // à-trous step, sample count, bilateral radius, spare
         var f: SIMD4<Float>      // luma enabled, chroma enabled, luma amount, chroma amount
         var tex: SIMD4<Float>    // texture-protection lo/hi for the Wiener weight
-        var xtra: SIMD4<Float>   // bilateral range σ multiplier, edge threshold σ multiple, spare
+        var xtra: SIMD4<Float>   // bilateral range σ multiplier, edge threshold σ multiple, band α
     }
 
     private struct Stats {
@@ -139,7 +141,7 @@ enum PostDenoise {
                        dim: SIMD4(1, 1, 1, 0),
                        f: SIMD4(1, 1, amount(lumaNR), amount(chromaNR)),
                        tex: SIMD4(0.55, 0.65, 0, 0),
-                       xtra: SIMD4(2.5, 5.0, 0, 0))
+                       xtra: SIMD4(2.5, 5.0, 0.5, 0))
         let pso = try pipeline("gmw_mix", device: source.device)
         guard let e = cb.makeComputeCommandEncoder() else { throw RenderError.commandBufferFailed }
         e.setComputePipelineState(pso)
@@ -192,16 +194,16 @@ enum PostDenoise {
         blit.fill(buffer: histG, range: 0..<histG.length, value: 0)
         blit.endEncoding()
 
-        let env = ProcessInfo.processInfo.environment
-        func tuning(_ key: String, _ fallback: Float) -> Float {
-            env[key].flatMap(Float.init) ?? fallback
-        }
+        // 566-A §22 — the fixed operator. There is no runtime knob: every parameter comes from this
+        // table (and the two `amount`s), never from the environment. `bandAlpha = 0.5` keeps half of
+        // the Wiener output inside the edge band; `σr = 2.5·σ√y` is the pre-measured bilateral range.
+        let bandAlpha: Float = 0.5
         var p = Params(size: SIMD4(Int32(w), Int32(h), Int32(qw), Int32(qh)),
                        cfg: SIMD4(kY, kC, 0, 0),
                        dim: SIMD4(1, Int32(samples), 4, 0),
                        f: SIMD4(lumaOn, chromaOn, amountY, amountC),
-                       tex: SIMD4(tuning("GMW_TY_LO", 0.55), tuning("GMW_TY_HI", 0.65), 0, 0),
-                       xtra: SIMD4(tuning("GMW_SR", 4.0), tuning("GMW_EDGE_MULT", 5.0), 0, 0))
+                       tex: SIMD4(0.55, 0.65, 0, 0),
+                       xtra: SIMD4(2.5, 5.0, bandAlpha, 0))
 
         func run(_ name: String, _ configure: (MTLComputeCommandEncoder) -> Void,
                  width: Int, height: Int) throws {
@@ -233,7 +235,7 @@ enum PostDenoise {
                                 threadsPerThreadgroup: MTLSize(width: 1, height: 1, depth: 1))
         es.endEncoding()
 
-        // ── 3 · the edge-band mask: |∇y| ≥ p97, dilated 12 px, softened ───────────────────────
+        // ── 3 · the edge-band mask: |∇y| ≥ p97, dilated 6 px, softened ───────────────────────
         let grad = try scratch("gmw-grad", w, h, .r16Float)
         try run("gmw_grad_hist", { e in
             e.setTexture(planes, index: 0)
@@ -400,6 +402,7 @@ enum PostDenoise {
             e.setTexture(bilateral, index: 4)
             e.setTexture(source, index: 5)
             e.setTexture(mask, index: 6)
+            e.setTexture(grad, index: 7)
             e.setTexture(destination, index: 9)
             e.setBytes(&p, length: MemoryLayout<Params>.stride, index: 0)
             e.setBuffer(stats, offset: 0, index: 1)
@@ -525,7 +528,7 @@ enum PostDenoise {
         st->g = float4(st->g.x, sz, 0.0f, 0.0f);
     }
 
-    // ── 3 · the strong-edge histogram and the 12-px band mask ────────────────────────────────
+    // ── 3 · the strong-edge histogram and the 6-px band mask ────────────────────────────────
     kernel void gmw_grad_hist(texture2d<float, access::read> planes [[texture(0)]],
                               texture2d<float, access::write> grad [[texture(1)]],
                               device atomic_uint *histG [[buffer(1)]],
@@ -551,16 +554,16 @@ enum PostDenoise {
         if (tid != 0u) return;
         uint total = uint(p.size.x) * uint(p.size.y);
         // The 97th percentile of a **raw** gradient on a smooth noisy frame is still noise, and a
-        // 12-px dilation of 3 % of the pixels then covers the whole frame. On real frames the p97 is
+        // 6-px dilation of 3 % of the pixels then covers the whole frame. On real frames the p97 is
         // far above 5σ, so the clamp only removes those false edges (§20). A 4-px checker's own step
         // is ~1.4σ, so it no longer seeds a band either.
         float t = max(gmw_quantile(histG, total, 0.97f), p.xtra.y * st->s.x);
         st->g = float4(t, st->g.y, st->g.z, 0.0f);
     }
 
-    // p97 threshold and a separable ±12 max: a 25×25 square dilation, the same 12-px band the
-    // acceptance measures. The two blur passes below taper the band edge so the bilateral blend has
-    // no hard step of its own.
+    // p97 threshold and a separable ±6 max: a 13×13 square dilation, the same 6-px band 566-A §22
+    // settled on (the wider 12-px band traded too much texture for edge grain). The two blur passes
+    // below taper the band edge so the bilateral blend has no hard step of its own.
     kernel void gmw_edge_max_h(texture2d<float, access::read> grad [[texture(0)]],
                                texture2d<float, access::write> out [[texture(1)]],
                                device const GMWStats *st [[buffer(1)]],
@@ -572,7 +575,7 @@ enum PostDenoise {
         float t = st->g.x;
         float m = 0.0f;
         if (t > 0.0f) {
-            for (int dx = -12; dx <= 12; ++dx) {
+            for (int dx = -6; dx <= 6; ++dx) {
                 int xx = clamp(x + dx, 0, w - 1);
                 if (grad.read(uint2(xx, y)).x >= t) { m = 1.0f; break; }
             }
@@ -588,7 +591,7 @@ enum PostDenoise {
         int x = int(gid.x), y = int(gid.y);
         if (x >= w || y >= h) return;
         float m = 0.0f;
-        for (int dy = -12; dy <= 12; ++dy) {
+        for (int dy = -6; dy <= 6; ++dy) {
             int yy = clamp(y + dy, 0, h - 1);
             m = max(m, src.read(uint2(x, yy)).x);
             if (m >= 1.0f) break;
@@ -741,7 +744,7 @@ enum PostDenoise {
     }
 
     // ── 6 · edge-band bilateral on the **raw** luma: same-side averaging, blended by the soft
-    //        12-px mask. It runs before the Wiener levels (566-A §20): on the Wiener output the
+    //        6-px mask. It runs before the Wiener levels (566-A §20): on the Wiener output the
     //        residual beside a step is structure, which the range test rejects; on the raw picture
     //        it is grain, which is what the bilateral is meant to average.
     kernel void gmw_luma_bilateral(texture2d<float, access::read> src [[texture(0)]],
@@ -893,6 +896,7 @@ enum PostDenoise {
                            texture2d<float, access::read> bil [[texture(4)]],
                            texture2d<float, access::read> src [[texture(5)]],
                            texture2d<float, access::read> mask [[texture(6)]],
+                           texture2d<float, access::read> grad [[texture(7)]],
                            texture2d<float, access::write> out [[texture(9)]],
                            constant GMWParams &p [[buffer(0)]],
                            device const GMWStats *st [[buffer(1)]],
@@ -906,15 +910,21 @@ enum PostDenoise {
         float3 inP = gmw_planes(src.read(gid).rgb);
         float4 a = acc.read(gid);
         float4 c = coarse.read(gid);
-        // In the strong-edge band the **bilateral** result is the luma. The three-level Wiener
+        // In the strong-edge band the **bilateral** result is the luma: the three-level Wiener
         // reconstruction mixes the two sides of a step inside its coarse support and would widen it
-        // by up to 8 px; the bilateral averages along the step and is the one that may own the band.
-        // Everywhere else (flat fields, texture) the Wiener owns it. The mask is already softened,
-        // so the hand-off is continuous.
+        // by up to 8 px, while the bilateral averages along the step. Everywhere else (flat fields,
+        // texture) the Wiener owns it. The mask is already softened, so the hand-off is continuous.
         float yW = lumaCoarse.read(gid).x + lumaAcc.read(gid).x;
         float yB = bil.read(gid).x;
         float band = clamp(mask.read(gid).x, 0.0f, 1.0f);
-        float yDen = yW + band * (yB - yW);
+        // 566-A §22 — inside the band the luma is half Wiener and half bilateral (`α = 0.5`): the
+        // bilateral's along-edge average is worth having, but letting it own the band outright also
+        // erased the fine texture that lives within 6 px of a strong edge. On the step line itself
+        // the hand-off goes fully to the bilateral (which passes the input through there, §21), so
+        // halving the band blend cannot widen a 10–90 % rise.
+        float stepMask = smoothstep(1.5f * st->g.x, 3.0f * st->g.x, grad.read(gid).x);
+        float bandAlpha = p.xtra.z + (1.0f - p.xtra.z) * stepMask;
+        float yDen = yW + band * bandAlpha * (yB - yW);
         float kDen = c.y + a.y;
         float mDen = c.z + a.z;
 
