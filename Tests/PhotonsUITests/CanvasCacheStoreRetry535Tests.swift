@@ -15,7 +15,7 @@ import PhotonsCore
 ///
 ///   1. 平移后切图重复 20 次（20 张不同的 B）：每一次 B 的**第一帧上屏**时 `stores +1`，
 ///      且该 key 能被 `lookup` 命中；
-///   2. 冷启动（无平移）的 0.5 → 1.0 上屏顺序与修复前一致（不误伤 532 的单调门）；
+///   2. 冷启动（无平移）不出现任何 sub-full 上屏：第一帧就是整幅（571-A 的画布二值化契约）；
 ///   3. 缩放到 200% 后切图，第二次进入同一相机时 `hits +1`；
 ///   4. 缓存是「反正要画的那一帧」的副产品：每次存条目都对应一次本来就要发生的上屏，
 ///      `viewRenderCount` / `editRenderCount` 的增量与修复前逐次相等（±0）。
@@ -249,8 +249,9 @@ final class CanvasCacheStoreRetry535Tests: XCTestCase {
                              "the ledger must have seen the attempts it is judging")
     }
 
-    /// ② — cold start has no pan: the present sequence is still 0.5 → 1.0 and the gate stays out.
-    func testColdStartStillPresentsPreviewThenFull() throws {
+    /// ② — cold start has no pan: no sub-full rung ever reaches the layer (571-A), and the first
+    /// real frame is the full one.
+    func testColdStartPresentsNoSubFullRung() throws {
         let photos = try rawFixtures(count: 1)
         let controller = makeController()
         let start = beginSwitch(controller, photos[0], "retry535-cold")
@@ -263,17 +264,12 @@ final class CanvasCacheStoreRetry535Tests: XCTestCase {
         let line = describe(records)
         print("[535] ②  cold start: \(line) · \(regimeAndMemory(controller))")
 
-        guard let preview = records.firstIndex(where: {
-            !$0.fromCanvasCache && $0.decodeScale >= DecodeLadder.previewScale - 1e-4
-                && $0.decodeScale < DecodeLadder.fullScale - 1e-4
-        }) else {
-            return XCTFail("the cold start never presented the 0.5 rung: \(line)")
-        }
-        XCTAssertTrue(records[(preview + 1)...].contains {
+        XCTAssertFalse(records.contains {
+            $0.decodeScale < DecodeLadder.fullScale - 1e-4
+        }, "571-A: the cold start presented a sub-full rung: \(line)")
+        XCTAssertTrue(records.contains {
             !$0.fromCanvasCache && $0.decodeScale >= DecodeLadder.fullScale - 1e-4
-        }, "the 1.0 rung must follow the 0.5 rung: \(line)")
-        XCTAssertEqual(controller.monotonicSuppressedPresents, 0,
-                       "the gate must not touch a cold start")
+        }, "the cold start never presented a full frame from a render: \(line)")
         XCTAssertGreaterThanOrEqual(controller.canvasCacheStores, 1,
                                     "the cold start's on-screen frame must still be cached")
     }

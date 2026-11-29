@@ -560,9 +560,9 @@ public final class LoupeController: NSViewController, HeadroomSource {
     /// 535 — why a frame that reached the present path did not enter the window cache.
     ///
     /// The user's report was **intermittent** (「多试几次后发现有缓存」), so a boolean is not
-    /// evidence: every attempt names the one component that stopped it. The first four are the
-    /// settledness/quality gates the writer already had; the last four are `present`'s early exits,
-    /// where the frame is not drawn at all and therefore had nowhere to be copied from.
+    /// evidence: every attempt names the one component that stopped it. The settledness/quality gates
+    /// the writer already had and `present`'s early exits — where the frame is not drawn at all and
+    /// therefore had nowhere to be copied from — each get their own case.
     public enum CanvasCacheStoreSkipReason: String, CaseIterable, Sendable, Hashable {
         /// `.edit` (a slider drag), or a `.view` that is neither cacheable nor the settled camera.
         case notSettledKind
@@ -570,8 +570,6 @@ public final class LoupeController: NSViewController, HeadroomSource {
         case belowTarget
         /// The zoom bridge is still moving and holds the frame for its end.
         case heldByZoomBridge
-        /// 532's monotonic gate held a softer frame than the one already on screen.
-        case heldByMonotonicGate
         /// A live resize/gesture froze the canvas.
         case heldByFrozenCanvas
         /// The frame was rendered for another canvas and drawn frozen/stretched.
@@ -1822,6 +1820,14 @@ public final class LoupeController: NSViewController, HeadroomSource {
         // it for a frame shows grey, not a black edge. 315: it follows `CanvasBackdrop.current` and is
         // re-read on `.canvasBackdropDidChange` (`observeCanvasBackdrop`).
         container.layer?.backgroundColor = NSColor.canvasMatte.cgColor
+        // 2026-11-27 — stand-in 被拿掉（真帧上屏 / 换图 / 换照片）时，那段 180 ms 的 own-bridge 立刻作废。
+        canvasView.onFirstFramePlaceholderHidden = { [weak self] in
+            guard let self else { return }
+            self.stopStandInBridge()
+            // 2026-11-28 — 真帧上屏（或换照片/离开放大器）：撤下「低清预览」这一行。
+            self.statusChip.showsLowResPreview = false
+            self.layoutStatusChip()
+        }
         canvasView.frame = container.bounds
         canvasView.autoresizingMask = [.width, .height]
         canvasView.controller = self
@@ -2604,7 +2610,15 @@ public final class LoupeController: NSViewController, HeadroomSource {
         if let framing = projection,
            forceAnimation || movesScale(from: previous, to: next, framing: framing) {
             bridging = armZoomBridge(from: previous, to: next, framing: framing, anchor: anchor)
+            // 2026-11-27（用户口径）：「移动和缩放时也要用 1920px 画面做过渡」。
+            // `armZoomBridge` 没有帧纹理就拒绝接管（只有 stand-in 时就是这样），于是档位切换会变成
+            // 一次硬跳。这里让 **stand-in 自己**走同一段 180 ms，逐帧重铺矩形。
+            if !bridging, !reducesMotion, canvasView.isShowingFirstFramePlaceholder {
+                bridging = startStandInBridge(from: previous, to: next)
+            }
         }
+        // 没有过渡时 stand-in 立刻铺到目标镜头（平移与所有非档位变化都走这条）。
+        if !bridging { repositionFirstFramePlaceholder(state: next) }
         if syncsCropOverlayOnCameraChange {
             // A bridge owns the next 180 ms: the frame is drawn at its frame 0 here, which is the
             // picture that is on screen right now. With no bridge the target geometry *is* the picture.
@@ -2714,48 +2728,10 @@ public final class LoupeController: NSViewController, HeadroomSource {
     /// 让状态机做决定是 P2。
     private var presentation = CanvasPresentation()
 
-    // MARK: 532 — the monotonic present gate (cache frame → target frame, never through 0.5)
-    //
-    // The photo switch has three hops today: the 434 cache frame (full canvas, sharp), then the
-    // first rung the new photo's ladder lands (a half-linear rung in the old ladder, upscaled and
-    // visibly soft),
-    // then the target rung. The user's 「缓存正常读取 + 变模糊一点点 + 加载真正的屏幕像素」 is the
-    // middle hop: a frame with fewer pixels than the one already on the screen.
-    //
-    // This gate is **one direction only**: within one cache-hit window (same photo, same camera)
-    // a candidate whose `decodeScale` is *below* the frame already on the layer is held back, while
-    // the development it arrived for keeps running. The target frame (or anything at least as sharp)
-    // passes, and so does every frame after a 10 s deadline — a development that never lands must not
-    // freeze the canvas on the cached frame. `enforcesMonotonicPresentScale` is the reverse gate: off
-    // reproduces the 0.5 sandwich, so the acceptance can be shown to go red for the reason it names.
-    struct MonotonicPresentGate {
-        let photo: String
-        let camera: LoupeViewState
-        /// The `decodeScale` of the frame the cache put on the layer.
-        let floorScale: Float
-        let armedAt: CFAbsoluteTime
-        /// The sharpest frame the gate held back, kept for the deadline (10 s) present.
-        var held: (frame: FrameResult, state: LoupeViewState)?
-        var fallback: DispatchWorkItem?
-    }
-
-    private var monotonicGate: MonotonicPresentGate?
-    /// Reverse gate for `CanvasCacheMonotonic532Tests`; `true` in the app.
-    var enforcesMonotonicPresentScale = true
-    /// 532 ③ — the deadline that releases a held frame when the target rung never arrives. A healthy
-    /// 60 MP development is 0.5–3 s on this machine, so 10 s is the number that never turns a slow
-    /// decode into the blur this ticket removes; a development that is genuinely dead (failed,
-    /// cancelled, file gone) still releases the soft frame in bounded time. A var so the fallback
-    /// test does not wait 10 s.
-    var monotonicPresentTimeout: CFAbsoluteTime = LoupeController.monotonicPresentTimeoutDefault
-    static let monotonicPresentTimeoutDefault: CFAbsoluteTime = 10
-    /// Frames held back by the gate (the middle hop 532 removes), and frames the deadline released.
-    public private(set) var monotonicSuppressedPresents = 0
-    public private(set) var monotonicFallbackPresents = 0
-    /// The present sequence `CanvasCacheMonotonic532Tests` asserts on: `(kind, decodeScale,
-    /// fromCanvasCache)` for every frame that actually reached the layer. Capped at 512 so a long
-    /// session cannot grow it without bound; the tests snapshot `count` per switch. (The geometry log
-    /// above is `presentRecords`; this one is about the *rung* each present carried.)
+    /// The present sequence: `(kind, decodeScale, fromCanvasCache)` for every frame that actually
+    /// reached the layer. Capped at 512 so a long session cannot grow it without bound; the tests
+    /// snapshot `count` per switch. (The geometry log above is `presentRecords`; this one is about
+    /// the *rung* each present carried.)
     public struct FramePresentRecord: Equatable, Sendable {
         public let photo: String
         public let kind: String
@@ -2763,76 +2739,6 @@ public final class LoupeController: NSViewController, HeadroomSource {
         public let fromCanvasCache: Bool
     }
     public private(set) var framePresentLog: [FramePresentRecord] = []
-
-    /// Arm the gate on a canvas-cache present. The floor is the rung the cache answered with — the
-    /// pixels now on the layer.
-    private func armMonotonicPresentGate(photo: String, scale: Float, camera: LoupeViewState) {
-        guard enforcesMonotonicPresentScale, scale > 0 else { return }
-        disarmMonotonicPresentGate()
-        monotonicGate = MonotonicPresentGate(photo: photo, camera: camera, floorScale: scale,
-                                             armedAt: CFAbsoluteTimeGetCurrent(),
-                                             held: nil, fallback: nil)
-    }
-
-    /// Test seam — arm the gate without driving a whole switch (the fallback test's "the target rung
-    /// never returns" window is otherwise indistinguishable from a real one).
-    func armMonotonicPresentGateForTesting(photo: String, scale: Float,
-                                           camera: LoupeViewState = .fit) {
-        armMonotonicPresentGate(photo: photo, scale: scale, camera: camera)
-    }
-
-    /// End the window. A held frame nobody can present any more goes back to the pool it came from.
-    private func disarmMonotonicPresentGate(recycleHeld: Bool = true) {
-        guard let gate = monotonicGate else { return }
-        monotonicGate = nil
-        gate.fallback?.cancel()
-        if recycleHeld, let held = gate.held {
-            OwnedCanvasTexture(texture: held.frame.texture, owner: held.frame.owner)
-                .recycle(on: queue)
-        }
-    }
-
-    /// `true` when this candidate is *softer* than the frame on the layer, in the same window.
-    /// Everything else — a sharper frame, the same rung redrawn, another camera, another photo — is
-    /// allowed through; the gate is one-directional by construction.
-    private func monotonicGateHolds(_ frame: FrameResult, state: LoupeViewState) -> Bool {
-        guard enforcesMonotonicPresentScale, let gate = monotonicGate else { return false }
-        guard CFAbsoluteTimeGetCurrent() - gate.armedAt < monotonicPresentTimeout else {
-            return false
-        }
-        guard frame.photo == gate.photo, state == gate.camera else { return false }
-        return frame.decodeScale < gate.floorScale - 1e-4
-    }
-
-    /// Hold the soft frame and arm the deadline. Replacing a held frame (a second arrival in the same
-    /// window) recycles the one it supersedes instead of leaking it into the graph's pool forever.
-    private func holdForMonotonicGate(_ frame: FrameResult, state: LoupeViewState) {
-        guard var gate = monotonicGate else { return }
-        if let previous = gate.held {
-            OwnedCanvasTexture(texture: previous.frame.texture, owner: previous.frame.owner)
-                .recycle(on: queue)
-        }
-        gate.held = (frame, state)
-        gate.fallback?.cancel()
-        let delay = max(0, monotonicPresentTimeout
-                            - (CFAbsoluteTimeGetCurrent() - gate.armedAt))
-        let photo = gate.photo
-        let item = DispatchWorkItem { [weak self] in
-            self?.monotonicFallbackFired(photo: photo)
-        }
-        gate.fallback = item
-        monotonicGate = gate
-        DispatchQueue.main.asyncAfter(deadline: .now() + delay, execute: item)
-    }
-
-    /// The target rung never came (a failed / cancelled development, or one still running after the
-    /// deadline). Release the sharpest held frame — the canvas must move on, soft or not.
-    private func monotonicFallbackFired(photo: String) {
-        guard let gate = monotonicGate, gate.photo == photo, let held = gate.held else { return }
-        disarmMonotonicPresentGate(recycleHeld: false)
-        monotonicFallbackPresents += 1
-        present(frame: held.frame, renderMilliseconds: 0, state: held.state, origin: "fallback")
-    }
 
     /// 054: where the photograph sat inside `canvasTexture`, in canvas pixels, and the canvas it was
     /// normalised against. `cancelZoomBridge` re-presents that same texture with `window: .whole`; without
@@ -5228,11 +5134,12 @@ public final class LoupeController: NSViewController, HeadroomSource {
 
     public func canvasContextMenu(for event: NSEvent) -> NSMenu? {
         _ = event
-        guard let session, session.mode == .loupe, session.anchorID != nil else { return nil }
-        let menu = NSMenu()
-        menu.autoenablesItems = false
-        AutoAdjustMenuBuilder.attach(to: menu, session: session, target: autoAdjustMenuTarget)
-        return menu
+        // 2026-11-28（用户口径）：「对着画布右键，不要出现『自动调整』，暂时不提供对画布右键的选项」。
+        // 整个画布右键菜单**暂时关掉**：`LoupeCanvasView.menu(for:)` 拿到 nil 会落到 `super`（同样是
+        // nil），所以右键在画布上什么都不弹。`autoAdjustMenuTarget` / `AutoAdjustMenuBuilder` 原样留着
+        // ——网格、胶片条、浏览器那三个面的右键菜单不经过这里，不受影响。
+        // 恢复时把下面这行换回：guard … → NSMenu → `AutoAdjustMenuBuilder.attach(to:session:target:)`。
+        return nil
     }
 
     /// The projection the crop layout is built from at the current camera.
@@ -6842,11 +6749,8 @@ public final class LoupeController: NSViewController, HeadroomSource {
             finishWhiteBalancePreview()
         }
         // Nothing that was in flight belongs to the camera that is now on screen: a bridge would
-        // carry the old picture over the new one, and a held frame is for a photo nobody is looking at.
+        // carry the old picture over the new one.
         cancelZoomBridge()
-        // 532 — a cache-hit window belongs to the photo (and camera) leaving the screen; its held soft
-        // frame must not outlive it.
-        disarmMonotonicPresentGate()
         // The pointer's reading is a pixel of the picture that is going away: clear the row rather
         // than let it keep reporting a brightness nobody is looking at.
         pointerExited()
@@ -7298,6 +7202,7 @@ public final class LoupeController: NSViewController, HeadroomSource {
         }
         standinInstalls += 1
         firstFramePlaceholderToken = nil
+        stopStandInBridge()      // 新位图接管，旧的那段过渡作废
         // 284 — a legacy preview (and the empty-cache path's generated JPEG) is 8-bit sRGB. Redraw
         // it into Display P3 so every stand-in bitmap is in the same space as the HD cache; the
         // EDR surface would colour-manage it anyway, but keeping the bitmap honest is what the
@@ -7309,8 +7214,80 @@ public final class LoupeController: NSViewController, HeadroomSource {
         firstFramePlaceholderPixelSize = pixels
         canvasView.showFirstFramePlaceholder(placeholder,
                                             contentRect: firstFramePlaceholderContentRect(imageSize: pixels))
+        // 2026-11-28（用户口径）：「全尺寸照片未加载时，要出『低清预览』的提示」——画布上此刻是 1920
+        // stand-in，状态条加一行说明；真帧上屏时由 `onFirstFramePlaceholderHidden` 撤下。
+        statusChip.showsLowResPreview = true
+        layoutStatusChip()
         presentation.show(.placeholder(ThumbFrame(photo: photo, pixelSize: pixels)), reason: "standin")
         firstFramePlaceholderMilliseconds = (CACurrentMediaTime() - startedAt) * 1000
+    }
+
+    // MARK: - the stand-in's own stop-change animation
+
+    /// 2026-11-27 — `true` 期间画布上是一张随镜头走的 1920 stand-in，没有帧纹理可给 `LoupeZoomBridge`。
+    private var standInBridge: (start: CFTimeInterval, from: CGRect, to: CGRect, duration: CFTimeInterval)?
+    private var standInBridgeTicker: Timer?
+
+    /// Animate the stand-in from `old` to `new` over the stop bridge's own 180 ms.
+    ///
+    /// Returns `true` when the animation took over (the caller then must **not** also snap the rect).
+    /// The rect comes from the same `firstFramePlaceholderContentRect`, so the stand-in's start and
+    /// end are exactly what a snap would have produced — only the 180 ms in between is new.
+    private func startStandInBridge(from old: LoupeViewState, to new: LoupeViewState) -> Bool {
+        guard canvasView.firstFramePlaceholderImage != nil else { return false }
+        let from = firstFramePlaceholderContentRect(imageSize: firstFramePlaceholderPixelSize, state: old)
+        let to = firstFramePlaceholderContentRect(imageSize: firstFramePlaceholderPixelSize, state: new)
+        guard from != to else { return false }
+        stopStandInBridge()
+        standInBridge = (CACurrentMediaTime(), from, to, LoupeZoomBridge.defaultDuration)
+        let timer = Timer(timeInterval: Self.zoomBridgeInterval, repeats: true) { [weak self] _ in
+            self?.tickStandInBridge()
+        }
+        timer.tolerance = 0
+        RunLoop.main.add(timer, forMode: .common)
+        standInBridgeTicker = timer
+        tickStandInBridge()
+        return true
+    }
+
+    /// One tick: smoothstep like the texture bridge's feel, then hand over at `p = 1`.
+    private func tickStandInBridge() {
+        guard let bridge = standInBridge,
+              let image = canvasView.firstFramePlaceholderImage else {
+            stopStandInBridge()
+            return
+        }
+        let raw = (CACurrentMediaTime() - bridge.start) / max(bridge.duration, 1e-6)
+        let p = min(max(raw, 0), 1)
+        let e = p * p * (3 - 2 * p)
+        func lerp(_ a: CGFloat, _ b: CGFloat) -> CGFloat { a + (b - a) * CGFloat(e) }
+        let rect = CGRect(x: lerp(bridge.from.minX, bridge.to.minX),
+                          y: lerp(bridge.from.minY, bridge.to.minY),
+                          width: lerp(bridge.from.width, bridge.to.width),
+                          height: lerp(bridge.from.height, bridge.to.height))
+        _ = image                     // 位图不变，只挪框（同上：重装会白一帧）
+        canvasView.setFirstFramePlaceholderContentRect(rect)
+        if p >= 1 { stopStandInBridge() }
+    }
+
+    private func stopStandInBridge() {
+        standInBridgeTicker?.invalidate()
+        standInBridgeTicker = nil
+        standInBridge = nil
+    }
+
+    /// 2026-11-27 — 「1:1 还没解出来时，1920 低清图也要能缩放」。
+    ///
+    /// 装上去那一刻算出的矩形只对那一刻的镜头成立；之后每一次镜头变化（滚轮、捏合、倍率档、
+    /// 拖拽平移、双击、⌘=/⌘−）都走 `setViewState`，所以在这里把同一张位图重新铺到新取景上。
+    /// 不重新解码、不请求帧 —— 就是一次 `contentRect` 的重算；没有 stand-in 时零成本返回。
+    private func repositionFirstFramePlaceholder(state: LoupeViewState) {
+        guard canvasView.isShowingFirstFramePlaceholder else { return }
+        let rect = firstFramePlaceholderContentRect(imageSize: firstFramePlaceholderPixelSize, state: state)
+        // **只挪框，不重装图**：`showFirstFramePlaceholder` 会 `installSurface()` 换一张新图层，
+        // 每拖一格都换 = 画布反复空一帧（用户看到的「像素全丢、只剩空白」）。`setContentRect`
+        // 只改 frame，图层与已经上传的位图都不动。
+        canvasView.setFirstFramePlaceholderContentRect(rect)
     }
 
     /// 283 — the rectangle the stand-in occupies, in canvas points. It is the **photograph's** rect
@@ -8170,10 +8147,6 @@ public final class LoupeController: NSViewController, HeadroomSource {
                 present(frame: cached.frameResult(photo: key.photo), renderMilliseconds: 0,
                         state: job.state, fromCanvasCache: true, cachePhoto: key.photo,
                         origin: "cache")
-                // 532 — the frame on the layer is the *full* canvas. From here until the target rung
-                // lands, a 0.5 preview is not allowed to replace it (the user's 「变模糊一点点」).
-                armMonotonicPresentGate(photo: key.photo, scale: Float(predictedScale),
-                                        camera: job.state)
                 if !rendersAfterCanvasCacheHit { return }
             }
         }
@@ -9514,34 +9487,13 @@ public final class LoupeController: NSViewController, HeadroomSource {
             return
         }
         // 535 — this frame is on its way to the layer, so it is one store attempt. A refusal that
-        // the request already decided (edit drag / preview rung / coarser rung) is counted here,
+        // the request already decided (edit drag / preview rung) is counted here,
         // once; the early exits below count themselves only when the frame was otherwise eligible.
         if let storeAttempt {
             canvasCacheStoreAttempts += 1
             if let reason = storeAttempt.reason {
                 recordCanvasCacheStoreSkip(reason, storeAttempt)
             }
-        }
-        // 532 — **the monotonic resolution gate**, before any work: inside a cache-hit window a frame
-        // with fewer pixels than the one on the layer is held, not drawn. It is released by the target
-        // rung (or anything at least as sharp) or by the 10 s deadline, and only ever when the photo and
-        // camera are the ones the window was armed for. A cache present itself bypasses the gate: it is
-        // what arms it.
-        if !fromCanvasCache {
-            if monotonicGateHolds(frame, state: state) {
-                monotonicSuppressedPresents += 1
-                // 535 — an otherwise-storable frame was held by 532's gate: name it, but do not
-                // keep its key. The frame already on the layer is sharper, and storing this one
-                // would replace that entry (the soft identity is the same).
-                if let storeAttempt, storeAttempt.reason == nil {
-                    recordCanvasCacheStoreSkip(.heldByMonotonicGate, storeAttempt)
-                }
-                holdForMonotonicGate(frame, state: state)
-                return
-            }
-            // Any other frame ends the window (the target landed, the camera moved, or the deadline
-            // passed); its held soft frame is no longer needed.
-            disarmMonotonicPresentGate()
         }
         // 440 — the ownership travels **with** the texture. `makeFrame` stamped `.graph(the graph)`;
         // a canvas-cache hit's `frameResult()` carries `.cacheCopy`. Nothing below decides it again.
@@ -9825,8 +9777,8 @@ public final class LoupeController: NSViewController, HeadroomSource {
         }
         if let caps = frame.capabilities { session?.recordCapabilities(caps) }
         // 532 — the frame is on the layer: record which frame it was, in order. The sequence is the
-        // acceptance's evidence (cache frame → target frame, with no softer frame in between) and it
-        // is written here, on the one path every present goes through.
+        // observation surface the present-order suites read; it is written here, on the one path
+        // every present goes through.
         lastPresentedScale = frame.decodeScale
         framePresentLog.append(FramePresentRecord(photo: frame.photo, kind: origin,
                                                   decodeScale: frame.decodeScale,
