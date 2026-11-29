@@ -1745,8 +1745,8 @@ public final class RenderGraph {
     /// textures are source-sized and graph-owned, not pool textures.
     private struct GMWCache {
         /// `RenderGraph.denoiseBaseKey(identity:blackOffset:)` — everything that moves the
-        /// operator's own output. The two amounts are a pointwise mix on top of `base`, not part of
-        /// the key.
+        /// operator's own output, including the source pass's primaries generation (§26). The two
+        /// amounts are a pointwise mix on top of `base`, not part of the key.
         let key: String
         let luma: Double
         let chroma: Double
@@ -1758,21 +1758,24 @@ public final class RenderGraph {
         let result: MTLTexture
     }
     private var gmwCache: GMWCache?
-    /// 566-A §24 — the **decoded source with the black offset added**, keyed by
-    /// `(identity, blackOffset)`.
+    /// 566-A §26 — the **decoded source converted to the working primaries and lifted by the black
+    /// offset**, keyed by `(identity, blackOffset, primariesVersion)`.
     ///
-    /// It is deliberately not part of the decode cache: dragging 黑电平 must not re-decode (1–2 s at
-    /// 60 MP), it may only re-derive this one pointwise pass. `identity` is the decoder's own
-    /// `DecodeInputs` digest, so a new development invalidates it; the offset is the clamped document
-    /// value, so a hand-edited out-of-envelope number cannot alias two pictures.
-    private struct BlackOffsetCache {
+    /// The pass is the same one §24 added, now also carrying 075's exit matrix (`decoded` linear
+    /// sRGB → `working` Rec.2020). It is deliberately not part of the decode cache: dragging 黑电平
+    /// must not re-decode (1–2 s at 60 MP), it may only re-derive this one pointwise pass. `identity`
+    /// is the decoder's own `DecodeInputs` digest, so a new development invalidates it; the offset is
+    /// the clamped document value; the primaries generation separates a matrix change from a stale
+    /// texture without re-decoding. Two hand-edited out-of-envelope offsets cannot alias either.
+    private struct SourcePassCache {
         let identity: String
         let offset: Double
+        let primariesVersion: Int
         let width: Int
         let height: Int
         let texture: MTLTexture
     }
-    private var blackOffsetCache: BlackOffsetCache?
+    private var sourcePassCache: SourcePassCache?
     /// P1e — the `showMask` overlay's own reuse slot: the display frame with the overlay painted, plus
     /// the key it was painted for.
     ///
@@ -2408,8 +2411,9 @@ public final class RenderGraph {
     ///     buffer, not a cache the linear pass may serve from.
     ///   · `edit.keyMaterial(.sceneLinear)` — the levels (`blk`/`wht` sliders), the exposure gain,
     ///     white balance (a decode input, so the identity moves with it) and highlight recovery.
-    ///     566-A §24 removed 071's `blackOffset` from this material (S1 no longer adds it); the
-    ///     offset pass names it in `blackOffsetMaterialSuffix`, which `s1Key` appends below.
+    ///     566-A §24 removed 071's `blackOffset` from this material (S1 no longer adds it); §26's
+    ///     source pass names both the primaries generation and the offset in
+    ///     `sourcePassMaterialSuffix`, which `s1Key` appends below.
     ///
     /// **What is deliberately absent** is everything from S1.6 down — mask adjustments, the curve, the
     /// tone map's contrast/highlights/shadows, colour, vignette, display — which is why a blue step
@@ -2460,7 +2464,7 @@ public final class RenderGraph {
     private func s1Key(_ edit: EditModel, _ plan: Plan) -> String {
         guard !s1KeyIncludesRedGroup else {
             return plan.keys.key(for: .sceneLinear) + gmwMaterialSuffix(edit)
-                + blackOffsetMaterialSuffix(edit)
+                + sourcePassMaterialSuffix(edit)
         }
         var stripped = edit
         stripped.light.blacks = 0
@@ -2472,7 +2476,7 @@ public final class RenderGraph {
             .add(stripped.keyMaterial(.sceneLinear))
             .canonical
         return KeyBuilder.digest(of: canonical) + gmwMaterialSuffix(edit)
-            + blackOffsetMaterialSuffix(stripped)
+            + sourcePassMaterialSuffix(stripped)
     }
 
     /// 566-A §12 — S1.5 lives before S0, so **S1's own slot** and every stage key must name the two
@@ -2484,21 +2488,30 @@ public final class RenderGraph {
         return "|gmw=v\(PostDenoise.tuningVersion):\(e.nonBayerLuminanceNR):\(e.nonBayerColorNR)"
     }
 
-    /// 566-A §24 — the black offset is a source pass now, so it moves **every** stage's input, not
-    /// only S1's. Empty at 0 (and skipped on the decode path, which shows the decoder's own buffer),
-    /// so every pre-566 key and the `--nr 0 --cnr 0` identity keep their bytes.
-    ///
-    /// Exposed as a `static` because `BlackLevelTests` has to assert two things about it: the token
-    /// is empty at 0 (S1's material no longer names the offset at all), and it separates adjacent
-    /// slider ticks (the cache must never serve one lift for another).
+    /// 566-A §24 — the black offset's own token. Empty at 0, so a document that never touched 黑电平
+    /// does not name it (and S1's material no longer names the offset at all). Exposed as a `static`
+    /// because `BlackLevelTests` asserts both halves: empty at 0, and adjacent slider ticks differ.
     static func blackOffsetKeyToken(_ edit: EditModel) -> String {
         let value = edit.light.clampedBlackOffset
         guard value != 0 else { return "" }
         return "|boff=" + String(format: "%.5f", value)
     }
 
-    private func blackOffsetMaterialSuffix(_ edit: EditModel) -> String {
-        RenderGraph.blackOffsetKeyToken(edit)
+    /// 566-A §26 — the source pass is **always** in the key now: it carries the decoded → working
+    /// primaries matrix, so a primaries-generation change must invalidate every downstream stage
+    /// (and S1.5) even when the black offset is 0. The additive tail is named only when it runs;
+    /// the decode path passes `offset: 0` because it shows the decoder's buffer plus the matrix.
+    ///
+    /// Unlike `blackOffsetKeyToken`, this token is **never empty** — that is the structural change
+    /// §26 asks for. `--nr 0 --cnr 0` no longer reproduces the pre-§26 bytes because the matrix
+    /// moved (and with it the float16 rounding), which is expected and reported, not pinned.
+    static func sourcePassKeyToken(offset: Double) -> String {
+        "|src=p\(primariesVersion)"
+            + (offset == 0 ? "" : "|boff=" + String(format: "%.5f", offset))
+    }
+
+    private func sourcePassMaterialSuffix(_ edit: EditModel) -> String {
+        RenderGraph.sourcePassKeyToken(offset: edit.light.clampedBlackOffset)
     }
 
     // MARK: render
@@ -2668,19 +2681,20 @@ public final class RenderGraph {
         /// share a downstream stage-cache entry. Empty at 0/0 (and on the decode path), so the goldens
         /// and the `--nr 0 --cnr 0` identity keep their keys.
         let gmwKeySuffix: String = gmwActive ? gmwMaterialSuffix(edit) : ""
-        // 566-A §24 — the black offset runs on the decoded source, before S1.5 and S0, so it is part
-        // of every stage key exactly like the denoise token. Empty at 0, so a document that never
-        // touched 黑电平 keeps every pre-566 key (and its recorded goldens) byte for byte. The decode
-        // path (「显示原图」) does not apply it — that view is the decoder's own buffer — so it takes
-        // no token either.
+        // 566-A §26 — the source pass (decoded → working primaries, then the black offset) runs on
+        // the decoded buffer, before S1.5 and S0. Its key names the primaries generation and the
+        // offset, and it reaches every stage exactly like the denoise token: a frame whose source
+        // bytes moved must never be served a cached S0/S1/S3. The decode path (「显示原图」) applies
+        // the matrix but not the document's offset — that view is the decoder's own buffer — so its
+        // suffix carries `src=p…` and no `boff`.
         let blackOffset = edit.light.clampedBlackOffset
-        let offsetActive = !decodeOnly && blackOffset != 0
-        let offsetKeySuffix: String = offsetActive ? blackOffsetMaterialSuffix(edit) : ""
+        let sourcePassOffset = decodeOnly ? 0 : blackOffset
+        let sourcePassKeySuffix = RenderGraph.sourcePassKeyToken(offset: sourcePassOffset)
         let compositeStage = usesStageCache
             ? stages.last { RenderGraph.ownsGenericCacheEntry($0) } : nil
         let compositeKey = compositeStage.map {
             compositeKey(edit, plan, stage: $0, tilingSuffix: tilingSuffix, semanticSuffix: semanticSuffix)
-                + gmwKeySuffix + offsetKeySuffix
+                + gmwKeySuffix + sourcePassKeySuffix
         }
         var firstStage = 0
         if usesStageCache, let compositeStage, let compositeKey,
@@ -2702,13 +2716,15 @@ public final class RenderGraph {
                                              dependency: .pointwise, tiled: false)
             }
         }
-        // 566-A §24 — the black offset is a **source** pass: it runs before S1.5 and before 修复, on
-        // the decoded buffer, so the denoiser, S0 and S1 all see lifted values. At 0 nothing is
-        // allocated or encoded and `current` stays the decode (the pre-566 byte-for-byte frame).
-        if firstStage == 0, offsetActive {
-            current = try offsetSource(cb: cb, from: current,
-                                       identity: input.identity, offset: blackOffset,
-                                       transientOnly: options.stopBefore != nil)
+        // 566-A §26 — the source pass is **not optional**: it carries 075's exit matrix (decoded
+        // linear sRGB → working Rec.2020) and then the black offset. It runs before S1.5 and before
+        // 修复, so the denoiser, S0 and S1 all see working-primaries, lifted values. At offset 0
+        // only the additive tail is skipped; the pass still runs, so the 0/0 byte identity of the
+        // pre-§26 pipeline is intentionally gone (the matrix changed buffer and rounding).
+        if firstStage == 0 {
+            current = try sourcePass(cb: cb, from: current,
+                                     identity: input.identity, offset: sourcePassOffset,
+                                     transientOnly: options.stopBefore != nil)
         }
         // 566-A §12 — S1.5 runs on the **decoded buffer**, before S0 and before 修复. Nothing below
         // changes: S0 samples this texture exactly as it sampled the decode, so any canvas, window or
@@ -2738,9 +2754,9 @@ public final class RenderGraph {
                 // 566-A §12: every stage reads S1.5's source-sized output, so the two amounts and
                 // the operator generation are part of **every** key, not only the curve's.
                 + gmwKeySuffix
-                // 566-A §24: the black offset moved the source before S0, so it is part of every
-                // stage's key for the same reason.
-                + offsetKeySuffix
+                // 566-A §26: the source pass (primaries matrix + black offset) moved the source
+                // before S0, so its token is part of every stage's key for the same reason.
+                + sourcePassKeySuffix
 
             // 249 — 修复 runs **first**, on the decoded source grid, and S0 below consumes its
             // output. The stage's texture is `sourceSize`, not `plan.canvas`; the generic stage cache
@@ -2815,15 +2831,16 @@ public final class RenderGraph {
                 guard let table, let atlas = atlasCache else {
                     throw RenderError.executeFailed("local stage without an atlas")
                 }
-                // 566-A §24 — the atlas and S1.6 read the stage above them (`current`), and offset/denoise
-                // now move that buffer without moving the **chain's own links** (S1's material no longer
-                // carries `boff`). Their private slots must name both source tokens too, or a red step
-                // would serve the previous frame's local output. The generic `key` above already does;
-                // these two strings are built separately for the in-place update.
+                // 566-A §26 — the atlas and S1.6 read the stage above them (`current`), and the source
+                // pass (primaries matrix + black offset) / denoise now move that buffer without moving
+                // the **chain's own links** (S1's material no longer carries `boff`). Their private
+                // slots must name both source tokens too, or a red step would serve the previous
+                // frame's local output. The generic `key` above already does; these two strings are
+                // built separately for the in-place update.
                 let atlasKey = plan.keys.key(for: .maskAtlas) + tilingSuffix + semanticSuffix
-                    + gmwKeySuffix + offsetKeySuffix
+                    + gmwKeySuffix + sourcePassKeySuffix
                 let localKey = plan.keys.key(for: .localApply) + tilingSuffix + semanticSuffix
-                    + gmwKeySuffix + offsetKeySuffix
+                    + gmwKeySuffix + sourcePassKeySuffix
                 let applyKeys = Dictionary(uniqueKeysWithValues: edit.activeMasks.map { ($0.id, $0.applyKey) })
 
                 // (a) nothing moved: the whole stage is a hit.
@@ -3729,7 +3746,7 @@ public final class RenderGraph {
         atlasCache = nil
         localEntry = nil
         gmwCache = nil
-        blackOffsetCache = nil
+        sourcePassCache = nil
         // 160 — the statistics proxy is cheap to remeasure and must not outlive an explicit cache
         // invalidation (the held bytes are small, but the "give it all back" contract is literal).
         dehazeStats = nil
@@ -3753,8 +3770,8 @@ public final class RenderGraph {
             bytes += g.base.width * g.base.height * 8
             bytes += g.result.width * g.result.height * 8
         }
-        if let o = blackOffsetCache {
-            bytes += o.texture.width * o.texture.height * 8
+        if let o = sourcePassCache {
+            bytes += o.texture.width * o.texture.height * 16    // 566-A §26: rgba32Float
         }
         if let a = atlasPool {
             bytes += a.texture.width * a.texture.height * 2 * a.texture.arrayLength
@@ -4316,13 +4333,9 @@ public final class RenderGraph {
                 h0: keystone.0, h1: keystone.1, h2: keystone.2)
             let enc = try encoder(cb, p, in: src, out: out)
             enc.setBytes(&params, length: MemoryLayout<S0Params>.stride, index: 0)
-            // 075 — the **exit matrix**: what the decoder wrote (linear sRGB) → the graph's working
-            // primaries. A separate buffer (index 1) rather than a field of `S0Params`, whose 112
-            // bytes `ChromaticAberrationTests` pins on both sides; the numbers come from
-            // `ColorPrimaries`, never from literals here or in the kernel.
-            var primaries = RenderGraph.primariesMatrix(from: ColorPrimaries.decoded,
-                                                        to: ColorPrimaries.working)
-            enc.setBytes(&primaries, length: MemoryLayout<simd_float4x4>.stride, index: 1)
+            // 566-A §26 — the 075 exit matrix is not here any more. It runs on the decoded source
+            // (`s1_4_black_offset.metal`), before S1.5 and S0, so S0 is geometry only and samples a
+            // working-primaries buffer.
             dispatch(enc, p, plan.canvas)
             enc.endEncoding()
 
@@ -4738,10 +4751,11 @@ public final class RenderGraph {
             let linear = options.display.linearOutput
             let p = try kernels.pipeline(file: "s4_display",
                                          function: linear ? "s4_display_linear" : "s4_display")
-            // 075: the source is the **working** space, not sRGB — the S0 exit matrix put every
-            // number into it. `primariesMatrix` is exhaustive over (source, target) and returns the
-            // exact identity only when the two are equal; the kernel's `p.a.x` flag mirrors that
-            // same comparison so the fast path and the matrix can never disagree.
+            // 075/566-A §26: the source is the **working** space, not sRGB — the source pass on the
+            // decoded buffer put every number into it (the matrix used to sit at S0's exit).
+            // `primariesMatrix` is exhaustive over (source, target) and returns the exact identity
+            // only when the two are equal; the kernel's `p.a.x` flag mirrors that same comparison so
+            // the fast path and the matrix can never disagree.
             let target = RenderGraph.outputPrimaries(options.display.primaries)
             let matrix = RenderGraph.primariesMatrix(from: ColorPrimaries.working, to: target)
             // 503 — `.z` is the picture's ceiling (linear), applied by **both** exits after the
@@ -6618,27 +6632,30 @@ private func dispatchSharpenTile(_ enc: MTLComputeCommandEncoder, _ size: ImageS
     /// changes, so a preview-sized graph never holds export-sized buffers.
     private var scratchTextures: [String: MTLTexture] = [:]
 
-    /// 566-A §24 — the decoded source with the black offset added, memoised by
-    /// `(identity, blackOffset)`. `transientOnly` is the `stopBefore` probe: it may compute the exact
-    /// buffer but must not replace the on-screen memo.
+    /// 566-A §24/§26 — the **source pass**: decoded linear sRGB → working primaries, then the black
+    /// offset, memoised by `(identity, blackOffset, primariesVersion)`. `transientOnly` is the
+    /// `stopBefore` probe: it may compute the exact buffer but must not replace the on-screen memo.
     ///
-    /// This pass exists so the denoiser (and 修复, S0, S1) see the negative channel values the decoder
-    /// really produced, lifted where the document's 黑电平 says they are information rather than a
-    /// band to clamp. It is one pointwise add and only encoded when the offset is non-zero.
-    private func offsetSource(cb: MTLCommandBuffer, from source: MTLTexture, identity: String,
-                              offset: Double, transientOnly: Bool) throws -> MTLTexture {
+    /// The matrix is 075's exit matrix, moved off S0. Everything above this pass — the denoiser, 修复,
+    /// S0, S1 — now reads working-primaries values, and `blackOffset` is still added *before* S1's
+    /// exposure gain. Because the matrix is not optional the pass always runs on a render; only the
+    /// additive tail disappears at `offset == 0`.
+    private func sourcePass(cb: MTLCommandBuffer, from source: MTLTexture, identity: String,
+                            offset: Double, transientOnly: Bool) throws -> MTLTexture {
         let w = source.width, h = source.height
-        if !transientOnly, let cache = blackOffsetCache,
+        let generation = RenderGraph.primariesVersion
+        if !transientOnly, let cache = sourcePassCache,
            cache.identity == identity, cache.offset == offset,
+           cache.primariesVersion == generation,
            cache.width == w, cache.height == h {
             return cache.texture
         }
         let out: MTLTexture
         if transientOnly {
-            out = try scratch("black-offset-transient", width: w, height: h,
-                              format: .rgba16Float)
+            out = try scratch("source-pass-transient", width: w, height: h,
+                              format: .rgba32Float)
         } else {
-            out = try makeGMWResultTexture(width: w, height: h)
+            out = try makeSourcePassTexture(width: w, height: h)
         }
         let pso = try kernels.pipeline(file: "s1_4_black_offset", function: "s1_4_black_offset")
         guard let enc = cb.makeComputeCommandEncoder() else { throw RenderError.commandBufferFailed }
@@ -6647,21 +6664,33 @@ private func dispatchSharpenTile(_ enc: MTLComputeCommandEncoder, _ size: ImageS
         enc.setTexture(out, index: 1)
         var value = Float(offset)
         enc.setBytes(&value, length: MemoryLayout<Float>.stride, index: 0)
+        // The one matrix, from `ColorPrimaries` — no literals here or in the kernel. It is
+        // white-point preserving (row sums 1), so a neutral source stays neutral.
+        var primaries = RenderGraph.primariesMatrix(from: ColorPrimaries.decoded,
+                                                    to: ColorPrimaries.working)
+        enc.setBytes(&primaries, length: MemoryLayout<simd_float4x4>.stride, index: 1)
         dispatch(enc, pso, ImageSize(width: w, height: h))
         enc.endEncoding()
         if !transientOnly {
-            blackOffsetCache = BlackOffsetCache(identity: identity, offset: offset,
-                                                width: w, height: h, texture: out)
+            sourcePassCache = SourcePassCache(identity: identity, offset: offset,
+                                              primariesVersion: generation,
+                                              width: w, height: h, texture: out)
         }
         return out
     }
 
-    /// 566-A §24 — the S1.5 memo's identity: the decoder's digest, the black offset the source was
-    /// lifted by, and the operator generation. All three move the picture the operator computes.
-    /// Exposed so a test can assert the strings really differ — "the key includes it" must be
-    /// checkable, not a comment.
+    /// 566-A §26 — the generation of the source pass's colour conversion. Bumping it invalidates the
+    /// source-pass and S1.5 memos (a matrix change must never serve a texture computed with the old
+    /// one); it is in both keys, so "the key includes it" is checkable, not a comment.
+    static let primariesVersion = 1
+
+    /// 566-A §24/§26 — the S1.5 memo's identity: the decoder's digest, the black offset the source
+    /// was lifted by, the source pass's primaries generation and the operator generation. All four
+    /// move the picture the operator computes. Exposed so a test can assert the strings really
+    /// differ — "the key includes it" must be checkable, not a comment.
     static func denoiseBaseKey(identity: String, blackOffset: Double) -> String {
-        "\(identity)|boff=\(String(format: "%.5f", blackOffset))"
+        "\(identity)|src=p\(primariesVersion)"
+            + "|boff=\(String(format: "%.5f", blackOffset))"
             + "|gmw=v\(PostDenoise.tuningVersion)"
     }
 
@@ -6722,6 +6751,26 @@ private func dispatchSharpenTile(_ enc: MTLComputeCommandEncoder, _ size: ImageS
                                 width: w, height: h, base: base, result: result)
         }
         return result
+    }
+
+    /// 566-A §26 — the source pass's result is **float32**, not float16. It carries the 075 matrix,
+    /// and S0 resamples it. Storing the converted value in half precision and then resampling is
+    /// *not* the same arithmetic as resampling the decoder's half-precision source and converting
+    /// afterwards: the quantization lands on the other side of the interpolation. On a 480×360
+    /// synthetic frame that difference is ~5 half-float steps at the vignette probe (0.28 luma),
+    /// which is enough to move a window-vs-whole ratio past its 0.2 % tolerance. Float32 here keeps
+    /// the conversion linear through the resample, at the cost of this one source-sized memo.
+    private func makeSourcePassTexture(width: Int, height: Int) throws -> MTLTexture {
+        let desc = MTLTextureDescriptor.texture2DDescriptor(pixelFormat: .rgba32Float,
+                                                            width: max(1, width),
+                                                            height: max(1, height),
+                                                            mipmapped: false)
+        desc.usage = [.shaderRead, .shaderWrite]
+        desc.storageMode = .private
+        guard let t = device.makeTexture(descriptor: desc) else {
+            throw RenderError.allocationFailed("source-pass:\(width)x\(height)")
+        }
+        return t
     }
 
     private func makeGMWResultTexture(width: Int, height: Int) throws -> MTLTexture {

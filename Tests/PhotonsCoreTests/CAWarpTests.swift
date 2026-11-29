@@ -62,6 +62,20 @@ final class CAWarpTests: XCTestCase {
         return try XCTUnwrap(result.display)
     }
 
+    /// 566-A §26 — the per-plane warp now runs on the **working-primaries** buffer (the source pass
+    /// converts before S0). Reading S0's own output isolates the geometric channel shift; the
+    /// display matrix is a 3×3 mix and would fold a shifted R into G.
+    private func renderWorking(_ image: LinearImage, identity: String,
+                               profile: LensProfile?) throws -> DisplayImage {
+        let graph = try RenderGraph(input: RenderInput(image: image, identity: identity,
+                                                       lensProfile: profile))
+        let result = try graph.render(EditModel.neutral,
+                                      options: RenderOptions(scale: 1, useCache: false,
+                                                             wantsPixels: true,
+                                                             stopBefore: .sceneLinear))
+        return try XCTUnwrap(result.display)
+    }
+
     // MARK: - 4. identity is byte-identical
 
     func testThreeIdentityPlanesLeaveTheFrameByteIdentical() throws {
@@ -110,7 +124,7 @@ final class CAWarpTests: XCTestCase {
         // Our path: Apple's correction is off in `decodeDetailed` (the profile differs), S0 applies
         // the three planes. The fixture is the same ramp, so the best R→G scale *is* the kr0 ratio.
         let image = rampImage(width: 1601, height: 1201)
-        let ourStrong = try render(image, identity: "lens-strong", profile: profile)
+        let ourStrong = try renderWorking(image, identity: "lens-strong", profile: profile)
         let red = bestScale(of: ourStrong, channel: 0)
         let blue = bestScale(of: ourStrong, channel: 2)
         print(String(format: "ours strong: R→G scale=%.4f  B→G scale=%.4f", red.scale, blue.scale))
