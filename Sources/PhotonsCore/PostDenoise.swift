@@ -11,6 +11,19 @@ import Metal
 /// out = in + amount/100 · (denoised − in)      // per axis, amount ∈ 0…100
 /// ```
 ///
+/// 566-A §24 — the buffer handed in is the decoder's own picture **with `light.blackOffset` already
+/// added** (`s1_4_black_offset.metal`), so the all-negative band CIRAWFilter produces for deep
+/// shadow enters the histogram and the filters instead of being clamped to 0 at `sqrt(max(y, 0))`.
+/// The offset is not this operator's business: it neither knows nor re-adds it.
+///
+/// 566-A §25 — every channel is allowed to be negative and no stage of this operator clamps a
+/// **pixel** to 0. CIRAWFilter emits linear sRGB, so a saturated colour outside that gamut has a
+/// negative channel while its luma is still positive (546: 3.0 % of the frame). Clamping the RGB
+/// triple before `K/M` (and again when rebuilding it) threw that gamut information away; the
+/// variance-stabilised luma transform is now the odd extension `f(y) = sign(y)·√|y|` (inverse
+/// `f⁻¹(v) = sign(v)·v²`), so a negative luma (the shadow band) is filtered rather than flattened.
+/// Only mask/weight/threshold values are still clamped, never a pixel.
+///
 /// §17/§18/§19/§20 — the luma path is:
 ///
 ///   1. one **edge-band bilateral** (`r = 4`, `σs = 4 px`, `σr = 2.5·σ√y`) on the **raw** luma, in the
@@ -42,11 +55,11 @@ import Metal
 ///
 /// Data flow (`y = 0.2126R + 0.7152G + 0.0722B`, `K = R − G`, `M = B − G`):
 ///
-///   1. clamp negatives, write the three planes, one MAD histogram per plane (plus one for `√y`);
+///   1. write the three signed planes, one MAD histogram per plane (plus one for `f(y)`);
 ///   2. one global σ per plane from `median(|∂|) / 0.6745 / √2`;
 ///   3. luma: the masked edge-band bilateral on the raw planes, then three Wiener levels;
 ///   4. chroma: three full-resolution à-trous levels with the joint vector weight;
-///   5. recombine with Rec709 (`G = y − 0.2126K − 0.0722M`), clamp negatives.
+///   5. recombine with Rec709 (`G = y − 0.2126K − 0.0722M`), no gamut clamp (§25).
 ///
 /// Robustness: when no enabled axis has a σ at or above `1e-6` (an extremely dark frame, e.g.
 /// L1030479) the finish pass copies the source back verbatim — no division, no NaN, no "collapse to
@@ -60,7 +73,7 @@ enum PostDenoise {
     /// 566-A — the operator generation. Any change that moves a pixel of the S1.5 result must bump
     /// this, because the graph's source-sized result cache is keyed by it: a cached texture from a
     /// previous arithmetic must never answer a request written by this one.
-    static let tuningVersion = 9
+    static let tuningVersion = 11
 
     /// ── parameters, mirrored byte for byte by the shader below ─────────────────────────────────
     private struct Params {
@@ -169,10 +182,18 @@ enum PostDenoise {
         let ny = stride == 1 ? h : max(0, (h - 1 - stride / 2) / stride + 1)
         let samples = max(1, nx * ny)
 
-        // §19 calibration — the fixed operator's flat-grain reduction. `kY = 1.05` puts the noise
-        // detail of a three-level à-trous reconstruction at `w ≈ 0.5`, i.e. the base frame keeps
-        // 45–55 % of its flat grain; the 50 slider then lands at 22–30 %. The edge-band bilateral is
-        // stronger (it may use larger range weights) but only inside the mask.
+        // §19 calibration — the fixed operator's flat-grain reduction. `kY` puts the noise detail of
+        // a three-level à-trous reconstruction at `w ≈ 0.5`, i.e. the base frame keeps 45–55 % of its
+        // flat grain; the 50 slider then lands at 22–30 %. The edge-band bilateral is stronger (it may
+        // use larger range weights) but only inside the mask.
+        //
+        // §25 — the luma σ is now the **signed** MAD, so the deep-shadow half no longer contributes
+        // zero differences (the old `max(y, 0)` histogram under-counted it by 12–20 % on 546/946).
+        // The "is this gradient noise?" texture gate below was calibrated as `1.2·σ_clamped`, so it
+        // rescales itself by the measured negative-luma fraction (`1.2 → 1.0`): without that, 546's
+        // texture-protection map shrinks by ~10 pp and real texture is eaten (§25 acceptance: no
+        // metric may regress). `kY` is unchanged — its calibration is about the detail weight, and
+        // 1.10 still puts the flat grain at the §19 target.
         let kY: Float = 1.10
         let kC: Float = 4.8
         let amountY = Float(amount(lumaNR))
@@ -181,7 +202,7 @@ enum PostDenoise {
         let chromaOn: Float = amountC > 0 ? 1 : 0
 
         // ── buffers ────────────────────────────────────────────────────────────────────────────
-        guard let hist = device.makeBuffer(length: histBins * 4 * MemoryLayout<UInt32>.stride,
+        guard let hist = device.makeBuffer(length: histBins * 5 * MemoryLayout<UInt32>.stride,
                                            options: .storageModePrivate),
               let histG = device.makeBuffer(length: histBins * MemoryLayout<UInt32>.stride,
                                             options: .storageModePrivate),
@@ -192,6 +213,7 @@ enum PostDenoise {
         guard let blit = cb.makeBlitCommandEncoder() else { throw RenderError.commandBufferFailed }
         blit.fill(buffer: hist, range: 0..<hist.length, value: 0)
         blit.fill(buffer: histG, range: 0..<histG.length, value: 0)
+        blit.fill(buffer: stats, range: 0..<stats.length, value: 0)
         blit.endEncoding()
 
         // 566-A §22 — the fixed operator. There is no runtime knob: every parameter comes from this
@@ -393,7 +415,7 @@ enum PostDenoise {
         p.cfg.z = 0
         p.cfg.w = 0
 
-        // ── 6 · recombine, blend the two amounts, clamp ────────────────────────────────────────
+        // ── 6 · recombine, blend the two amounts, keep the signed values ───────────────────────
         try run("gmw_finish", { e in
             e.setTexture(accC, index: 0)
             e.setTexture(next, index: 1)
@@ -464,15 +486,29 @@ enum PostDenoise {
         return gmw_bin_value(GMW_BINS - 1);
     }
 
+    // 566-A §25 — `f` is the odd (sign-preserving) extension of the variance-stabilising square
+    // root: continuous at 0, and `f⁻¹(f(y)) == y` for every sign. CIRAWFilter's linear-sRGB buffer
+    // legitimately contains negative channels, so the transform must not be `sqrt(max(y, 0))`.
+    inline float gmw_f(float v) {
+        return v < 0.0f ? -sqrt(-v) : sqrt(v);
+    }
+
+    inline float gmw_invf(float v) {
+        return v < 0.0f ? -(v * v) : v * v;
+    }
+
     inline float3 gmw_planes(float3 rgb) {
-        float3 a = max(rgb, 0.0f);
-        float y = 0.2126f * a.x + 0.7152f * a.y + 0.0722f * a.z;
-        return float3(y, a.x - a.y, a.z - a.y);
+        // No `max(rgb, 0)`: K/M must see the true signed triple, or an out-of-gamut colour loses
+        // its chroma before the Wiener weight is even computed (§25).
+        float y = 0.2126f * rgb.x + 0.7152f * rgb.y + 0.0722f * rgb.z;
+        return float3(y, rgb.x - rgb.y, rgb.z - rgb.y);
     }
 
     inline float3 gmw_recombine(float y, float k, float m) {
+        // No gamut clamp either: the Rec709 reconstruction is exact, and the signed values go back
+        // untouched. Present/plate maps the gamut at the end of the chain, not the denoiser (§25).
         float g = y - 0.2126f * k - 0.0722f * m;
-        return float3(max(g + k, 0.0f), max(g, 0.0f), max(g + m, 0.0f));
+        return float3(g + k, g, g + m);
     }
 
     // ── 1 · planes and the MAD histograms ─────────────────────────────────────────────────────
@@ -497,12 +533,19 @@ enum PostDenoise {
                                   memory_order_relaxed);
         atomic_fetch_add_explicit(&hist[2 * GMW_BINS + gmw_bin(a.z - b.z)], 1u,
                                   memory_order_relaxed);
-        // The bilateral works in the variance-stabilised `√y` domain: shot noise is proportional to
+        // §25 — the deep-shadow fraction. The signed MAD above is unbiased, but it is 12–20 % larger
+        // than the old clamped σ on frames with a negative-luma half; the texture gate's absolute
+        // calibration must know that. Counting negatives (never clamping them) is enough to tell
+        // those frames from a frame whose shadow is already above 0.
+        if (a.x < 0.0f) {
+            atomic_fetch_add_explicit(&hist[4 * GMW_BINS], 1u, memory_order_relaxed);
+        }
+        // The bilateral works in the variance-stabilised `f(y)` domain: shot noise is proportional to
         // `√y`, so its σ is nearly constant there and a single range threshold behaves the same in
         // the shadows and the highlights (in linear y a 2.5σ threshold is far too tight in the bright
-        // half, which is why the band barely moved, §20).
-        atomic_fetch_add_explicit(&hist[3 * GMW_BINS + gmw_bin(sqrt(max(a.x, 0.0f))
-                                                               - sqrt(max(b.x, 0.0f)))], 1u,
+        // half, which is why the band barely moved, §20). `f` is the odd extension (§25): a negative
+        // luma keeps its sign through the transform instead of being flattened to 0.
+        atomic_fetch_add_explicit(&hist[3 * GMW_BINS + gmw_bin(gmw_f(a.x) - gmw_f(b.x))], 1u,
                                   memory_order_relaxed);
     }
 
@@ -524,8 +567,12 @@ enum PostDenoise {
         float sz = gmw_quantile(hist + 3 * GMW_BINS, total, 0.5f) * norm;
         bool lumaOn = p.f.x > 0.5f && sy >= 1e-6f;
         bool chromaOn = p.f.y > 0.5f && (sk >= 1e-6f || sm >= 1e-6f);
+        // §25 — the fraction of lattice luma samples below zero. It only calibrates the texture gate
+        // (a signed σ is 12–20 % larger when a deep-shadow half exists), never the filter itself.
+        float negFrac = float(atomic_load_explicit(&hist[4 * GMW_BINS], memory_order_relaxed))
+            / float(total);
         st->s = float4(sy, sk, sm, (lumaOn || chromaOn) ? 1.0f : 0.0f);
-        st->g = float4(st->g.x, sz, 0.0f, 0.0f);
+        st->g = float4(st->g.x, sz, negFrac, 0.0f);
     }
 
     // ── 3 · the strong-edge histogram and the 6-px band mask ────────────────────────────────
@@ -631,9 +678,11 @@ enum PostDenoise {
         out.write(sum, uint2(x, y));
     }
 
-    // The fraction of pixels above 3σ in each 4×4 source cell: a step contributes ~1 line, texture
-    // fills the cell. Blurred at the quarter grid (8 source px) so a full-resolution sampler can
-    // read a smooth 0…1 protection map.
+    // The fraction of pixels above a σ-scaled noise threshold in each 4×4 source cell: a step
+    // contributes ~1 line, texture fills the cell. (The multiplier was 1.2 against the old clamped σ; §25's signed σ is
+    // 12–20 % larger on frames with a deep-shadow half, so 1.0 keeps the same absolute threshold and
+    // the same texture map. See the `kY` note in `encode`.) Blurred at the quarter grid (8 source px)
+    // so a full-resolution sampler can read a smooth 0…1 protection map.
     kernel void gmw_texture_quarter(texture2d<float, access::read> grad [[texture(0)]],
                                     texture2d<float, access::write> out [[texture(1)]],
                                     constant GMWParams &p [[buffer(0)]],
@@ -642,7 +691,12 @@ enum PostDenoise {
         int qw = p.size.z, qh = p.size.w, w = p.size.x, h = p.size.y;
         int qx = int(gid.x), qy = int(gid.y);
         if (qx >= qw || qy >= qh) return;
-        float t = 1.2f * max(st->s.x, 1e-6f);
+        // §25 — `1.2·σ_old` was the calibrated texture gate. The signed σ is 12–20 % larger on a frame
+        // whose luma has a deep-shadow half, so there the same absolute gate is `1.0·σ`; a frame with
+        // no negative luma (965, the synthetic fixtures) keeps the original 1.2. `st->g.z` is the
+        // measured negative-luma fraction, so the rescale is smooth and content-driven, not a knob.
+        float mult = 1.2f - 0.2f * smoothstep(0.0f, 0.01f, st->g.z);
+        float t = mult * max(st->s.x, 1e-6f);
         int n = 0;
         for (int dy = 0; dy < 4; ++dy) {
             for (int dx = 0; dx < 4; ++dx) {
@@ -764,7 +818,7 @@ enum PostDenoise {
             for (int j = int(tid.x); j < rw; j += 16) {
                 int gx = clamp(sx + j, 0, w - 1);
                 int gy = clamp(sy + i, 0, h - 1);
-                sY[i * rw + j] = sqrt(max(src.read(uint2(gx, gy)).x, 0.0f));
+                sY[i * rw + j] = gmw_f(src.read(uint2(gx, gy)).x);
             }
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -782,11 +836,12 @@ enum PostDenoise {
         m *= 1.0f - stepMask;
         int ci = int(tid.y) + r, cj = int(tid.x) + r;
         float zc = sY[ci * rw + cj];
-        float yc = zc * zc;
+        float yc = gmw_invf(zc);
         if (m <= 0.001f) { out.write(yc, uint2(gx, gy)); return; }
-        // §17/§18: r = 4 (σs = 4 px), σr = 2.5·σ in the √y domain. The square root is the variance
-        // stabiliser for shot noise: the same threshold then means the same thing in shadow and
-        // highlight, which the linear-domain range weight could not do at any single multiple.
+        // §17/§18: r = 4 (σs = 4 px), σr = 2.5·σ in the `f(y)` domain. The square root (oddly
+        // extended, §25) is the variance stabiliser for shot noise: the same threshold then means
+        // the same thing in shadow and highlight, which the linear-domain range weight could not do
+        // at any single multiple.
         float sr = p.xtra.x * max(st->g.y, 1e-6f);
         float invRange = 1.0f / (2.0f * sr * sr);
         float invSpatial = 1.0f / 32.0f;   // spatial sigma = 4 px
@@ -802,7 +857,7 @@ enum PostDenoise {
             }
         }
         float q = sum / max(weight, 1e-20f);
-        out.write(yc + m * (q * q - yc), uint2(gx, gy));
+        out.write(yc + m * (gmw_invf(q) - yc), uint2(gx, gy));
     }
 
     // ── 7 · one chroma à-trous level, one joint vector weight (§11) ──────────────────────────
@@ -888,7 +943,7 @@ enum PostDenoise {
         accOut.write(prev + float4(0.0f, multC * d.y, multC * d.z, 0.0f), uint2(gx, gy));
     }
 
-    // ── 8 · recombine luma + chroma, blend the two amounts, clamp ────────────────────────────
+    // ── 8 · recombine luma + chroma, blend the two amounts, no gamut clamp ───────────────────
     kernel void gmw_finish(texture2d<float, access::read> acc [[texture(0)]],
                            texture2d<float, access::read> coarse [[texture(1)]],
                            texture2d<float, access::read> lumaCoarse [[texture(2)]],

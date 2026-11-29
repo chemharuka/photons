@@ -948,11 +948,10 @@ private struct S1Params {
     var a: SIMD4<Float>   // gain, wbR, wbG, wbB
     var b: SIMD4<Float>   // recovery, identity, blacks, whites
     // contentOrigin.xy, contentSize.xy in canvas pixels — the letterbox guard (派单 008 B), in S1
-    // because the dropper's level and 071's offset both move the matte's 0. Same convention as S0's
-    // `a`/`b` and S3c's `c`. (073B's knee keeps 0 at 0, but the other two spellings do not.)
+    // because the dropper's level moves the matte's 0 (073B's knee keeps 0 at 0). 566-A §24 moved
+    // 071's offset to the source buffer *before* S0, so it cannot lift the letterbox any more.
     var c: SIMD4<Float>
-    // 071: blackOffset, pad, pad, pad — the additive linear trim, applied between the level and the
-    // gain. 0 for every document that never used the control, and then the kernel's `kTrim` is false.
+    // 566-A §24 — x is reserved and always 0 (071's offset is now `s1_4_black_offset`).
     // 147: y is S1's exposure gain `g` — `s1_end_points` reads whites' EV window on `L − log2 g`.
     // 195: z is 1 when this frame's white balance is the calibrated matrix rather than the diagonal.
     var e: SIMD4<Float>
@@ -1742,13 +1741,15 @@ public final class RenderGraph {
     ///
     /// `base` is the operator at its fixed (§13) strength, both axes at 100 %. Any `(nr, cnr)` is one
     /// pointwise `out = in + amount·(base − in)` mix from it, so a slider tick is cheap while every
-    /// new `(identity, nr, cnr, tuningVersion)` still has an exact result. The cached textures are
-    /// source-sized and graph-owned, not pool textures.
+    /// new `(identity, blackOffset, nr, cnr, tuningVersion)` still has an exact result. The cached
+    /// textures are source-sized and graph-owned, not pool textures.
     private struct GMWCache {
-        let identity: String
+        /// `RenderGraph.denoiseBaseKey(identity:blackOffset:)` — everything that moves the
+        /// operator's own output. The two amounts are a pointwise mix on top of `base`, not part of
+        /// the key.
+        let key: String
         let luma: Double
         let chroma: Double
-        let tuningVersion: Int
         let width: Int
         let height: Int
         /// The source-sized denoised picture at both strengths (the fixed operator output).
@@ -1757,6 +1758,21 @@ public final class RenderGraph {
         let result: MTLTexture
     }
     private var gmwCache: GMWCache?
+    /// 566-A §24 — the **decoded source with the black offset added**, keyed by
+    /// `(identity, blackOffset)`.
+    ///
+    /// It is deliberately not part of the decode cache: dragging 黑电平 must not re-decode (1–2 s at
+    /// 60 MP), it may only re-derive this one pointwise pass. `identity` is the decoder's own
+    /// `DecodeInputs` digest, so a new development invalidates it; the offset is the clamped document
+    /// value, so a hand-edited out-of-envelope number cannot alias two pictures.
+    private struct BlackOffsetCache {
+        let identity: String
+        let offset: Double
+        let width: Int
+        let height: Int
+        let texture: MTLTexture
+    }
+    private var blackOffsetCache: BlackOffsetCache?
     /// P1e — the `showMask` overlay's own reuse slot: the display frame with the overlay painted, plus
     /// the key it was painted for.
     ///
@@ -2390,10 +2406,10 @@ public final class RenderGraph {
     ///     canvas sizes, EXIF orientation, the output window, and crop/straighten/flip/CA. This is S0's
     ///     key, and S1 reads S0's output, so it is S1's input too: a crop or a zoom miss is a different
     ///     buffer, not a cache the linear pass may serve from.
-    ///   · `edit.keyMaterial(.sceneLinear)` — the levels (`blk`/`wht` sliders) and 071's
-    ///     `blackOffset` (schema 11 deleted 030's absolute `blackLevel`/`whiteLevel`, so they no longer
-    ///     appear here), the exposure gain, white balance (a decode input, so the
-    ///     identity moves with it) and highlight recovery.
+    ///   · `edit.keyMaterial(.sceneLinear)` — the levels (`blk`/`wht` sliders), the exposure gain,
+    ///     white balance (a decode input, so the identity moves with it) and highlight recovery.
+    ///     566-A §24 removed 071's `blackOffset` from this material (S1 no longer adds it); the
+    ///     offset pass names it in `blackOffsetMaterialSuffix`, which `s1Key` appends below.
     ///
     /// **What is deliberately absent** is everything from S1.6 down — mask adjustments, the curve, the
     /// tone map's contrast/highlights/shadows, colour, vignette, display — which is why a blue step
@@ -2406,8 +2422,9 @@ public final class RenderGraph {
     /// exactly what `testRedGroupIsLoadBearing` demonstrates — so they are in it, and a step of one of
     /// those sliders costs one S1 pass. `S1CacheTests` prints the measured cost of both kinds.
     ///
-    /// `s1KeyIncludesRedGroup: false` (tests only) deletes the red half — the sliders, the two absolute
-    /// levels and the trim — from the material, which is the refutation 073 asks for.
+    /// `s1KeyIncludesRedGroup: false` (tests only) deletes the red half — the sliders and the two
+    /// absolute levels — from the material (and, since 566-A §24, the black offset's own token),
+    /// which is the refutation 073 asks for.
     ///
     /// 081 — the key that lets a frame skip the walk: **everything the pipeline's stages are keyed by,
     /// in one string.**
@@ -2443,6 +2460,7 @@ public final class RenderGraph {
     private func s1Key(_ edit: EditModel, _ plan: Plan) -> String {
         guard !s1KeyIncludesRedGroup else {
             return plan.keys.key(for: .sceneLinear) + gmwMaterialSuffix(edit)
+                + blackOffsetMaterialSuffix(edit)
         }
         var stripped = edit
         stripped.light.blacks = 0
@@ -2454,6 +2472,7 @@ public final class RenderGraph {
             .add(stripped.keyMaterial(.sceneLinear))
             .canonical
         return KeyBuilder.digest(of: canonical) + gmwMaterialSuffix(edit)
+            + blackOffsetMaterialSuffix(stripped)
     }
 
     /// 566-A §12 — S1.5 lives before S0, so **S1's own slot** and every stage key must name the two
@@ -2463,6 +2482,23 @@ public final class RenderGraph {
         let e = edit.effects
         guard e.nonBayerLuminanceNR != 0 || e.nonBayerColorNR != 0 else { return "" }
         return "|gmw=v\(PostDenoise.tuningVersion):\(e.nonBayerLuminanceNR):\(e.nonBayerColorNR)"
+    }
+
+    /// 566-A §24 — the black offset is a source pass now, so it moves **every** stage's input, not
+    /// only S1's. Empty at 0 (and skipped on the decode path, which shows the decoder's own buffer),
+    /// so every pre-566 key and the `--nr 0 --cnr 0` identity keep their bytes.
+    ///
+    /// Exposed as a `static` because `BlackLevelTests` has to assert two things about it: the token
+    /// is empty at 0 (S1's material no longer names the offset at all), and it separates adjacent
+    /// slider ticks (the cache must never serve one lift for another).
+    static func blackOffsetKeyToken(_ edit: EditModel) -> String {
+        let value = edit.light.clampedBlackOffset
+        guard value != 0 else { return "" }
+        return "|boff=" + String(format: "%.5f", value)
+    }
+
+    private func blackOffsetMaterialSuffix(_ edit: EditModel) -> String {
+        RenderGraph.blackOffsetKeyToken(edit)
     }
 
     // MARK: render
@@ -2632,11 +2668,19 @@ public final class RenderGraph {
         /// share a downstream stage-cache entry. Empty at 0/0 (and on the decode path), so the goldens
         /// and the `--nr 0 --cnr 0` identity keep their keys.
         let gmwKeySuffix: String = gmwActive ? gmwMaterialSuffix(edit) : ""
+        // 566-A §24 — the black offset runs on the decoded source, before S1.5 and S0, so it is part
+        // of every stage key exactly like the denoise token. Empty at 0, so a document that never
+        // touched 黑电平 keeps every pre-566 key (and its recorded goldens) byte for byte. The decode
+        // path (「显示原图」) does not apply it — that view is the decoder's own buffer — so it takes
+        // no token either.
+        let blackOffset = edit.light.clampedBlackOffset
+        let offsetActive = !decodeOnly && blackOffset != 0
+        let offsetKeySuffix: String = offsetActive ? blackOffsetMaterialSuffix(edit) : ""
         let compositeStage = usesStageCache
             ? stages.last { RenderGraph.ownsGenericCacheEntry($0) } : nil
         let compositeKey = compositeStage.map {
             compositeKey(edit, plan, stage: $0, tilingSuffix: tilingSuffix, semanticSuffix: semanticSuffix)
-                + gmwKeySuffix
+                + gmwKeySuffix + offsetKeySuffix
         }
         var firstStage = 0
         if usesStageCache, let compositeStage, let compositeKey,
@@ -2658,13 +2702,21 @@ public final class RenderGraph {
                                              dependency: .pointwise, tiled: false)
             }
         }
+        // 566-A §24 — the black offset is a **source** pass: it runs before S1.5 and before 修复, on
+        // the decoded buffer, so the denoiser, S0 and S1 all see lifted values. At 0 nothing is
+        // allocated or encoded and `current` stays the decode (the pre-566 byte-for-byte frame).
+        if firstStage == 0, offsetActive {
+            current = try offsetSource(cb: cb, from: current,
+                                       identity: input.identity, offset: blackOffset,
+                                       transientOnly: options.stopBefore != nil)
+        }
         // 566-A §12 — S1.5 runs on the **decoded buffer**, before S0 and before 修复. Nothing below
         // changes: S0 samples this texture exactly as it sampled the decode, so any canvas, window or
         // export is a different projection of one denoised source picture. At 0/0 no texture is
         // allocated and `current` stays the untouched decode (the pre-566 byte-for-byte frame).
         if firstStage == 0, gmwActive {
             current = try denoisedSource(cb: cb, from: current,
-                                         identity: input.identity,
+                                         identity: input.identity, blackOffset: blackOffset,
                                          luma: gmwLuma, chroma: gmwChroma,
                                          transientOnly: options.stopBefore != nil)
         }
@@ -2686,6 +2738,9 @@ public final class RenderGraph {
                 // 566-A §12: every stage reads S1.5's source-sized output, so the two amounts and
                 // the operator generation are part of **every** key, not only the curve's.
                 + gmwKeySuffix
+                // 566-A §24: the black offset moved the source before S0, so it is part of every
+                // stage's key for the same reason.
+                + offsetKeySuffix
 
             // 249 — 修复 runs **first**, on the decoded source grid, and S0 below consumes its
             // output. The stage's texture is `sourceSize`, not `plan.canvas`; the generic stage cache
@@ -2760,8 +2815,15 @@ public final class RenderGraph {
                 guard let table, let atlas = atlasCache else {
                     throw RenderError.executeFailed("local stage without an atlas")
                 }
+                // 566-A §24 — the atlas and S1.6 read the stage above them (`current`), and offset/denoise
+                // now move that buffer without moving the **chain's own links** (S1's material no longer
+                // carries `boff`). Their private slots must name both source tokens too, or a red step
+                // would serve the previous frame's local output. The generic `key` above already does;
+                // these two strings are built separately for the in-place update.
                 let atlasKey = plan.keys.key(for: .maskAtlas) + tilingSuffix + semanticSuffix
+                    + gmwKeySuffix + offsetKeySuffix
                 let localKey = plan.keys.key(for: .localApply) + tilingSuffix + semanticSuffix
+                    + gmwKeySuffix + offsetKeySuffix
                 let applyKeys = Dictionary(uniqueKeysWithValues: edit.activeMasks.map { ($0.id, $0.applyKey) })
 
                 // (a) nothing moved: the whole stage is a hit.
@@ -3667,6 +3729,7 @@ public final class RenderGraph {
         atlasCache = nil
         localEntry = nil
         gmwCache = nil
+        blackOffsetCache = nil
         // 160 — the statistics proxy is cheap to remeasure and must not outlive an explicit cache
         // invalidation (the held bytes are small, but the "give it all back" contract is literal).
         dehazeStats = nil
@@ -3689,6 +3752,9 @@ public final class RenderGraph {
         if let g = gmwCache {
             bytes += g.base.width * g.base.height * 8
             bytes += g.result.width * g.result.height * 8
+        }
+        if let o = blackOffsetCache {
+            bytes += o.texture.width * o.texture.height * 8
         }
         if let a = atlasPool {
             bytes += a.texture.width * a.texture.height * 2 * a.texture.arrayLength
@@ -4095,23 +4161,24 @@ public final class RenderGraph {
         abs(LightGroup.blacksKernelValue(blacks)) >= blacksLevelEntry
     }
 
-    /// 179 — the S1 entry point's **name**, as one function of the four flags that choose it.
+    /// 179 — the S1 entry point's **name**, as one function of the three flags that choose it.
     ///
     /// Exposed for the same reason `sceneLinearUsesLevelEntry` is: `CalibrationTests` has to be able
     /// to say "a document with all seven numbers at 0 dispatches `s1_scene_linear`, not
     /// `s1_scene_linear_cal`" without re-spelling the string table, and a table copied into a test
     /// proves nothing about the one the encoder uses.
     ///
-    /// The six names below 179 are unchanged, letter for letter — a calibration-free document's
-    /// wave of the pipeline is the same `MTLComputePipelineState` it has always been.
-    static func s1EntryPoint(knee: Bool, hybrid: Bool, trim: Bool, calibrated: Bool) -> String {
+    /// The three names below 179 are unchanged, letter for letter — a calibration-free document's
+    /// wave of the pipeline is the same `MTLComputePipelineState` it has always been. 566-A §24
+    /// removed the `_trim` half: the black offset is a separate source pass now, so S1 has no
+    /// trim-selected instantiation left.
+    static func s1EntryPoint(knee: Bool, hybrid: Bool, calibrated: Bool) -> String {
         var name: String
         switch (knee, hybrid) {
         case (false, _): name = "s1_scene_linear"
         case (true, true): name = "s1_scene_linear_hybrid"
         case (true, false): name = "s1_scene_linear_knee"
         }
-        if trim { name += "_trim" }
         if calibrated { name += "_cal" }
         return name
     }
@@ -4275,17 +4342,18 @@ public final class RenderGraph {
             //     instantiation still routes the lift through `s1_toe` even at `off == 0`, which is
             //     the sole (pre-existing, kernel-side) difference at true black; see
             //     `BlacksBoundaryTests`.
-            //   · 071's trim is orthogonal: `_trim` for each of the two.
+            //   · 566-A §24: 071's black offset is no longer one of the choices. It is a pointwise
+            //     pass on the decoded source (`s1_4_black_offset.metal`), so a document whose only
+            //     red slider is 黑电平 dispatches the plain entry above.
             //
             // schema 11: there is no dropper level any more, so `kLevels` (030's affine remap) is not
             // one of the choices — `blackOffset` and the two end-point sliders are the whole travel.
             let knee = edit.light.blacks != 0 || edit.light.whites != 0
             let hybrid = knee && Self.sceneLinearUsesLevelEntry(blacks: edit.light.blacks)
-            let trim = edit.light.blackOffset != 0
             let calibration = edit.calibration
             let calUniform = calibration.uniform
-            let function = Self.s1EntryPoint(knee: knee, hybrid: hybrid, trim: trim,
-                                            calibrated: calUniform != nil)
+            let function = Self.s1EntryPoint(knee: knee, hybrid: hybrid,
+                                             calibrated: calUniform != nil)
             let p = try kernels.pipeline(file: "s1_scene_linear", function: function)
             // ── S1 is end points + exposure + highlight recovery ────────────────────────────────
             // 073B/073C: the sliders are **not** a level any more. `blacks` is a multiplicative EV at
@@ -4314,9 +4382,10 @@ public final class RenderGraph {
                 && whiteBalance.b == 1
             let identity = edit.light.exposure == 0 && edit.light.highlightRecovery <= 0
                 && edit.light.blacks == 0 && edit.light.whites == 0
-                // 071: a trim on its own is *not* the identity — it moves pixels — so it takes the
-                // copy branch away exactly like a level does.
-                && edit.light.blackOffset == 0
+                // 566-A §24 — `blackOffset` is **not** here any more: the offset pass has already
+                // lifted the source this stage reads, so S1's arithmetic is the identity for a
+                // document whose only red move was 黑电平. Keeping it here would run the WB
+                // normalisation copy for nothing and change bytes against the pre-§24 frame.
                 // 143: a white balance is not the identity either (and `nil` is, by definition).
                 // 195: nor is a matrix whose diagonal happens to be 1 — a tint-only move can have one,
                 // and the kernel's `p.b.y` short-circuits the *whole* body, matrix included.
@@ -4336,11 +4405,9 @@ public final class RenderGraph {
                 // the whole canvas — one guard per pixel is cheaper than a second encoder.
                 c: SIMD4(plan.origin.x, plan.origin.y,
                          Float(plan.content.width), Float(plan.content.height)),
-                // 071: the additive linear trim, clamped once (`clampedBlackOffset`) so the number in
-                // the key material and the number the kernel adds cannot disagree. 0 → the kernel's
-                // branch is not taken at all.
-                e: SIMD4(Float(edit.light.clampedBlackOffset),
-                         Float(edit.light.exposureGain), applyMatrix ? 1 : 0, 0),
+                // 566-A §24 — 071's additive trim is a source pass now; the slot is written as 0 and
+                // stays in the struct so its width (and the material strings that name it) hold.
+                e: SIMD4(0, Float(edit.light.exposureGain), applyMatrix ? 1 : 0, 0),
                 // 195 — the calibrated rows. Identity for every frame that is not a drag, so the
                 // numbers are always valid and `e.z` alone chooses the spelling.
                 w0: SIMD4(Float(whiteBalanceMatrix[0, 0]), Float(whiteBalanceMatrix[0, 1]),
@@ -6551,28 +6618,84 @@ private func dispatchSharpenTile(_ enc: MTLComputeCommandEncoder, _ size: ImageS
     /// changes, so a preview-sized graph never holds export-sized buffers.
     private var scratchTextures: [String: MTLTexture] = [:]
 
+    /// 566-A §24 — the decoded source with the black offset added, memoised by
+    /// `(identity, blackOffset)`. `transientOnly` is the `stopBefore` probe: it may compute the exact
+    /// buffer but must not replace the on-screen memo.
+    ///
+    /// This pass exists so the denoiser (and 修复, S0, S1) see the negative channel values the decoder
+    /// really produced, lifted where the document's 黑电平 says they are information rather than a
+    /// band to clamp. It is one pointwise add and only encoded when the offset is non-zero.
+    private func offsetSource(cb: MTLCommandBuffer, from source: MTLTexture, identity: String,
+                              offset: Double, transientOnly: Bool) throws -> MTLTexture {
+        let w = source.width, h = source.height
+        if !transientOnly, let cache = blackOffsetCache,
+           cache.identity == identity, cache.offset == offset,
+           cache.width == w, cache.height == h {
+            return cache.texture
+        }
+        let out: MTLTexture
+        if transientOnly {
+            out = try scratch("black-offset-transient", width: w, height: h,
+                              format: .rgba16Float)
+        } else {
+            out = try makeGMWResultTexture(width: w, height: h)
+        }
+        let pso = try kernels.pipeline(file: "s1_4_black_offset", function: "s1_4_black_offset")
+        guard let enc = cb.makeComputeCommandEncoder() else { throw RenderError.commandBufferFailed }
+        enc.setComputePipelineState(pso)
+        enc.setTexture(source, index: 0)
+        enc.setTexture(out, index: 1)
+        var value = Float(offset)
+        enc.setBytes(&value, length: MemoryLayout<Float>.stride, index: 0)
+        dispatch(enc, pso, ImageSize(width: w, height: h))
+        enc.endEncoding()
+        if !transientOnly {
+            blackOffsetCache = BlackOffsetCache(identity: identity, offset: offset,
+                                                width: w, height: h, texture: out)
+        }
+        return out
+    }
+
+    /// 566-A §24 — the S1.5 memo's identity: the decoder's digest, the black offset the source was
+    /// lifted by, and the operator generation. All three move the picture the operator computes.
+    /// Exposed so a test can assert the strings really differ — "the key includes it" must be
+    /// checkable, not a comment.
+    static func denoiseBaseKey(identity: String, blackOffset: Double) -> String {
+        "\(identity)|boff=\(String(format: "%.5f", blackOffset))"
+            + "|gmw=v\(PostDenoise.tuningVersion)"
+    }
+
+    /// The full `(decodeIdentity, blackOffset, nr, cnr, tuningVersion)` tuple §24 names. The two
+    /// amounts are included for the assertion and for a caller reasoning about the memo; the graph
+    /// keeps `base` under `denoiseBaseKey` and compares the amounts as fields, because §13 makes
+    /// them one pointwise mix and a slider tick must not re-run the operator.
+    static func denoiseSourceKey(identity: String, blackOffset: Double,
+                                 luma: Double, chroma: Double) -> String {
+        denoiseBaseKey(identity: identity, blackOffset: blackOffset) + ":\(luma):\(chroma)"
+    }
+
     /// 566-A — the graph-owned, **source-sized** S1.5 result. It is not a pool texture: the memo, not
     /// the frame, owns it, so every zoom/window/exporter can sample the same denoised buffer.
     /// `rgba16Float` matches the decode format and `.private` is enough — nothing reads it on the CPU
     /// (S0 samples it on the GPU).
-    /// 566-A §12 — S1.5's whole input is one picture: the decoded buffer. The memo is keyed by
-    /// `(identity, luma, chroma, tuningVersion, source size)`, and the operator's full-strength
-    /// output is reused for every amount (§13 makes the amount a pointwise mix, so a slider tick is
-    /// one cheap pass and never re-estimates σ). `transientOnly` is the `stopBefore` probe: it gets
-    /// the exact denoised source but must not replace the on-screen memo.
+    /// 566-A §12 — S1.5's whole input is one picture: the decoded buffer (with the §24 black offset
+    /// already added). The memo is keyed by `(identity, blackOffset, luma, chroma, tuningVersion,
+    /// source size)`, and the operator's full-strength output is reused for every amount (§13 makes
+    /// the amount a pointwise mix, so a slider tick is one cheap pass and never re-estimates σ).
+    /// `transientOnly` is the `stopBefore` probe: it gets the exact denoised source but must not
+    /// replace the on-screen memo.
     private func denoisedSource(cb: MTLCommandBuffer, from source: MTLTexture,
-                                identity: String, luma: Double, chroma: Double,
+                                identity: String, blackOffset: Double,
+                                luma: Double, chroma: Double,
                                 transientOnly: Bool) throws -> MTLTexture {
         let w = source.width, h = source.height
-        if !transientOnly, let cache = gmwCache,
-           cache.identity == identity,
-           cache.tuningVersion == PostDenoise.tuningVersion,
+        let key = RenderGraph.denoiseBaseKey(identity: identity, blackOffset: blackOffset)
+        if !transientOnly, let cache = gmwCache, cache.key == key,
            cache.width == w, cache.height == h {
             if cache.luma == luma && cache.chroma == chroma { return cache.result }
             try PostDenoise.mix(cb: cb, source: source, base: cache.base,
                                 destination: cache.result, lumaNR: luma, chromaNR: chroma)
-            gmwCache = GMWCache(identity: identity, luma: luma, chroma: chroma,
-                                tuningVersion: PostDenoise.tuningVersion,
+            gmwCache = GMWCache(key: key, luma: luma, chroma: chroma,
                                 width: w, height: h,
                                 base: cache.base, result: cache.result)
             return cache.result
@@ -6595,8 +6718,7 @@ private func dispatchSharpenTile(_ enc: MTLComputeCommandEncoder, _ size: ImageS
         try PostDenoise.mix(cb: cb, source: source, base: base,
                             destination: result, lumaNR: luma, chromaNR: chroma)
         if !transientOnly {
-            gmwCache = GMWCache(identity: identity, luma: luma, chroma: chroma,
-                                tuningVersion: PostDenoise.tuningVersion,
+            gmwCache = GMWCache(key: key, luma: luma, chroma: chroma,
                                 width: w, height: h, base: base, result: result)
         }
         return result
