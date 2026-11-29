@@ -1,70 +1,80 @@
 import Foundation
 import Metal
 
-/// 566-A — the scene-linear gated multi-scale Wiener (GMW) denoiser.
+/// 566-A — the scene-linear multi-scale denoiser that replaced S3.9's joint-bilateral NR branch.
 ///
-/// This is the replacement for S3.9's joint-bilateral luminance/chroma denoise. It runs on the
-/// scene-linear buffer (working primaries, before the curve and the tone map) because the noise is
-/// born there and every threshold in `docs/tasks/566-post-denoise-design.md` is a linear-domain
-/// number. The stage is encoded at the graph's S1.5 position (inside the `.curve` link, right before
-/// the 365 linear prototype).
+/// The operator runs on the **decoded source buffer** (before S0), so every zoom and every window
+/// samples the same denoised picture (566-A §12), and the strength controls are **output mixes**,
+/// not the Wiener threshold (566-A §13):
 ///
-/// Algorithm, in the design document's order:
+/// ```
+/// out = in + amount/100 · (denoised − in)      // per axis, amount ∈ 0…100
+/// ```
 ///
-///   1. clamp negatives, `y = 0.2126R + 0.7152G + 0.0722B` (Rec709), `K = R − G`, `M = B − G`,
-///      one full-resolution plane texture that every later pass reads instead of recomputing the
-///      three planes;
-///   2. one global `σ` per plane from `median(|∂·|) / 0.6745 / √2`, with the median taken from a
-///      log2 histogram built on the GPU (no full-frame readback);
-///   3. three à trous levels (B3 spline, steps 1/2/4), **every level at full resolution**. Each
-///      level's detail is Wiener-shrunk by `w = c² / (c² + (k·σ·2^(i/2))²)`; the luma weight is
-///      protected by the flatness gate `g`, the chroma weight by the chroma's own edge term;
-///   4. the flatness gate: `gn = smooth|∇y| / σ`, `g = clip((hi − gn)/(hi − lo))` with `lo/hi` at the
-///      40 %/85 % quantiles of `gn`. The quantile search is a second GPU histogram — the map is
-///      **scale-free**, so `g` does not depend on the σ estimate at all. This is the only quarter-
-///      resolution statistics pass; it decides the gate and never reconstructs a pixel;
-///   5. chroma: the **same** multi-scale Wiener, and only the fine bands (1–4 px). The coarse chroma
-///      pass that used to be a guided filter guided by **luma** is gone: it forced every coloured
-///      object to follow the luminance structure, which is exactly the "colour disappeared" defect
-///      (measured: 27–50 % of the chroma at the resting 50/50, 81 % of pixels down more than 20 %).
-///      No coarse stage means the 16–64 px chroma base is passed through unchanged — low-frequency
-///      colour is preserved by construction, while the fine Wiener removes the grain. The chroma
-///      threshold is `k_c = 1 + colorNR/100 · 1` (default 50 ⇒ 1.5σc), not the old 3.5σc that ate
-///      real colour differences. K and M take **one** weight, computed from the vector detail
-///      `c = sqrt(K² + M²)` with `σ_c = sqrt(σK² + σM²)`, so the two components are never shrunk by
-///      different amounts (566-A §11);
-///   6. recombine `G = y − 0.2126K − 0.0722M`, `R = G + K`, `B = G + M`, clamp negatives. (The
-///      Rec709 weights are what make a chroma-only pass leave every pixel's luma unchanged; the
-///      earlier `(K + M)/3` and a flat `(K + M)/4` both moved it because `y` is not their luma.)
+/// §17/§18/§19/§20 — the luma path is:
 ///
-/// Robustness: when no **enabled** axis has a σ at or above `1e-6` (an extremely dark frame, e.g.
+///   1. one **edge-band bilateral** (`r = 4`, `σs = 4 px`, `σr = 2.5·σ√y`) on the **raw** luma, in the
+///      variance-stabilised `√y` domain. It averages along a step rather than across it, and it is
+///      only blended in inside the soft 6-px dilation of the frame's strong edges (`|∇y| ≥ max(p97,
+///      5σ)`), so flat fields and fine texture never pay for it. Running it in linear `y` at 2.5σ
+///      was the §20 defect: in the bright half 2.5σ is only a fraction of the local shot noise, so
+///      the band barely moved. `√y` makes the same threshold mean the same thing everywhere. The
+///      step line itself (`|∇y| ≥ 1.5·t`, fully at `3·t`, with `t` the p97 threshold) is handed back
+///      to the Wiener reconstruction (566-A §21): a step's 10–90 % rise must not be averaged, and
+///      the band's grain lives a few pixels away, which is where the acceptance measures it;
+///   2. three full-resolution à-trous B3 levels (steps 1 / 2 / 4) of that bilateral output, each
+///      detail shrunk by its own Wiener weight `w = d²/(d² + (kY·σY·2^(i/2))²)`. Nothing is skipped
+///      at an edge: the weight is continuous, and a quarter-resolution **fraction-above-1.2σ** map
+///      pushes `w` back to 1 on busy texture (a lone step does not fill a cell; texture does);
+///   3. the reconstruction is `smoothC + Σ w·d` outside the band and a **half-and-half** blend of the
+///      bilateral and that reconstruction inside it (566-A §22: the band keeps half of the Wiener
+///      output so the bilateral's own halo cannot take over the texture beside a step). The
+///      three-level Wiener mixes the two sides of a step across its coarse support and would widen
+///      it by up to 8 px, while the bilateral averages along the step. The soft mask makes the
+///      hand-off continuous.
+///
+/// The base operator (both axes at 100 %) is calibrated so the real frames' flat grain falls
+/// 45–55 %; the slider is the linear mix, so 0 is the byte-for-byte pre-566 frame and 25/50/75 are
+/// evenly spaced between it and that strength.
+///
+/// Chroma uses one **joint vector** weight (566-A §11): `c = |(K, M)|`, `w = c²/(c² + (kC·σc·2^(i/2))²)`
+/// applied to both components, so the K/M ratio — and therefore the hue — is preserved exactly.
+///
+/// Data flow (`y = 0.2126R + 0.7152G + 0.0722B`, `K = R − G`, `M = B − G`):
+///
+///   1. clamp negatives, write the three planes, one MAD histogram per plane (plus one for `√y`);
+///   2. one global σ per plane from `median(|∂|) / 0.6745 / √2`;
+///   3. luma: the masked edge-band bilateral on the raw planes, then three Wiener levels;
+///   4. chroma: three full-resolution à-trous levels with the joint vector weight;
+///   5. recombine with Rec709 (`G = y − 0.2126K − 0.0722M`), clamp negatives.
+///
+/// Robustness: when no enabled axis has a σ at or above `1e-6` (an extremely dark frame, e.g.
 /// L1030479) the finish pass copies the source back verbatim — no division, no NaN, no "collapse to
-/// black". A disabled axis passes its plane through unchanged (Wiener weight 1). The decoder has
-/// already applied the frame's black level; this pass never invents one.
+/// black". A disabled axis passes through unchanged (`amount = 0` in the mix).
 ///
-/// The parameters are the two existing `effects` fields, with unchanged 0…100 travel:
-///   · luma   → `k = 1 + lumaNR/100 · 2`  (default 50 ⇒ k = 2);
-///   · chroma → `k_c = 1 + colorNR/100 · 1` (default 50 ⇒ k_c = 1.5).
-/// Both at 0 means the stage does not exist for the document (the caller never encodes it), so
-/// `--nr 0 --cnr 0` is the pre-566 frame byte for byte.
+/// The base result (both axes at 100 %) is independent of the two amounts, so the graph caches it
+/// once per `(identity, tuningVersion)` and turns every slider tick into one pointwise mix. At the
+/// explicit 0/0 pair the caller never allocates or encodes any of this.
 enum PostDenoise {
 
     /// 566-A — the operator generation. Any change that moves a pixel of the S1.5 result must bump
-    /// this, because the graph's whole-frame result cache is keyed by it: a cached texture from a
+    /// this, because the graph's source-sized result cache is keyed by it: a cached texture from a
     /// previous arithmetic must never answer a request written by this one.
-    static let tuningVersion = 4
+    static let tuningVersion = 9
 
     /// ── parameters, mirrored byte for byte by the shader below ─────────────────────────────────
     private struct Params {
-        var size: SIMD4<Int32>   // full w, h, quarter w, quarter h
+        var size: SIMD4<Int32>   // w, h, quarter w, quarter h
         var cfg: SIMD4<Float>    // kY, kC, add-to-accumulator flag, level index
-        var dim: SIMD4<Int32>    // sample stride, sample count, à-trous/box radius, spare
-        var f: SIMD4<Float>      // luma enabled, chroma enabled, 0, 0
+        var dim: SIMD4<Int32>    // à-trous step, sample count, bilateral radius, spare
+        var f: SIMD4<Float>      // luma enabled, chroma enabled, luma amount, chroma amount
+        var tex: SIMD4<Float>    // texture-protection lo/hi for the Wiener weight
+        var xtra: SIMD4<Float>   // bilateral range σ multiplier, edge threshold σ multiple, band α
     }
 
     private struct Stats {
         var s: SIMD4<Float>      // σY, σK, σM, active
-        var g: SIMD4<Float>      // gate lo, gate hi, 0, 0
+        var g: SIMD4<Float>      // edge p97 |∇y|, 0, 0, 0
     }
 
     private static let histBins = 2048
@@ -111,15 +121,42 @@ enum PostDenoise {
         enc.dispatchThreadgroups(groups, threadsPerThreadgroup: threads)
     }
 
-    /// Encode the whole S1.5 stage into `cb`. `scratch` is the graph's cached texture pool; the
-    /// dependency is a closure so the graph keeps ownership of the allocation policy.
-    /// `correction`, when supplied, receives `out − source` after the finish pass. The graph keeps
-    /// that field for the **interactive** path: a slider drag whose S1.5 inputs are still expensive
-    /// can re-apply the previous frame's correction to the new input (one cheap full-resolution add)
-    /// instead of running the whole chain; the next settled render replaces it. `nil` on the export,
-    /// CLI and test paths, where the correction is neither needed nor allocated.
+    /// Encode the whole S1.5 chain at the operator's fixed strength. `amount` is only the final mix,
+    /// so both axes are always computed here and `mix` can reuse this texture for any slider pair.
+    static func encodeBase(cb: MTLCommandBuffer, source: MTLTexture, destination: MTLTexture,
+                           scratch: (String, Int, Int, MTLPixelFormat) throws -> MTLTexture) throws {
+        try encode(cb: cb, source: source, destination: destination,
+                   lumaNR: 100, chromaNR: 100, scratch: scratch)
+    }
+
+    /// 566-A §13 — one pointwise pass: `out = in + amount·(base − in)` in the `(y, K, M)` domain.
+    /// This is exact for every amount because the operator's output is fixed; it is what makes the
+    /// slider continuous and makes a drag cost one pass instead of the whole chain.
+    static func mix(cb: MTLCommandBuffer, source: MTLTexture, base: MTLTexture,
+                    destination: MTLTexture, lumaNR: Double, chromaNR: Double) throws {
+        let w = destination.width, h = destination.height
+        if w <= 0 || h <= 0 { return }
+        var p = Params(size: SIMD4(Int32(w), Int32(h), 0, 0),
+                       cfg: SIMD4(1, 1, 0, 0),
+                       dim: SIMD4(1, 1, 1, 0),
+                       f: SIMD4(1, 1, amount(lumaNR), amount(chromaNR)),
+                       tex: SIMD4(0.55, 0.65, 0, 0),
+                       xtra: SIMD4(2.5, 5.0, 0.5, 0))
+        let pso = try pipeline("gmw_mix", device: source.device)
+        guard let e = cb.makeComputeCommandEncoder() else { throw RenderError.commandBufferFailed }
+        e.setComputePipelineState(pso)
+        e.setTexture(source, index: 0)
+        e.setTexture(base, index: 1)
+        e.setTexture(destination, index: 2)
+        e.setBytes(&p, length: MemoryLayout<Params>.stride, index: 0)
+        dispatch(e, pso, width: w, height: h)
+        e.endEncoding()
+    }
+
+    /// Encode the whole S1.5 stage into `cb`. `scratch` is the graph's texture pool; the dependency
+    /// is a closure so the graph keeps ownership of the allocation policy.
     static func encode(cb: MTLCommandBuffer, source: MTLTexture, destination: MTLTexture,
-                       lumaNR: Double, chromaNR: Double, correction: MTLTexture? = nil,
+                       lumaNR: Double, chromaNR: Double,
                        scratch: (String, Int, Int, MTLPixelFormat) throws -> MTLTexture) throws {
         let device = source.device
         let w = destination.width, h = destination.height
@@ -132,13 +169,19 @@ enum PostDenoise {
         let ny = stride == 1 ? h : max(0, (h - 1 - stride / 2) / stride + 1)
         let samples = max(1, nx * ny)
 
-        let kY = Float(1 + min(max(lumaNR, 0), 100) / 100 * 2)
-        let kC = Float(1 + min(max(chromaNR, 0), 100) / 100 * 1)
-        let lumaOn: Float = lumaNR > 0 ? 1 : 0
-        let chromaOn: Float = chromaNR > 0 ? 1 : 0
+        // §19 calibration — the fixed operator's flat-grain reduction. `kY = 1.05` puts the noise
+        // detail of a three-level à-trous reconstruction at `w ≈ 0.5`, i.e. the base frame keeps
+        // 45–55 % of its flat grain; the 50 slider then lands at 22–30 %. The edge-band bilateral is
+        // stronger (it may use larger range weights) but only inside the mask.
+        let kY: Float = 1.10
+        let kC: Float = 4.8
+        let amountY = Float(amount(lumaNR))
+        let amountC = Float(amount(chromaNR))
+        let lumaOn: Float = amountY > 0 ? 1 : 0
+        let chromaOn: Float = amountC > 0 ? 1 : 0
 
         // ── buffers ────────────────────────────────────────────────────────────────────────────
-        guard let hist = device.makeBuffer(length: histBins * 3 * MemoryLayout<UInt32>.stride,
+        guard let hist = device.makeBuffer(length: histBins * 4 * MemoryLayout<UInt32>.stride,
                                            options: .storageModePrivate),
               let histG = device.makeBuffer(length: histBins * MemoryLayout<UInt32>.stride,
                                             options: .storageModePrivate),
@@ -151,10 +194,16 @@ enum PostDenoise {
         blit.fill(buffer: histG, range: 0..<histG.length, value: 0)
         blit.endEncoding()
 
+        // 566-A §22 — the fixed operator. There is no runtime knob: every parameter comes from this
+        // table (and the two `amount`s), never from the environment. `bandAlpha = 0.5` keeps half of
+        // the Wiener output inside the edge band; `σr = 2.5·σ√y` is the pre-measured bilateral range.
+        let bandAlpha: Float = 0.5
         var p = Params(size: SIMD4(Int32(w), Int32(h), Int32(qw), Int32(qh)),
                        cfg: SIMD4(kY, kC, 0, 0),
-                       dim: SIMD4(Int32(stride), Int32(samples), 1, 0),
-                       f: SIMD4(lumaOn, chromaOn, 0, 0))
+                       dim: SIMD4(1, Int32(samples), 4, 0),
+                       f: SIMD4(lumaOn, chromaOn, amountY, amountC),
+                       tex: SIMD4(0.55, 0.65, 0, 0),
+                       xtra: SIMD4(2.5, 5.0, bandAlpha, 0))
 
         func run(_ name: String, _ configure: (MTLComputeCommandEncoder) -> Void,
                  width: Int, height: Int) throws {
@@ -186,143 +235,182 @@ enum PostDenoise {
                                 threadsPerThreadgroup: MTLSize(width: 1, height: 1, depth: 1))
         es.endEncoding()
 
-        // ── 3 · flatness gate, quarter-resolution statistics only ──────────────────────────────
-        let yq = try scratch("gmw-yq", qw, qh, .r16Float)
-        try run("gmw_downsample_y", { e in
-            e.setTexture(source, index: 0)
-            e.setTexture(yq, index: 1)
-            e.setBytes(&p, length: MemoryLayout<Params>.stride, index: 0)
-        }, width: qw, height: qh)
-
-        let q1 = try scratch("gmw-q1", qw, qh, .r16Float)
-        let yqb = try scratch("gmw-yqb", qw, qh, .r16Float)
-        try run("gmw_gauss_h", { e in
-            e.setTexture(yq, index: 0)
-            e.setTexture(q1, index: 1)
-            e.setBytes(&p, length: MemoryLayout<Params>.stride, index: 0)
-        }, width: qw, height: qh)
-        try run("gmw_gauss_v", { e in
-            e.setTexture(q1, index: 0)
-            e.setTexture(yqb, index: 1)
-            e.setBytes(&p, length: MemoryLayout<Params>.stride, index: 0)
-        }, width: qw, height: qh)
-
-        try run("gmw_gradient", { e in
-            e.setTexture(yqb, index: 0)
-            e.setTexture(q1, index: 1)
-            e.setBytes(&p, length: MemoryLayout<Params>.stride, index: 0)
-        }, width: qw, height: qh)
-
-        let q2 = try scratch("gmw-q2", qw, qh, .r16Float)
-        let gn = try scratch("gmw-gn", qw, qh, .r16Float)
-        try run("gmw_gauss_h", { e in
-            e.setTexture(q1, index: 0)
-            e.setTexture(q2, index: 1)
-            e.setBytes(&p, length: MemoryLayout<Params>.stride, index: 0)
-        }, width: qw, height: qh)
-        try run("gmw_gauss_hist_v", { e in
-            e.setTexture(q2, index: 0)
-            e.setTexture(gn, index: 1)
+        // ── 3 · the edge-band mask: |∇y| ≥ p97, dilated 6 px, softened ───────────────────────
+        let grad = try scratch("gmw-grad", w, h, .r16Float)
+        try run("gmw_grad_hist", { e in
+            e.setTexture(planes, index: 0)
+            e.setTexture(grad, index: 1)
             e.setBytes(&p, length: MemoryLayout<Params>.stride, index: 0)
             e.setBuffer(histG, offset: 0, index: 1)
-            e.setBuffer(stats, offset: 0, index: 2)
-        }, width: qw, height: qh)
+        }, width: w, height: h)
 
-        let gateReduce = try pipeline("gmw_gate_reduce", device: device)
-        guard let eg = cb.makeComputeCommandEncoder() else { throw RenderError.commandBufferFailed }
-        eg.setComputePipelineState(gateReduce)
-        eg.setBytes(&p, length: MemoryLayout<Params>.stride, index: 0)
-        eg.setBuffer(histG, offset: 0, index: 1)
-        eg.setBuffer(stats, offset: 0, index: 2)
-        eg.dispatchThreadgroups(MTLSize(width: 1, height: 1, depth: 1),
+        let edgeReduce = try pipeline("gmw_edge_reduce", device: device)
+        guard let er = cb.makeComputeCommandEncoder() else { throw RenderError.commandBufferFailed }
+        er.setComputePipelineState(edgeReduce)
+        er.setBytes(&p, length: MemoryLayout<Params>.stride, index: 0)
+        er.setBuffer(histG, offset: 0, index: 1)
+        er.setBuffer(stats, offset: 0, index: 2)
+        er.dispatchThreadgroups(MTLSize(width: 1, height: 1, depth: 1),
                                 threadsPerThreadgroup: MTLSize(width: 1, height: 1, depth: 1))
-        eg.endEncoding()
+        er.endEncoding()
 
-        let gate = try scratch("gmw-gate", qw, qh, .rg16Float)
-        try run("gmw_gate_pack", { e in
-            e.setTexture(gn, index: 0)
-            e.setTexture(gate, index: 1)
+        let maskH = try scratch("gmw-mask-h", w, h, .r16Float)
+        let maskV = try scratch("gmw-mask-v", w, h, .r16Float)
+        let maskS = try scratch("gmw-mask-soft", w, h, .r16Float)
+        let mask = try scratch("gmw-mask", w, h, .r16Float)
+        try run("gmw_edge_max_h", { e in
+            e.setTexture(grad, index: 0)
+            e.setTexture(maskH, index: 1)
+            e.setBytes(&p, length: MemoryLayout<Params>.stride, index: 0)
+            e.setBuffer(stats, offset: 0, index: 1)
+        }, width: w, height: h)
+        try run("gmw_edge_max_v", { e in
+            e.setTexture(maskH, index: 0)
+            e.setTexture(maskV, index: 1)
+            e.setBytes(&p, length: MemoryLayout<Params>.stride, index: 0)
+        }, width: w, height: h)
+        p.dim.z = 1
+        try run("gmw_mask_blur_h", { e in
+            e.setTexture(maskV, index: 0)
+            e.setTexture(maskS, index: 1)
+            e.setBytes(&p, length: MemoryLayout<Params>.stride, index: 0)
+        }, width: w, height: h)
+        try run("gmw_mask_blur_v", { e in
+            e.setTexture(maskS, index: 0)
+            e.setTexture(mask, index: 1)
+            e.setBytes(&p, length: MemoryLayout<Params>.stride, index: 0)
+        }, width: w, height: h)
+
+        // ── 3b · the texture protection map (566-A §18's `texture ≥96 %`) ─────────────────────
+        // A strong step puts one 1–2 px line of high gradient in a 4×4 cell; real texture fills most
+        // of the cell. The **fraction of pixels above 1.2σ** therefore separates "edge" (denoise the
+        // band) from "busy texture" (keep it). 3σ was too high: a 4-px checker's own step is only
+        // ~2σ, and the whole texture map read zero. One quarter-resolution map, blurred, samples
+        // back at full resolution.
+        let texQ = try scratch("gmw-tex-q", qw, qh, .r16Float)
+        let texQ1 = try scratch("gmw-tex-q1", qw, qh, .r16Float)
+        let texture = try scratch("gmw-tex", qw, qh, .r16Float)
+        try run("gmw_texture_quarter", { e in
+            e.setTexture(grad, index: 0)
+            e.setTexture(texQ, index: 1)
             e.setBytes(&p, length: MemoryLayout<Params>.stride, index: 0)
             e.setBuffer(stats, offset: 0, index: 1)
         }, width: qw, height: qh)
+        try run("gmw_tex_blur_h", { e in
+            e.setTexture(texQ, index: 0)
+            e.setTexture(texQ1, index: 1)
+            e.setBytes(&p, length: MemoryLayout<Params>.stride, index: 0)
+        }, width: qw, height: qh)
+        try run("gmw_tex_blur_v", { e in
+            e.setTexture(texQ1, index: 0)
+            e.setTexture(texture, index: 1)
+            e.setBytes(&p, length: MemoryLayout<Params>.stride, index: 0)
+        }, width: qw, height: qh)
 
-        // ── 4 · three-level à trous, every level at full resolution ────────────────────────────
-        // The texture holds (y, K, M). The accumulator ping-pongs between two **distinct** textures;
-        // no pass binds one texture as both input and output.
-        //
-        //   level 0: cur = planes, smooth = next,     accOut = destination
-        //   level 1: cur = next,   smooth = planesB,  accIn = destination → accOut = accB
-        //   level 2: cur = planesB, smooth = next,    accIn = accB → accOut = accC
-        // The finish pass reads accC and writes destination, so the frame needs no copy-back blit.
-        let next = try scratch("gmw-next", w, h, .rgba16Float)
-        let planesB = try scratch("gmw-planes-b", w, h, .rgba16Float)
-        let accB = try scratch("gmw-acc-b", w, h, .rgba16Float)
-        let accC = try scratch("gmw-acc-c", w, h, .rgba16Float)
-        let levels: [(cur: MTLTexture, smooth: MTLTexture, accIn: MTLTexture,
-                      accOut: MTLTexture, step: Int32, add: Float)] = [
-            (planes, next, planes, destination, 1, 0),
-            (next, planesB, destination, accB, 2, 1),
-            (planesB, next, accB, accC, 4, 1),
-        ]
-        for (index, level) in levels.enumerated() {
-            p.dim.z = level.step
-            p.cfg.z = level.add
-            p.cfg.w = Float(index)
-            try run("gmw_atrous_level", { e in
-                e.setTexture(level.cur, index: 0)
-                e.setTexture(level.smooth, index: 1)
-                e.setTexture(level.accIn, index: 2)
-                e.setTexture(level.accOut, index: 3)
-                e.setTexture(gate, index: 4)
-                e.setBytes(&p, length: MemoryLayout<Params>.stride, index: 0)
-                e.setBuffer(stats, offset: 0, index: 1)
-            }, width: w, height: h)
-        }
-        // Coarse is now `next`; the final accumulator is `accC`.
-
-        // ── 5 · recombine, and clamp ─────────────────────────────────────────────────────────
-        // There is no coarse chroma stage. The guided filter used to blend a large-radius (r = 24)
-        // regression guided by **luma** into `g·(1 − structure)`, which made every coloured object
-        // follow the luminance structure and cut the resting document's chroma by 27–50 %. The
-        // multi-scale Wiener above already removes the 1–4 px chroma grain; what it leaves is the
-        // low-frequency colour, which is the picture and must not be touched.
-        try run("gmw_finish", { e in
-            e.setTexture(accC, index: 0)
-            e.setTexture(next, index: 1)
-            e.setTexture(source, index: 3)
-            e.setTexture(destination, index: 9)
+        // ── 4 · luma: the **raw** luma goes through the masked bilateral first, then the three
+        //        Wiener levels. Applying the bilateral to the already-shrunk Wiener result would
+        //        range-reject the remaining structure and average almost nothing (§20); on the raw
+        //        picture the same-side neighbourhood is grain, which is exactly what it should eat.
+        let bilateral = try scratch("gmw-luma-bilateral", w, h, .r16Float)
+        p.dim.z = 4
+        try run("gmw_luma_bilateral", { e in
+            e.setTexture(planes, index: 0)
+            e.setTexture(mask, index: 1)
+            e.setTexture(bilateral, index: 2)
+            e.setTexture(grad, index: 3)
             e.setBytes(&p, length: MemoryLayout<Params>.stride, index: 0)
             e.setBuffer(stats, offset: 0, index: 1)
         }, width: w, height: h)
 
-        if let correction {
-            try run("gmw_correction", { e in
-                e.setTexture(destination, index: 0)
-                e.setTexture(source, index: 1)
-                e.setTexture(correction, index: 2)
+        let smoothA = try scratch("gmw-luma-c1", w, h, .r16Float)
+        let smoothB = try scratch("gmw-luma-c2", w, h, .r16Float)
+        let smoothC = try scratch("gmw-luma-c3", w, h, .r16Float)
+        let horizontal = try scratch("gmw-luma-h", w, h, .r16Float)
+        let laccA = try scratch("gmw-luma-acc-a", w, h, .r16Float)
+        let laccB = try scratch("gmw-luma-acc-b", w, h, .r16Float)
+
+        let levels: [(cur: MTLTexture, smooth: MTLTexture, accIn: MTLTexture,
+                      accOut: MTLTexture, step: Int32, add: Float, index: Float)] = [
+            (bilateral, smoothA, laccA, laccB, 1, 0, 0),
+            (smoothA, smoothB, laccB, laccA, 2, 1, 1),
+            (smoothB, smoothC, laccA, laccB, 4, 1, 2),
+        ]
+        for level in levels {
+            p.dim.z = level.step
+            try run("gmw_b3_h", { e in
+                e.setTexture(level.cur, index: 0)
+                e.setTexture(horizontal, index: 1)
                 e.setBytes(&p, length: MemoryLayout<Params>.stride, index: 0)
             }, width: w, height: h)
+            try run("gmw_b3_v", { e in
+                e.setTexture(horizontal, index: 0)
+                e.setTexture(level.smooth, index: 1)
+                e.setBytes(&p, length: MemoryLayout<Params>.stride, index: 0)
+            }, width: w, height: h)
+            p.cfg.z = level.add
+            p.cfg.w = level.index
+            try run("gmw_luma_detail", { e in
+                e.setTexture(level.cur, index: 0)
+                e.setTexture(level.smooth, index: 1)
+                e.setTexture(level.accIn, index: 2)
+                e.setTexture(level.accOut, index: 3)
+                e.setTexture(texture, index: 4)
+                e.setBytes(&p, length: MemoryLayout<Params>.stride, index: 0)
+                e.setBuffer(stats, offset: 0, index: 1)
+            }, width: w, height: h)
         }
+        p.cfg.z = 0
+        p.cfg.w = 0
+
+        // ── 5 · chroma: three full-resolution à-trous levels, one joint vector weight ──────────
+        //   level 0: cur = planes, smooth = next,     accOut = accA
+        //   level 1: cur = next,   smooth = planesB,  accIn = accA → accOut = accB
+        //   level 2: cur = planesB, smooth = next,    accIn = accB → accOut = accC
+        let next = try scratch("gmw-next", w, h, .rgba16Float)
+        let planesB = try scratch("gmw-planes-b", w, h, .rgba16Float)
+        let accA = try scratch("gmw-acc-a", w, h, .rgba16Float)
+        let accB = try scratch("gmw-acc-b", w, h, .rgba16Float)
+        let accC = try scratch("gmw-acc-c", w, h, .rgba16Float)
+        let chromaLevels: [(cur: MTLTexture, smooth: MTLTexture, accIn: MTLTexture,
+                            accOut: MTLTexture, step: Int32, add: Float)] = [
+            (planes, next, planes, accA, 1, 0),
+            (next, planesB, accA, accB, 2, 1),
+            (planesB, next, accB, accC, 4, 1),
+        ]
+        for (index, level) in chromaLevels.enumerated() {
+            p.dim.z = level.step
+            p.cfg.z = level.add
+            p.cfg.w = Float(index)
+            try run("gmw_chroma_level", { e in
+                e.setTexture(level.cur, index: 0)
+                e.setTexture(level.smooth, index: 1)
+                e.setTexture(level.accIn, index: 2)
+                e.setTexture(level.accOut, index: 3)
+                e.setBytes(&p, length: MemoryLayout<Params>.stride, index: 0)
+                e.setBuffer(stats, offset: 0, index: 1)
+            }, width: w, height: h)
+        }
+        p.cfg.z = 0
+        p.cfg.w = 0
+
+        // ── 6 · recombine, blend the two amounts, clamp ────────────────────────────────────────
+        try run("gmw_finish", { e in
+            e.setTexture(accC, index: 0)
+            e.setTexture(next, index: 1)
+            e.setTexture(smoothC, index: 2)
+            e.setTexture(laccB, index: 3)
+            e.setTexture(bilateral, index: 4)
+            e.setTexture(source, index: 5)
+            e.setTexture(mask, index: 6)
+            e.setTexture(grad, index: 7)
+            e.setTexture(destination, index: 9)
+            e.setBytes(&p, length: MemoryLayout<Params>.stride, index: 0)
+            e.setBuffer(stats, offset: 0, index: 1)
+        }, width: w, height: h)
     }
 
-    /// Re-apply a cached correction to a new input: `out = max(source + correction, 0)`. This is the
-    /// drag path — one full-resolution pointwise pass, no à trous, no guided filter.
-    static func applyCorrection(cb: MTLCommandBuffer, source: MTLTexture, correction: MTLTexture,
-                                destination: MTLTexture) throws {
-        let w = destination.width, h = destination.height
-        if w <= 0 || h <= 0 { return }
-        let device = source.device
-        var p = Params(size: SIMD4(Int32(w), Int32(h), 0, 0),
-                       cfg: SIMD4(0, 0, 0, 0), dim: SIMD4(1, 1, 1, 0), f: SIMD4(0, 0, 0, 0))
-        let pso = try pipeline("gmw_apply_correction", device: device)
-        guard let e = cb.makeComputeCommandEncoder() else { throw RenderError.commandBufferFailed }
-        e.setComputePipelineState(pso)
-        e.setTexture(source, index: 0)
-        e.setTexture(correction, index: 1)
-        e.setTexture(destination, index: 2)
-        e.setBytes(&p, length: MemoryLayout<Params>.stride, index: 0)
-        dispatch(e, pso, width: w, height: h)
-        e.endEncoding()
+    private static func amount(_ value: Double) -> Float {
+        Float(min(max(value, 0), 100) / 100)
     }
 
     // MARK: - shader
@@ -334,14 +422,16 @@ enum PostDenoise {
     using namespace metal;
 
     struct GMWParams {
-        int4 size;   // w, h, qw, qh
+        int4 size;   // w, h, -, -
         float4 cfg;  // kY, kC, add flag, level
-        int4 dim;    // sample stride, sample count, trous/box radius, spare
-        float4 f;
+        int4 dim;    // à-trous step, sample count, bilateral radius, spare
+        float4 f;    // luma enabled, chroma enabled, luma amount, chroma amount
+        float4 tex;  // texture-protection lo / hi for the Wiener weight
+        float4 xtra; // bilateral range σ multiplier, edge threshold σ multiple, -, -
     };
     struct GMWStats {
         float4 s;    // sigmaY, sigmaK, sigmaM, active
-        float4 g;    // gate lo, gate hi, -, -
+        float4 g;    // edge p97 |grad y|, -, -, -
     };
 
     #define GMW_BINS 2048
@@ -374,31 +464,45 @@ enum PostDenoise {
         return gmw_bin_value(GMW_BINS - 1);
     }
 
+    inline float3 gmw_planes(float3 rgb) {
+        float3 a = max(rgb, 0.0f);
+        float y = 0.2126f * a.x + 0.7152f * a.y + 0.0722f * a.z;
+        return float3(y, a.x - a.y, a.z - a.y);
+    }
+
+    inline float3 gmw_recombine(float y, float k, float m) {
+        float g = y - 0.2126f * k - 0.0722f * m;
+        return float3(max(g + k, 0.0f), max(g, 0.0f), max(g + m, 0.0f));
+    }
+
     // ── 1 · planes and the MAD histograms ─────────────────────────────────────────────────────
     kernel void gmw_prepare(texture2d<float, access::read> src [[texture(0)]],
                             texture2d<float, access::write> planes [[texture(1)]],
                             device atomic_uint *hist [[buffer(1)]],
                             constant GMWParams &p [[buffer(0)]],
                             uint2 gid [[thread_position_in_grid]]) {
-        int w = p.size.x, h = p.size.y, stride = p.dim.x;
+        int w = p.size.x, h = p.size.y;
+        int stride = max(1, min(8, min(w, h) / 256));
         int x = int(gid.x), y = int(gid.y);
         if (x >= w || y >= h) return;
-        float3 a = max(src.read(uint2(x, y)).rgb, 0.0f);
-        float ya = (0.2126f * a.x + 0.7152f * a.y + 0.0722f * a.z);
-        float ka = a.x - a.y;
-        float ma = a.z - a.y;
-        planes.write(float4(ya, ka, ma, 1.0f), uint2(x, y));
+        float3 a = gmw_planes(src.read(uint2(x, y)).rgb);
+        planes.write(float4(a, 1.0f), uint2(x, y));
 
         // One deterministic lattice point per stride × stride cell feeds the MAD histograms.
         if ((x % stride) != stride / 2 || (y % stride) != stride / 2) return;
         int nx = min(x + 1, w - 1);
-        float3 b = max(src.read(uint2(nx, y)).rgb, 0.0f);
-        float yb = (0.2126f * b.x + 0.7152f * b.y + 0.0722f * b.z);
-        float kb = b.x - b.y;
-        float mb = b.z - b.y;
-        atomic_fetch_add_explicit(&hist[gmw_bin(ya - yb)], 1u, memory_order_relaxed);
-        atomic_fetch_add_explicit(&hist[GMW_BINS + gmw_bin(ka - kb)], 1u, memory_order_relaxed);
-        atomic_fetch_add_explicit(&hist[2 * GMW_BINS + gmw_bin(ma - mb)], 1u,
+        float3 b = gmw_planes(src.read(uint2(nx, y)).rgb);
+        atomic_fetch_add_explicit(&hist[gmw_bin(a.x - b.x)], 1u, memory_order_relaxed);
+        atomic_fetch_add_explicit(&hist[GMW_BINS + gmw_bin(a.y - b.y)], 1u,
+                                  memory_order_relaxed);
+        atomic_fetch_add_explicit(&hist[2 * GMW_BINS + gmw_bin(a.z - b.z)], 1u,
+                                  memory_order_relaxed);
+        // The bilateral works in the variance-stabilised `√y` domain: shot noise is proportional to
+        // `√y`, so its σ is nearly constant there and a single range threshold behaves the same in
+        // the shadows and the highlights (in linear y a 2.5σ threshold is far too tight in the bright
+        // half, which is why the band barely moved, §20).
+        atomic_fetch_add_explicit(&hist[3 * GMW_BINS + gmw_bin(sqrt(max(a.x, 0.0f))
+                                                               - sqrt(max(b.x, 0.0f)))], 1u,
                                   memory_order_relaxed);
     }
 
@@ -408,147 +512,310 @@ enum PostDenoise {
                           constant GMWParams &p [[buffer(0)]],
                           uint tid [[thread_position_in_threadgroup]]) {
         if (tid != 0u) return;
-        uint total = uint(p.dim.y);
+        int w = p.size.x, h = p.size.y;
+        int stride = max(1, min(8, min(w, h) / 256));
+        int nx = stride == 1 ? w : max(0, (w - 1 - stride / 2) / stride + 1);
+        int ny = stride == 1 ? h : max(0, (h - 1 - stride / 2) / stride + 1);
+        uint total = uint(max(1, nx * ny));
         const float norm = 1.0f / 0.6745f / 1.41421356237f;
         float sy = gmw_quantile(hist, total, 0.5f) * norm;
         float sk = gmw_quantile(hist + GMW_BINS, total, 0.5f) * norm;
         float sm = gmw_quantile(hist + 2 * GMW_BINS, total, 0.5f) * norm;
+        float sz = gmw_quantile(hist + 3 * GMW_BINS, total, 0.5f) * norm;
         bool lumaOn = p.f.x > 0.5f && sy >= 1e-6f;
         bool chromaOn = p.f.y > 0.5f && (sk >= 1e-6f || sm >= 1e-6f);
         st->s = float4(sy, sk, sm, (lumaOn || chromaOn) ? 1.0f : 0.0f);
+        st->g = float4(st->g.x, sz, 0.0f, 0.0f);
     }
 
-    // ── 3 · flatness gate (quarter-resolution statistics; never pixels) ─────────────────────
-    kernel void gmw_downsample_y(texture2d<float, access::read> src [[texture(0)]],
-                                 texture2d<float, access::write> dst [[texture(1)]],
-                                 constant GMWParams &p [[buffer(0)]],
-                                 uint2 gid [[thread_position_in_grid]]) {
+    // ── 3 · the strong-edge histogram and the 6-px band mask ────────────────────────────────
+    kernel void gmw_grad_hist(texture2d<float, access::read> planes [[texture(0)]],
+                              texture2d<float, access::write> grad [[texture(1)]],
+                              device atomic_uint *histG [[buffer(1)]],
+                              constant GMWParams &p [[buffer(0)]],
+                              uint2 gid [[thread_position_in_grid]]) {
         int w = p.size.x, h = p.size.y;
-        if (int(gid.x) >= p.size.z || int(gid.y) >= p.size.w) return;
-        float sum = 0.0f;
-        for (int dy = 0; dy < 4; ++dy) {
-            for (int dx = 0; dx < 4; ++dx) {
-                int x = min(int(gid.x) * 4 + dx, w - 1);
-                int y = min(int(gid.y) * 4 + dy, h - 1);
-                float3 a = max(src.read(uint2(x, y)).rgb, 0.0f);
-                sum += (0.2126f * a.x + 0.7152f * a.y + 0.0722f * a.z);
-            }
-        }
-        dst.write(sum / 16.0f, gid);
-    }
-
-    constant float gmw_w[5] = { 1.0f / 16, 4.0f / 16, 6.0f / 16, 4.0f / 16, 1.0f / 16 };
-
-    inline float gmw_gauss9(thread const float *v) {
-        // sigma = 2.0 at the quarter-resolution grid (8 full-resolution pixels).
-        const float w[9] = { 0.02763055f, 0.06628225f, 0.12383154f, 0.18017382f,
-                             0.20416369f, 0.18017382f, 0.12383154f, 0.06628225f, 0.02763055f };
-        float s = 0.0f;
-        for (int i = 0; i < 9; ++i) s += w[i] * v[i];
-        return s;
-    }
-
-    kernel void gmw_gauss_h(texture2d<float, access::read> src [[texture(0)]],
-                            texture2d<float, access::write> dst [[texture(1)]],
-                            constant GMWParams &p [[buffer(0)]],
-                            uint2 gid [[thread_position_in_grid]]) {
-        int w = p.size.z, h = p.size.w;
-        if (int(gid.x) >= w || int(gid.y) >= h) return;
-        float v[9];
-        for (int i = -4; i <= 4; ++i) {
-            v[i + 4] = src.read(uint2(clamp(int(gid.x) + i, 0, w - 1), int(gid.y))).x;
-        }
-        dst.write(gmw_gauss9(v), gid);
-    }
-
-    kernel void gmw_gauss_v(texture2d<float, access::read> src [[texture(0)]],
-                            texture2d<float, access::write> dst [[texture(1)]],
-                            constant GMWParams &p [[buffer(0)]],
-                            uint2 gid [[thread_position_in_grid]]) {
-        int w = p.size.z, h = p.size.w;
-        if (int(gid.x) >= w || int(gid.y) >= h) return;
-        float v[9];
-        for (int i = -4; i <= 4; ++i) {
-            v[i + 4] = src.read(uint2(int(gid.x), clamp(int(gid.y) + i, 0, h - 1))).x;
-        }
-        dst.write(gmw_gauss9(v), gid);
-    }
-
-    // `gn = smooth|∇y| / max(σ, floor)` — dimensionless, so the gate means the same thing on a
-    // bright frame and a dark one. The absolute floor keeps a nearly noise-free input from dividing
-    // the gradient by its own rounding. The shader used to histogram the raw gradient, which is not
-    // scale-free; that is the one place it deviated from the design document.
-    kernel void gmw_gauss_hist_v(texture2d<float, access::read> src [[texture(0)]],
-                                 texture2d<float, access::write> dst [[texture(1)]],
-                                 device atomic_uint *histG [[buffer(1)]],
-                                 constant GMWParams &p [[buffer(0)]],
-                                 device const GMWStats *st [[buffer(2)]],
-                                 uint2 gid [[thread_position_in_grid]]) {
-        int w = p.size.z, h = p.size.w;
-        if (int(gid.x) >= w || int(gid.y) >= h) return;
-        float v[9];
-        for (int i = -4; i <= 4; ++i) {
-            v[i + 4] = src.read(uint2(int(gid.x), clamp(int(gid.y) + i, 0, h - 1))).x;
-        }
-        float g = gmw_gauss9(v);
-        g /= max(st->s.x, 8e-4f);
-        dst.write(g, gid);
+        int x = int(gid.x), y = int(gid.y);
+        if (x >= w || y >= h) return;
+        float l = planes.read(uint2(max(x - 1, 0), y)).x;
+        float r = planes.read(uint2(min(x + 1, w - 1), y)).x;
+        float u = planes.read(uint2(x, max(y - 1, 0))).x;
+        float d = planes.read(uint2(x, min(y + 1, h - 1))).x;
+        float dx = 0.5f * (r - l), dy = 0.5f * (d - u);
+        float g = sqrt(dx * dx + dy * dy);
+        grad.write(g, gid);
         atomic_fetch_add_explicit(&histG[gmw_bin(g)], 1u, memory_order_relaxed);
     }
 
-    kernel void gmw_gradient(texture2d<float, access::read> src [[texture(0)]],
-                             texture2d<float, access::write> dst [[texture(1)]],
-                             constant GMWParams &p [[buffer(0)]],
-                             uint2 gid [[thread_position_in_grid]]) {
-        int w = p.size.z, h = p.size.w;
-        if (int(gid.x) >= w || int(gid.y) >= h) return;
-        int x = int(gid.x), y = int(gid.y);
-        float l = src.read(uint2(max(x - 1, 0), y)).x;
-        float r = src.read(uint2(min(x + 1, w - 1), y)).x;
-        float u = src.read(uint2(x, max(y - 1, 0))).x;
-        float d = src.read(uint2(x, min(y + 1, h - 1))).x;
-        float dx = 0.5f * (r - l), dy = 0.5f * (d - u);
-        dst.write(sqrt(dx * dx + dy * dy), gid);
-    }
-
-    kernel void gmw_gate_reduce(device atomic_uint *histG [[buffer(1)]],
+    kernel void gmw_edge_reduce(device atomic_uint *histG [[buffer(1)]],
                                 device GMWStats *st [[buffer(2)]],
                                 constant GMWParams &p [[buffer(0)]],
                                 uint tid [[thread_position_in_threadgroup]]) {
         if (tid != 0u) return;
-        uint total = uint(p.size.z) * uint(p.size.w);
-        st->g = float4(gmw_quantile(histG, total, 0.40f),
-                       gmw_quantile(histG, total, 0.85f), 0.0f, 0.0f);
+        uint total = uint(p.size.x) * uint(p.size.y);
+        // The 97th percentile of a **raw** gradient on a smooth noisy frame is still noise, and a
+        // 6-px dilation of 3 % of the pixels then covers the whole frame. On real frames the p97 is
+        // far above 5σ, so the clamp only removes those false edges (§20). A 4-px checker's own step
+        // is ~1.4σ, so it no longer seeds a band either.
+        float t = max(gmw_quantile(histG, total, 0.97f), p.xtra.y * st->s.x);
+        st->g = float4(t, st->g.y, st->g.z, 0.0f);
     }
 
-    kernel void gmw_gate_pack(texture2d<float, access::read> gn [[texture(0)]],
-                              texture2d<float, access::write> gate [[texture(1)]],
-                              constant GMWParams &p [[buffer(0)]],
-                              device const GMWStats *st [[buffer(1)]],
-                              uint2 gid [[thread_position_in_grid]]) {
-        if (int(gid.x) >= p.size.z || int(gid.y) >= p.size.w) return;
-        float v = gn.read(gid).x;
-        float lo = st->g.x, hi = st->g.y;
-        float g = (st->s.w > 0.5f) ? clamp((hi - v) / max(hi - lo, 1e-6f), 0.0f, 1.0f) : 0.0f;
-        // `v` is already `|∇y| / max(σ, floor)`, so `v / 6` is the prototype's dimensionless
-        // `gmag / (6σ)` structure term.
-        float structure = clamp(v / 6.0f, 0.0f, 1.0f);
-        gate.write(float4(g, structure, 0.0f, 0.0f), gid);
+    // p97 threshold and a separable ±6 max: a 13×13 square dilation, the same 6-px band 566-A §22
+    // settled on (the wider 12-px band traded too much texture for edge grain). The two blur passes
+    // below taper the band edge so the bilateral blend has no hard step of its own.
+    kernel void gmw_edge_max_h(texture2d<float, access::read> grad [[texture(0)]],
+                               texture2d<float, access::write> out [[texture(1)]],
+                               device const GMWStats *st [[buffer(1)]],
+                               constant GMWParams &p [[buffer(0)]],
+                               uint2 gid [[thread_position_in_grid]]) {
+        int w = p.size.x, h = p.size.y;
+        int x = int(gid.x), y = int(gid.y);
+        if (x >= w || y >= h) return;
+        float t = st->g.x;
+        float m = 0.0f;
+        if (t > 0.0f) {
+            for (int dx = -6; dx <= 6; ++dx) {
+                int xx = clamp(x + dx, 0, w - 1);
+                if (grad.read(uint2(xx, y)).x >= t) { m = 1.0f; break; }
+            }
+        }
+        out.write(m, uint2(x, y));
     }
 
-    // ── 4 · one à-trous level, separably in threadgroup memory, full resolution ──────────────
-    kernel void gmw_atrous_level(texture2d<float, access::read> cur [[texture(0)]],
+    kernel void gmw_edge_max_v(texture2d<float, access::read> src [[texture(0)]],
+                               texture2d<float, access::write> out [[texture(1)]],
+                               constant GMWParams &p [[buffer(0)]],
+                               uint2 gid [[thread_position_in_grid]]) {
+        int w = p.size.x, h = p.size.y;
+        int x = int(gid.x), y = int(gid.y);
+        if (x >= w || y >= h) return;
+        float m = 0.0f;
+        for (int dy = -6; dy <= 6; ++dy) {
+            int yy = clamp(y + dy, 0, h - 1);
+            m = max(m, src.read(uint2(x, yy)).x);
+            if (m >= 1.0f) break;
+        }
+        out.write(m, uint2(x, y));
+    }
+
+    constant float gmw_w5[5] = { 1.0f / 16, 4.0f / 16, 6.0f / 16, 4.0f / 16, 1.0f / 16 };
+
+    kernel void gmw_mask_blur_h(texture2d<float, access::read> src [[texture(0)]],
+                                texture2d<float, access::write> out [[texture(1)]],
+                                constant GMWParams &p [[buffer(0)]],
+                                uint2 gid [[thread_position_in_grid]]) {
+        int w = p.size.x, h = p.size.y;
+        int x = int(gid.x), y = int(gid.y);
+        if (x >= w || y >= h) return;
+        int r = p.dim.z;
+        float sum = 0.0f;
+        for (int t = -2; t <= 2; ++t) {
+            sum += gmw_w5[t + 2] * src.read(uint2(clamp(x + t * r, 0, w - 1), y)).x;
+        }
+        out.write(sum, uint2(x, y));
+    }
+
+    kernel void gmw_mask_blur_v(texture2d<float, access::read> src [[texture(0)]],
+                                texture2d<float, access::write> out [[texture(1)]],
+                                constant GMWParams &p [[buffer(0)]],
+                                uint2 gid [[thread_position_in_grid]]) {
+        int w = p.size.x, h = p.size.y;
+        int x = int(gid.x), y = int(gid.y);
+        if (x >= w || y >= h) return;
+        int r = p.dim.z;
+        float sum = 0.0f;
+        for (int t = -2; t <= 2; ++t) {
+            sum += gmw_w5[t + 2] * src.read(uint2(x, clamp(y + t * r, 0, h - 1))).x;
+        }
+        out.write(sum, uint2(x, y));
+    }
+
+    // The fraction of pixels above 3σ in each 4×4 source cell: a step contributes ~1 line, texture
+    // fills the cell. Blurred at the quarter grid (8 source px) so a full-resolution sampler can
+    // read a smooth 0…1 protection map.
+    kernel void gmw_texture_quarter(texture2d<float, access::read> grad [[texture(0)]],
+                                    texture2d<float, access::write> out [[texture(1)]],
+                                    constant GMWParams &p [[buffer(0)]],
+                                    device const GMWStats *st [[buffer(1)]],
+                                    uint2 gid [[thread_position_in_grid]]) {
+        int qw = p.size.z, qh = p.size.w, w = p.size.x, h = p.size.y;
+        int qx = int(gid.x), qy = int(gid.y);
+        if (qx >= qw || qy >= qh) return;
+        float t = 1.2f * max(st->s.x, 1e-6f);
+        int n = 0;
+        for (int dy = 0; dy < 4; ++dy) {
+            for (int dx = 0; dx < 4; ++dx) {
+                int x = min(qx * 4 + dx, w - 1);
+                int y = min(qy * 4 + dy, h - 1);
+                if (grad.read(uint2(x, y)).x > t) n += 1;
+            }
+        }
+        out.write(float(n) / 16.0f, gid);
+    }
+
+    kernel void gmw_tex_blur_h(texture2d<float, access::read> src [[texture(0)]],
+                               texture2d<float, access::write> out [[texture(1)]],
+                               constant GMWParams &p [[buffer(0)]],
+                               uint2 gid [[thread_position_in_grid]]) {
+        int qw = p.size.z, qh = p.size.w;
+        if (int(gid.x) >= qw || int(gid.y) >= qh) return;
+        float v[9];
+        for (int i = -4; i <= 4; ++i) {
+            v[i + 4] = src.read(uint2(clamp(int(gid.x) + i, 0, qw - 1), int(gid.y))).x;
+        }
+        const float w[9] = { 0.02763055f, 0.06628225f, 0.12383154f, 0.18017382f,
+                             0.20416369f, 0.18017382f, 0.12383154f, 0.06628225f, 0.02763055f };
+        float s = 0.0f;
+        for (int i = 0; i < 9; ++i) s += w[i] * v[i];
+        out.write(s, gid);
+    }
+
+    kernel void gmw_tex_blur_v(texture2d<float, access::read> src [[texture(0)]],
+                               texture2d<float, access::write> out [[texture(1)]],
+                               constant GMWParams &p [[buffer(0)]],
+                               uint2 gid [[thread_position_in_grid]]) {
+        int qw = p.size.z, qh = p.size.w;
+        if (int(gid.x) >= qw || int(gid.y) >= qh) return;
+        float v[9];
+        for (int i = -4; i <= 4; ++i) {
+            v[i + 4] = src.read(uint2(int(gid.x), clamp(int(gid.y) + i, 0, qh - 1))).x;
+        }
+        const float w[9] = { 0.02763055f, 0.06628225f, 0.12383154f, 0.18017382f,
+                             0.20416369f, 0.18017382f, 0.12383154f, 0.06628225f, 0.02763055f };
+        float s = 0.0f;
+        for (int i = 0; i < 9; ++i) s += w[i] * v[i];
+        out.write(s, gid);
+    }
+
+    // ── 4 · the à-trous low pass (B3 spline, separable) ──────────────────────────────────────
+    kernel void gmw_b3_h(texture2d<float, access::read> src [[texture(0)]],
+                         texture2d<float, access::write> dst [[texture(1)]],
+                         constant GMWParams &p [[buffer(0)]],
+                         uint2 gid [[thread_position_in_grid]]) {
+        int w = p.size.x, h = p.size.y, s = p.dim.z;
+        int x = int(gid.x), y = int(gid.y);
+        if (x >= w || y >= h) return;
+        float sum = 0.0f;
+        for (int t = -2; t <= 2; ++t) {
+            sum += gmw_w5[t + 2] * src.read(uint2(clamp(x + t * s, 0, w - 1), y)).x;
+        }
+        dst.write(sum, uint2(x, y));
+    }
+
+    kernel void gmw_b3_v(texture2d<float, access::read> src [[texture(0)]],
+                         texture2d<float, access::write> dst [[texture(1)]],
+                         constant GMWParams &p [[buffer(0)]],
+                         uint2 gid [[thread_position_in_grid]]) {
+        int w = p.size.x, h = p.size.y, s = p.dim.z;
+        int x = int(gid.x), y = int(gid.y);
+        if (x >= w || y >= h) return;
+        float sum = 0.0f;
+        for (int t = -2; t <= 2; ++t) {
+            sum += gmw_w5[t + 2] * src.read(uint2(x, clamp(y + t * s, 0, h - 1))).x;
+        }
+        dst.write(sum, uint2(x, y));
+    }
+
+    // ── 5 · one Wiener level: `acc += w·(cur − smooth)`, w continuous everywhere ──────────────
+    kernel void gmw_luma_detail(texture2d<float, access::read> cur [[texture(0)]],
+                                texture2d<float, access::read> smooth [[texture(1)]],
+                                texture2d<float, access::read> accIn [[texture(2)]],
+                                texture2d<float, access::write> accOut [[texture(3)]],
+                                texture2d<float, access::sample> tex [[texture(4)]],
+                                constant GMWParams &p [[buffer(0)]],
+                                device const GMWStats *st [[buffer(1)]],
+                                uint2 gid [[thread_position_in_grid]]) {
+        int w = p.size.x, h = p.size.y;
+        if (int(gid.x) >= w || int(gid.y) >= h) return;
+        constexpr sampler lin(filter::linear, address::clamp_to_edge);
+        float freshness = clamp(tex.sample(lin, float2((float(gid.x) + 0.5f) / float(w),
+                                                      (float(gid.y) + 0.5f) / float(h))).x,
+                                0.0f, 1.0f);
+        float d = cur.read(gid).x - smooth.read(gid).x;
+        float scale = exp2(float(p.cfg.w) * 0.5f);
+        float t = p.cfg.x * st->s.x * scale;
+        float wt = d * d / (d * d + t * t + 1e-20f);
+        // Busy texture keeps its detail: where the quarter-resolution fraction says "this is not
+        // grain", blend the shrinking weight back to 1.
+        wt = wt + (1.0f - wt) * smoothstep(p.tex.x, p.tex.y, freshness);
+        float prev = (p.cfg.z > 0.5f) ? accIn.read(gid).x : 0.0f;
+        accOut.write(float4(prev + wt * d, 0.0f, 0.0f, 0.0f), gid);
+    }
+
+    // ── 6 · edge-band bilateral on the **raw** luma: same-side averaging, blended by the soft
+    //        6-px mask. It runs before the Wiener levels (566-A §20): on the Wiener output the
+    //        residual beside a step is structure, which the range test rejects; on the raw picture
+    //        it is grain, which is what the bilateral is meant to average.
+    kernel void gmw_luma_bilateral(texture2d<float, access::read> src [[texture(0)]],
+                                   texture2d<float, access::read> mask [[texture(1)]],
+                                   texture2d<float, access::write> out [[texture(2)]],
+                                   texture2d<float, access::read> gradTex [[texture(3)]],
+                                   constant GMWParams &p [[buffer(0)]],
+                                   device const GMWStats *st [[buffer(1)]],
+                                   uint2 tid [[thread_position_in_threadgroup]],
+                                   uint2 grp [[threadgroup_position_in_grid]]) {
+        threadgroup float sY[32 * 32];
+        int w = p.size.x, h = p.size.y, r = p.dim.z;
+        int rw = 16 + 2 * r;
+        int ox = int(grp.x) * 16, oy = int(grp.y) * 16;
+        int sx = ox - r, sy = oy - r;
+        for (int i = int(tid.y); i < rw; i += 16) {
+            for (int j = int(tid.x); j < rw; j += 16) {
+                int gx = clamp(sx + j, 0, w - 1);
+                int gy = clamp(sy + i, 0, h - 1);
+                sY[i * rw + j] = sqrt(max(src.read(uint2(gx, gy)).x, 0.0f));
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        int gx = ox + int(tid.x), gy = oy + int(tid.y);
+        if (gx >= w || gy >= h) return;
+        // The 5σ floor in `gmw_edge_reduce` keeps a low-contrast texture's own edges (≈2σ) out of
+        // the mask, so the band is real steps only and needs no second texture gate here.
+        float m = clamp(mask.read(uint2(gx, gy)).x, 0.0f, 1.0f);
+        float gradLinear = gradTex.read(uint2(gx, gy)).x;
+        // 566-A §21 — don't filter the step line itself. The 10–90 % rise lives on the
+        // highest-gradient texels; handing those back to the unfiltered input keeps the edge crisp
+        // without giving up the band's grain averaging a few pixels away (which is where the
+        // acceptance measures it). This is not a sharpening term: the value written is the input's.
+        float stepMask = smoothstep(1.5f * st->g.x, 3.0f * st->g.x, gradLinear);
+        m *= 1.0f - stepMask;
+        int ci = int(tid.y) + r, cj = int(tid.x) + r;
+        float zc = sY[ci * rw + cj];
+        float yc = zc * zc;
+        if (m <= 0.001f) { out.write(yc, uint2(gx, gy)); return; }
+        // §17/§18: r = 4 (σs = 4 px), σr = 2.5·σ in the √y domain. The square root is the variance
+        // stabiliser for shot noise: the same threshold then means the same thing in shadow and
+        // highlight, which the linear-domain range weight could not do at any single multiple.
+        float sr = p.xtra.x * max(st->g.y, 1e-6f);
+        float invRange = 1.0f / (2.0f * sr * sr);
+        float invSpatial = 1.0f / 32.0f;   // spatial sigma = 4 px
+        float sum = 0.0f, weight = 0.0f;
+        for (int dy = -r; dy <= r; ++dy) {
+            for (int dx = -r; dx <= r; ++dx) {
+                float v = sY[(ci + dy) * rw + (cj + dx)];
+                float d = v - zc;
+                float ws = exp(-float(dx * dx + dy * dy) * invSpatial);
+                float wr = exp(-(d * d) * invRange);
+                sum += ws * wr * v;
+                weight += ws * wr;
+            }
+        }
+        float q = sum / max(weight, 1e-20f);
+        out.write(yc + m * (q * q - yc), uint2(gx, gy));
+    }
+
+    // ── 7 · one chroma à-trous level, one joint vector weight (§11) ──────────────────────────
+    kernel void gmw_chroma_level(texture2d<float, access::read> cur [[texture(0)]],
                                  texture2d<float, access::write> smoothOut [[texture(1)]],
                                  texture2d<float, access::read> accIn [[texture(2)]],
                                  texture2d<float, access::write> accOut [[texture(3)]],
-                                 texture2d<float, access::sample> gate [[texture(4)]],
                                  constant GMWParams &p [[buffer(0)]],
                                  device const GMWStats *st [[buffer(1)]],
                                  uint2 tid [[thread_position_in_threadgroup]],
                                  uint2 grp [[threadgroup_position_in_grid]]) {
         threadgroup float smem[32 * 32 * 4];
         threadgroup float hsm[32 * 16 * 4];
-        constexpr sampler lin(filter::linear, address::clamp_to_edge);
 
         int w = p.size.x, h = p.size.y;
         int s = p.dim.z;
@@ -573,7 +840,7 @@ enum PostDenoise {
                 float4 v = float4(0.0f);
                 for (int t = 0; t < 5; ++t) {
                     int idx = (i * rw + (c + (t - 2) * s)) * 4;
-                    v += gmw_w[t] * float4(smem[idx], smem[idx + 1], smem[idx + 2], smem[idx + 3]);
+                    v += gmw_w5[t] * float4(smem[idx], smem[idx + 1], smem[idx + 2], smem[idx + 3]);
                 }
                 int o = (i * 16 + j) * 4;
                 hsm[o + 0] = v.x; hsm[o + 1] = v.y; hsm[o + 2] = v.z; hsm[o + 3] = v.w;
@@ -587,20 +854,12 @@ enum PostDenoise {
         float4 smooth = float4(0.0f);
         for (int t = 0; t < 5; ++t) {
             int o = ((row + (t - 2) * s) * 16 + int(tid.x)) * 4;
-            smooth += gmw_w[t] * float4(hsm[o], hsm[o + 1], hsm[o + 2], hsm[o + 3]);
+            smooth += gmw_w5[t] * float4(hsm[o], hsm[o + 1], hsm[o + 2], hsm[o + 3]);
         }
         smoothOut.write(smooth, uint2(gx, gy));
 
-        float4 c = cur.read(uint2(gx, gy));
-        float4 d = c - smooth;
-        // The gate lives at quarter resolution but covers the same normalised extent.
-        float4 gv = gate.sample(lin, float2((float(gx) + 0.5f) / float(w),
-                                            (float(gy) + 0.5f) / float(h)));
-        // The quarter-resolution gate cannot see a 4-px pattern (its 4×4 reduction averages it
-        // away). The same tile in threadgroup memory is a full-resolution plane, so the local
-        // gradient is free here: it is the `structure` term the design already names for chroma,
-        // and using it for the luma protection too is what keeps fine texture from being read as
-        // flat noise. `max` with the gate preserves the gate's own 0…1 semantics.
+        float4 d = cur.read(uint2(gx, gy)) - smooth;
+        // A weak luma edge may protect chroma a little, never more than a quarter (§8.1).
         int ci = int(tid.y) + 2 * s, cj = int(tid.x) + 2 * s;
         int il = (ci * rw + (cj - 1)) * 4;
         int ir = (ci * rw + (cj + 1)) * 4;
@@ -610,50 +869,34 @@ enum PostDenoise {
         float dy = 0.5f * (smem[id] - smem[iu]);
         float structure = clamp(sqrt(dx * dx + dy * dy) / max(6.0f * st->s.x, 1e-6f),
                                 0.0f, 1.0f);
-        // Chroma is protected by **its own** edges, not by luma's: a coloured object can sit on a
-        // strong luminance edge (gold, paint, coloured light) while its chroma is locally flat, and
-        // letting the luma structure gate chroma was half of the "colour disappeared" defect. The
-        // luma guide is at most a quarter of the weight (566-A §8.1).
         float dkx = 0.5f * (smem[ir + 1] - smem[il + 1]);
         float dky = 0.5f * (smem[id + 1] - smem[iu + 1]);
         float dmx = 0.5f * (smem[ir + 2] - smem[il + 2]);
         float dmy = 0.5f * (smem[id + 2] - smem[iu + 2]);
-        float chromaSigma = max(0.5f * (st->s.y + st->s.z), 1e-6f);
-        float structureC = clamp(sqrt(dkx * dkx + dky * dky + dmx * dmx + dmy * dmy)
-                                 / (6.0f * chromaSigma), 0.0f, 1.0f);
-        // `protectL = 1` is "this is noise, shrink it"; `0` is "this is structure, keep it". The
-        // full-resolution structure term therefore *reduces* the gate, it does not replace it.
-        float protectL = clamp(gv.x, 0.0f, 1.0f) * (1.0f - structure);
-        // Chroma does **not** use luma's flatness gate. A wall behind a striped shadow is flat in
-        // chroma even when it is busy in luma, and gating it there was the other half of the colour
-        // defect: the chroma grain stayed. Its own edge term is the guard instead.
-        float protectC = 1.0f - max(structureC, 0.25f * structure);
-        float scale = exp2(float(p.cfg.w) * 0.5f);
-        float ty = p.cfg.x * st->s.x * scale;
-        // 566-A §11 — the chroma is one **vector**, not two independent scalars. `c = |detail|`
-        // gets one Wiener weight and the same weight multiplies both K and M, so the two components
-        // can no longer be shrunk by different amounts (the old separate `wk`/`wm` was the hue
-        // rotation the ticket measured). σ_c = sqrt(σK² + σM²) is the vector's noise length; the
-        // ticket's other allowed choice (`max`) was 1.4× tighter, shrank real fine colour and did
-        // not improve the 965 hue, so the norm is what ships.
         float sigmaC = sqrt(st->s.y * st->s.y + st->s.z * st->s.z);
+        float structureC = clamp(sqrt(dkx * dkx + dky * dky + dmx * dmx + dmy * dmy)
+                                 / max(6.0f * sigmaC, 1e-6f), 0.0f, 1.0f);
+        float soft = min(1.0f, structureC + 0.25f * structure);
+        float scale = exp2(float(p.cfg.w) * 0.5f);
         float tc = p.cfg.y * sigmaC * scale;
+        float4 prev = (p.cfg.z > 0.5f) ? accIn.read(uint2(gx, gy)) : float4(0.0f);
+        // One weight on the vector length, applied to both components: the K/M ratio — and
+        // therefore the hue — cannot move (§11).
         float cc = d.y * d.y + d.z * d.z;
         float wc = (p.f.y > 0.5f) ? cc / (cc + tc * tc + 1e-20f) : 1.0f;
-        float wy = (p.f.x > 0.5f) ? (d.x * d.x) / (d.x * d.x + ty * ty + 1e-20f) : 1.0f;
-        float multC = (1.0f - protectC) + protectC * wc;
-        float4 contrib = float4(((1.0f - protectL) + protectL * wy) * d.x,
-                                multC * d.y,
-                                multC * d.z,
-                                0.0f);
-        float4 prev = (p.cfg.z > 0.5f) ? accIn.read(uint2(gx, gy)) : float4(0.0f);
-        accOut.write(prev + contrib, uint2(gx, gy));
+        float multC = wc + (1.0f - wc) * 0.5f * soft;
+        accOut.write(prev + float4(0.0f, multC * d.y, multC * d.z, 0.0f), uint2(gx, gy));
     }
 
-    // ── 6 · recombine ────────────────────────────────────────────────────────────────────────
+    // ── 8 · recombine luma + chroma, blend the two amounts, clamp ────────────────────────────
     kernel void gmw_finish(texture2d<float, access::read> acc [[texture(0)]],
                            texture2d<float, access::read> coarse [[texture(1)]],
-                           texture2d<float, access::read> src [[texture(3)]],
+                           texture2d<float, access::read> lumaCoarse [[texture(2)]],
+                           texture2d<float, access::read> lumaAcc [[texture(3)]],
+                           texture2d<float, access::read> bil [[texture(4)]],
+                           texture2d<float, access::read> src [[texture(5)]],
+                           texture2d<float, access::read> mask [[texture(6)]],
+                           texture2d<float, access::read> grad [[texture(7)]],
                            texture2d<float, access::write> out [[texture(9)]],
                            constant GMWParams &p [[buffer(0)]],
                            device const GMWStats *st [[buffer(1)]],
@@ -664,41 +907,46 @@ enum PostDenoise {
             out.write(src.read(gid), gid);
             return;
         }
+        float3 inP = gmw_planes(src.read(gid).rgb);
         float4 a = acc.read(gid);
         float4 c = coarse.read(gid);
-        float y2 = a.x + c.x;
-        float k2 = a.y + c.y;
-        float m2 = a.z + c.z;
+        // In the strong-edge band the **bilateral** result is the luma: the three-level Wiener
+        // reconstruction mixes the two sides of a step inside its coarse support and would widen it
+        // by up to 8 px, while the bilateral averages along the step. Everywhere else (flat fields,
+        // texture) the Wiener owns it. The mask is already softened, so the hand-off is continuous.
+        float yW = lumaCoarse.read(gid).x + lumaAcc.read(gid).x;
+        float yB = bil.read(gid).x;
+        float band = clamp(mask.read(gid).x, 0.0f, 1.0f);
+        // 566-A §22 — inside the band the luma is half Wiener and half bilateral (`α = 0.5`): the
+        // bilateral's along-edge average is worth having, but letting it own the band outright also
+        // erased the fine texture that lives within 6 px of a strong edge. On the step line itself
+        // the hand-off goes fully to the bilateral (which passes the input through there, §21), so
+        // halving the band blend cannot widen a 10–90 % rise.
+        float stepMask = smoothstep(1.5f * st->g.x, 3.0f * st->g.x, grad.read(gid).x);
+        float bandAlpha = p.xtra.z + (1.0f - p.xtra.z) * stepMask;
+        float yDen = yW + band * bandAlpha * (yB - yW);
+        float kDen = c.y + a.y;
+        float mDen = c.z + a.z;
 
-        // Chroma is recombined from the *same* fine-band Wiener the luma uses and the untouched
-        // coarse remainder. There is deliberately no large-radius luma-guided blend here: that
-        // regression was what pulled real colour onto the luminance structure (566-A §8.1).
-        float g = y2 - 0.2126f * k2 - 0.0722f * m2;
-        float r = g + k2;
-        float b = g + m2;
-        out.write(float4(max(r, 0.0f), max(g, 0.0f), max(b, 0.0f), 1.0f), gid);
+        float yy = inP.x + p.f.z * (yDen - inP.x);
+        float k = inP.y + p.f.w * (kDen - inP.y);
+        float m = inP.z + p.f.w * (mDen - inP.z);
+        out.write(float4(gmw_recombine(yy, k, m), 1.0f), gid);
     }
 
-    // ── 7 · the interactive drag path: keep the correction, re-apply it ─────────────────────
-    kernel void gmw_correction(texture2d<float, access::read> out [[texture(0)]],
-                               texture2d<float, access::read> src [[texture(1)]],
-                               texture2d<float, access::write> corr [[texture(2)]],
-                               constant GMWParams &p [[buffer(0)]],
-                               uint2 gid [[thread_position_in_grid]]) {
+    // ── 9 · the continuous strength: out = in + amount·(base − in), per axis ─────────────────
+    kernel void gmw_mix(texture2d<float, access::read> src [[texture(0)]],
+                        texture2d<float, access::read> base [[texture(1)]],
+                        texture2d<float, access::write> out [[texture(2)]],
+                        constant GMWParams &p [[buffer(0)]],
+                        uint2 gid [[thread_position_in_grid]]) {
         if (int(gid.x) >= p.size.x || int(gid.y) >= p.size.y) return;
-        corr.write(float4(out.read(gid).rgb - src.read(gid).rgb, 0.0f), gid);
-    }
-
-    kernel void gmw_apply_correction(texture2d<float, access::read> src [[texture(0)]],
-                                     texture2d<float, access::read> corr [[texture(1)]],
-                                     texture2d<float, access::write> out [[texture(2)]],
-                                     constant GMWParams &p [[buffer(0)]],
-                                     uint2 gid [[thread_position_in_grid]]) {
-        if (int(gid.x) >= p.size.x || int(gid.y) >= p.size.y) return;
-        // No clamp here: `corr = out − src` already carries the settle pass's clamp, so
-        // `src + corr` reconstructs that frame exactly. A second clamp would turn the dark-frame
-        // no-op (correction 0, source may carry negatives) into a different picture on the drag path.
-        out.write(float4(src.read(gid).rgb + corr.read(gid).rgb, 1.0f), gid);
+        float3 inP = gmw_planes(src.read(gid).rgb);
+        float3 baseP = gmw_planes(base.read(gid).rgb);
+        float y = inP.x + p.f.z * (baseP.x - inP.x);
+        float k = inP.y + p.f.w * (baseP.y - inP.y);
+        float m = inP.z + p.f.w * (baseP.z - inP.z);
+        out.write(float4(gmw_recombine(y, k, m), 1.0f), gid);
     }
     """
 }

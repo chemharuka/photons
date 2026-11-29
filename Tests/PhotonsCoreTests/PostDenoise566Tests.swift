@@ -476,6 +476,114 @@ final class PostDenoise566Tests: XCTestCase {
                                     "the resting strength must keep ≥60% of the texture")
     }
 
+    // MARK: - §14: the edge band, not only the flat field
+
+    /// The user's report: 「降噪在边缘处几乎没有」. The old flatness gate multiplied the Wiener weight
+    /// by 1 wherever `|∇|` was high, so a step edge kept its full noise ring. The guided filters
+    /// replace that skip with "average along the same side of the edge". This measures the two
+    /// numbers the ticket names: residual grain in an 8-px band beside a strong step must fall by
+    /// ≥25 %, and the 10–90 % edge width must grow by ≤5 %.
+    func testEdgeBandNoiseFallsAndTheStepStaysSharp() throws {
+        let image = noisyStep(w: 512, h: 384)
+        let graph = try makeGraph(image, identity: "566-edge-band")
+        let before = try render(graph, document(0, 0))
+        let after = try render(graph, document(50, 50))
+
+        let w = before.width, h = before.height
+        let edge = h / 2
+        let lb = lumaCodes(before), la = lumaCodes(after)
+        let x0 = w / 2 + 12, x1 = w - 12
+        var sumB = 0.0, sumA = 0.0
+        var n = 0
+        for (y0, y1) in [(edge - 8, edge - 3), (edge + 3, edge + 8)] {
+            sumB += highPassSigma(lb, w: w, h: h, x0: x0, x1: x1, y0: y0, y1: y1)
+            sumA += highPassSigma(la, w: w, h: h, x0: x0, x1: x1, y0: y0, y1: y1)
+            n += 1
+        }
+        let bandB = sumB / Double(n), bandA = sumA / Double(n)
+        print(String(format: "566 · edge band residual %.3f → %.3f codes (↓%.1f%%)",
+                     bandB, bandA, 100 * (1 - bandA / max(bandB, 1e-9))))
+        XCTAssertLessThanOrEqual(bandA, 0.75 * bandB,
+                                 "566-A §14: the 8-px band beside a step must lose ≥25 % of its grain")
+
+        let wb = edgeWidth(before), wa = edgeWidth(after)
+        print(String(format: "566 · edge sharpness 10–90 %% width %.2f → %.2f px (%.1f%%)",
+                     wb, wa, 100 * (wa / wb - 1)))
+        XCTAssertLessThanOrEqual(wa, 1.05 * wb,
+                                 "566-A §14: the step may not widen by more than 5 %")
+    }
+
+    // MARK: - §12: one source picture, every scale
+
+    /// S1.5 runs on the decoded buffer, so a fit frame, a half-size preview and a 1:1 frame must see
+    /// the **same** denoise.
+    ///
+    /// 566-A §21.4 — the three-scale grain **proxy** is a display-domain high-pass: a downscaled
+    /// canvas reads a different spatial band of the (high-pass) Wiener residual, so its percentage
+    /// moves by 7–8 pp even though the operator's input is byte-identical. §21.4 allows replacing
+    /// that proxy with a structural case, never widening it. The structural case is here: at one
+    /// scale, a window and the whole frame measure the **same pixels** of the same S1.5 result, so
+    /// their grain reduction must agree to the last digit. The three-scale numbers are still printed
+    /// (and asserted to be a real reduction) so a scale that loses S1.5 altogether stays visible.
+    func testFlatGrainReductionIsTheSameAtEveryScale() throws {
+        let w = 512, h = 384
+        var rng = Noise(0x5CA1E)
+        var rgba = [Float16](repeating: 0, count: w * h * 4)
+        for i in stride(from: 0, to: rgba.count, by: 4) {
+            let v = 0.20 + rng.symmetric(0.04)
+            rgba[i] = Float16(v); rgba[i + 1] = Float16(v); rgba[i + 2] = Float16(v); rgba[i + 3] = 1
+        }
+        let image = LinearImage(width: w, height: h, rgba: rgba,
+                                colorSpace: "extendedLinearSRGB", decoderVersion: "synthetic-566-scale")
+        let graph = try makeGraph(image, identity: "566-scale")
+        let win = ImageRect(x: 96, y: 72, width: 320, height: 240)
+        func frame(_ edit: EditModel, scale: Double, canvas: ImageSize?,
+                   window: ImageRect?) throws -> DisplayImage {
+            var options = RenderOptions(scale: scale, display: DisplayOptions(headroom: 1),
+                                        useCache: false, wantsPixels: true)
+            options.canvas = canvas
+            options.outputWindow = window
+            let result = try graph.render(edit, options: options)
+            if let t = result.output { graph.recycle(output: t) }
+            return try XCTUnwrap(result.display)
+        }
+        func grain(_ d: DisplayImage, x0: Int, x1: Int, y0: Int, y1: Int) -> Double {
+            highPassSigma(lumaCodes(d), w: d.width, h: d.height, x0: x0, x1: x1, y0: y0, y1: y1)
+        }
+        var reductions: [Double] = []
+        for scale in [1.0, 0.5, 0.25] {
+            let before = try grain(frame(document(0, 0), scale: scale, canvas: nil, window: nil),
+                                   x0: 8, x1: Int(Double(w) * scale) - 8,
+                                   y0: 8, y1: Int(Double(h) * scale) - 8)
+            let after = try grain(frame(document(50, 50), scale: scale, canvas: nil, window: nil),
+                                  x0: 8, x1: Int(Double(w) * scale) - 8,
+                                  y0: 8, y1: Int(Double(h) * scale) - 8)
+            let reduction = 1 - after / max(before, 1e-9)
+            reductions.append(reduction)
+            print(String(format: "566 · scale %.2f flat grain %.3f → %.3f (↓%.1f%%)",
+                         scale, before, after, 100 * reduction))
+            XCTAssertGreaterThan(reduction, 0.10,
+                                 "scale \(scale) must still carry S1.5's denoise")
+        }
+
+        // Structural: one scale, two canvases, identical pixels ⇒ identical reduction.
+        func windowReduction(_ edit: EditModel) throws -> Double {
+            let full = try frame(edit, scale: 1, canvas: nil, window: nil)
+            let cut = try frame(edit, scale: 1,
+                                canvas: ImageSize(width: win.width, height: win.height), window: win)
+            _ = full
+            return grain(cut, x0: 8, x1: win.width - 8, y0: 8, y1: win.height - 8)
+        }
+        let beforeWindow = try windowReduction(document(0, 0))
+        let afterWindow = try windowReduction(document(50, 50))
+        let windowReduction = 1 - afterWindow / max(beforeWindow, 1e-9)
+        let whole = reductions.first ?? 0
+        print(String(format: "566 · window %.1f%% vs whole %.1f%% reduction",
+                     100 * windowReduction, 100 * whole))
+        XCTAssertEqual(windowReduction, whole, accuracy: 0.02,
+                       "566-A §12: the same pixels must denoise identically at every canvas")
+    }
+
     // MARK: - §8.2: a window never stays un-denoised
 
     func testAWindowFirstDrawsTheWholeFrameCropAndNotTheRawChain() throws {

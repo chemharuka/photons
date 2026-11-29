@@ -1733,23 +1733,17 @@ public final class RenderGraph {
         let bounds: [String: MaskRect]
     }
     private var localEntry: LocalEntry?
-    /// 566-A — **the whole-frame S1.5 memo, and the reason a window can agree with the frame.**
+    /// 566-A §12 — **the source-sized S1.5 memo, and the reason every zoom and window agrees.**
     ///
-    /// The scene-linear GMW chain is three full-resolution à-trous levels plus a full-resolution
-    /// guided filter; at 60 Mpx that is a settled-frame cost, not a slider tick's. Two things need
-    /// the same object:
+    /// The GMW chain now runs on the decoded `LinearImage` (before S0), not on the frame canvas. Its
+    /// σ and flatness quantiles are estimated from the **source buffer**, which is the same buffer for
+    /// a fit frame, a 1:1 window and an export, so the denoised pixels are one picture sampled three
+    /// ways — invariance is structural, not a tuning trick. S0 and everything below it are unchanged.
     ///
-    ///   · a repeat whole-frame render (a fit frame after a pan, a 1:1 window after the whole
-    ///     picture was rendered) must reuse the **result bytes**, not recompute statistics from a
-    ///     different buffer — σ and the flatness gate's quantiles are estimated *from the pixels fed
-    ///     to the chain*, so a window recomputing on its own rectangle returns a different `w` for
-    ///     the same pixel (two overlapping windows disagreed by 0.16 display units);
-    ///   · a drag on any *upstream* slider cannot pay the chain on every tick. The memo also holds
-    ///     `out − in`; inside the drag window one pointwise add stands in, and the next settled frame
-    ///     replaces it.
-    ///
-    /// Everything a cached pixel depends on is in the key: the decode identity, both strengths, the
-    /// operator generation, the canvas, and the S1.6/S1 key the result was computed against.
+    /// `base` is the operator at its fixed (§13) strength, both axes at 100 %. Any `(nr, cnr)` is one
+    /// pointwise `out = in + amount·(base − in)` mix from it, so a slider tick is cheap while every
+    /// new `(identity, nr, cnr, tuningVersion)` still has an exact result. The cached textures are
+    /// source-sized and graph-owned, not pool textures.
     private struct GMWCache {
         let identity: String
         let luma: Double
@@ -1757,44 +1751,12 @@ public final class RenderGraph {
         let tuningVersion: Int
         let width: Int
         let height: Int
-        /// The upstream (S1.6, or S1 without masks) key this result was computed against. An exact
-        /// match makes `result` the frame's S1.5 output with no pass at all; a mismatch inside the
-        /// drag window is the correction approximation.
-        let upstream: String
-        /// The **whole-frame** denoised picture, owned by the graph (not the pool).
+        /// The source-sized denoised picture at both strengths (the fixed operator output).
+        let base: MTLTexture
+        /// `in + amount·(base − in)` for `(luma, chroma)`; the picture S0 consumes.
         let result: MTLTexture
-        /// `result − upstream input`; `nil` on paths that never drag (export, CLI, tests).
-        let correction: MTLTexture?
-        /// When the full chain last ran. The window is measured from here, not from the last reuse,
-        /// so a long drag still gets an occasional exact frame.
-        let computedAt: CFAbsoluteTime
     }
     private var gmwCache: GMWCache?
-    /// 566-A §8.2 — set while the graph renders a **whole frame only to fill the memo** for a
-    /// window that would otherwise draw un-denoised. The window path deliberately has no stage
-    /// cache (`useCache = false` stops it from warming entries for a canvas the window will never
-    /// reuse), so without this an over-budget frame would take `.transient` and never write the memo.
-    private var gmwForcedMemo = false
-    /// 566-A — what S1.5 does for **this** frame. It is decided once, before the stage walk, because
-    /// the answer also has to reach the key of every stage at or below the curve: a frame built from
-    /// the drag approximation (or from a window crop) must never be served as the exact chain's
-    /// output for the same document.
-    private enum GMWDisposition {
-        /// Both strengths are 0, or this is the decode path: no stage at all.
-        case off
-        /// A `stopBefore` probe: run the chain on its own texture as before, but never touch the memo.
-        case transient
-        /// Whole frame, memo hit with the same upstream key: `result` is this frame's S1.5 output.
-        case exact
-        /// Whole frame, run the chain (and refresh the memo).
-        case full
-        /// Whole frame, apply the memo's `out − in` to the new input (slider drag).
-        case drag
-        /// A window/partial frame: take the corresponding crop of the whole-frame result.
-        case crop
-        /// A window/partial frame with no whole-frame result to cut from: draw un-denoised.
-        case unavailable
-    }
     /// P1e — the `showMask` overlay's own reuse slot: the display frame with the overlay painted, plus
     /// the key it was painted for.
     ///
@@ -2479,7 +2441,9 @@ public final class RenderGraph {
     }
 
     private func s1Key(_ edit: EditModel, _ plan: Plan) -> String {
-        guard !s1KeyIncludesRedGroup else { return plan.keys.key(for: .sceneLinear) }
+        guard !s1KeyIncludesRedGroup else {
+            return plan.keys.key(for: .sceneLinear) + gmwMaterialSuffix(edit)
+        }
         var stripped = edit
         stripped.light.blacks = 0
         stripped.light.whites = 0
@@ -2489,7 +2453,16 @@ public final class RenderGraph {
         let canonical = KeyBuilder(plan.keys.geometry)
             .add(stripped.keyMaterial(.sceneLinear))
             .canonical
-        return KeyBuilder.digest(of: canonical)
+        return KeyBuilder.digest(of: canonical) + gmwMaterialSuffix(edit)
+    }
+
+    /// 566-A §12 — S1.5 lives before S0, so **S1's own slot** and every stage key must name the two
+    /// amounts and the operator generation. Empty at 0/0 (and for a document that never denoises), so
+    /// the pre-566 keys and the 0/0 identity are untouched.
+    private func gmwMaterialSuffix(_ edit: EditModel) -> String {
+        let e = edit.effects
+        guard e.nonBayerLuminanceNR != 0 || e.nonBayerColorNR != 0 else { return "" }
+        return "|gmw=v\(PostDenoise.tuningVersion):\(e.nonBayerLuminanceNR):\(e.nonBayerColorNR)"
     }
 
     // MARK: render
@@ -2642,142 +2615,23 @@ public final class RenderGraph {
         // caches (contrast maps, dehaze statistics) but must never read or write the frame's stage
         // cache, whose entries belong to the canvas on screen.
         let usesStageCache = options.useCache && options.stopBefore == nil
-        // 566-A — **S1.5's disposition for this frame, and the key suffix it has to leave behind.**
+        // 566-A §12 — **S1.5 runs once on the decoded buffer, and its key suffix reaches every stage.**
         //
-        // GMW estimates σ and the flatness-gate quantiles from the buffer it is handed, so the only
-        // way two overlapping windows (and a fit frame and a 1:1 frame) can agree is for S1.5 to run
-        // on the whole frame and for a window to take a crop of that *same* result. This memo is
-        // shared with the drag path: `result` is the whole-frame picture, `correction` its `out − in`.
-        //
-        // Decided before the walk because the answer is part of the key of every stage at or below
-        // the curve: a frame built from a drag approximation or a window crop is not the exact chain
-        // and must never be served later as if it were.
+        // σ and the flatness quantiles are estimated from the source picture, so a fit frame, a 1:1
+        // window and an export are three projections of one denoised buffer; two windows cannot
+        // disagree because neither computes its own statistics. The result is independent of canvas
+        // and scale, which is why the token has no `win=` or canvas term. It is still part of every
+        // stage key: a frame with different denoise bytes must never be served a cached S0/S1/S3.
         let gmwActive = !decodeOnly && (edit.effects.nonBayerLuminanceNR != 0
                                         || edit.effects.nonBayerColorNR != 0)
         let gmwLuma = edit.effects.nonBayerLuminanceNR
         let gmwChroma = edit.effects.nonBayerColorNR
-        /// The key of the picture S1.5 actually consumes on this render — the same expression the
-        /// stage walk used before this change, **including S2.9 锐化**: the sharpen runs between S1
-        /// and the mask stages, so it is S1.5's own input, and a sharpen drag must not reuse a
-        /// correction computed over a differently sharpened picture.
-        let gmwUpstreamKey = plan.keys.hasMaskStages
-            ? plan.keys.key(for: .localApply) + tilingSuffix + semanticSuffix
-            : (plan.keys.sharpen ?? plan.keys.key(for: .sceneLinear))
-        /// The key a **whole-frame** render of this document, at this scale, would have used as the
-        /// S1.5 input. A window cannot compute its own upstream key for that comparison (its key
-        /// carries `win=` and the viewport's canvas), so it is rebuilt from `plan.frame` — the whole
-        /// picture's grid at this scale, which is exactly the canvas of an aligned whole-frame render.
-        let gmwWholeUpstreamKey: String? = plan.frame.width > 0 && plan.frame.height > 0
-            ? {
-                let full = plan.frame
-                let links = RenderKeyChain.links(identity: input.identity, sourceSize: sourceSize,
-                                                 canvas: full, content: full,
-                                                 edit: keyEdit(edit), display: options.display,
-                                                 outputWindow: nil, orientation: orientation,
-                                                 lens: plan.s0LensWarp
-                                                     ? input.lensProfile?.recipeComponent : nil)
-                let keys = RenderKeyChain.keys(links, identity: input.identity)
-                // The walk appends the tiling and semantic environment suffixes to the mask
-                // stages' keys (they are not document material, so they are not in `links`).
-                if keys.hasMaskStages {
-                    return (keys.localApply ?? "") + tilingSuffix + semanticSuffix
-                }
-                return keys.sharpen ?? keys.sceneLinear
-            }()
-            : nil
-        func gmwParamsMatch(_ cache: GMWCache, width: Int, height: Int) -> Bool {
-            cache.identity == input.identity && cache.luma == gmwLuma && cache.chroma == gmwChroma
-                && cache.tuningVersion == PostDenoise.tuningVersion
-                && cache.width == width && cache.height == height
-        }
-        /// Whether this frame may **keep** an S1.5 result for a later window to cut out. An
-        /// interactive graph always may (that is the point of the memo); a cache-off graph only
-        /// when the canvas is small enough that the extra texture is not the frame's dominant
-        /// cost — the window-crop contract is exercised there by tests and previews, while a 60 MP
-        /// export is a one-shot frame that must not hold another canvas after it.
-        let gmwCacheable = !pool.retainsNothing && plan.canvas.pixelCount <= 1_000_000
-        func gmwDispositionNow() -> GMWDisposition {
-            guard gmwActive else { return .off }
-            // A probe stops before S4 and may be 1×1; it must not replace the on-screen memo.
-            guard options.stopBefore == nil else { return .transient }
-            // A cache-off frame that is too big to memoise runs the chain (whole frame) or draws
-            // un-denoised (window) exactly as the pre-memo path did. The §8.2 preparation frame is
-            // the one exception: it exists to fill the memo.
-            guard usesStageCache || gmwCacheable || gmwForcedMemo else {
-                return plan.isFullFrame ? .transient : .unavailable
-            }
-            if plan.isFullFrame {
-                if let cache = gmwCache,
-                   gmwParamsMatch(cache, width: plan.canvas.width, height: plan.canvas.height) {
-                    if cache.upstream == gmwUpstreamKey { return .exact }
-                    if usesStageCache, !options.wantsPixels, cache.correction != nil,
-                       CFAbsoluteTimeGetCurrent() - cache.computedAt < 0.25 {
-                        return .drag
-                    }
-                }
-                return .full
-            }
-            // A window is the whole frame cut. Crop only when every coordinate line matches: the
-            // export canvas (no `(baseline − frame)/2` inset), a canvas the window fills exactly
-            // (no letterbox squeeze), and the memo's own grid == `plan.frame`.
-            if plan.expandedCanvas == nil,
-               plan.canvas.width == plan.windowRect.width,
-               plan.canvas.height == plan.windowRect.height,
-               let cache = gmwCache,
-               gmwParamsMatch(cache, width: plan.frame.width, height: plan.frame.height),
-               let wholeKey = gmwWholeUpstreamKey,
-               cache.upstream == wholeKey {
-                return .crop
-            }
-            return .unavailable
-        }
-        var gmwDisposition = gmwDispositionNow()
-        // 566-A §8.2 — **a window never stays un-denoised.** The whole-frame S1.5 result is the only
-        // source from which a window may cut (see `GMWDisposition`), so a miss used to mean "draw the
-        // raw chain until someone renders 适应", which is exactly the reported 「只有适应缩放能看到
-        // 效果」. On a miss this render first produces the whole-frame memo (one full chain at
-        // `plan.frame`, the cost §7.4 explicitly accepts for the first 1:1 frame), then re-decides:
-        // the window itself still only blits its crop, so two windows and the whole frame agree by
-        // construction.
-        if gmwDisposition == .unavailable, options.useCache, options.stopBefore == nil,
-           options.source == .edited, plan.expandedCanvas == nil,
-           plan.frame.width > 0, plan.frame.height > 0,
-           // Metal's texture limit. A 4:1 (or beyond) window indexes a virtual frame four times the
-           // picture; the whole-frame memo at that grid is neither allocatable nor needed, so such a
-           // window stays on the un-denoised path (the 1:1/fit paths this ticket names still crop).
-           plan.frame.width <= 16384, plan.frame.height <= 16384 {
-            var whole = options
-            whole.canvas = plan.frame
-            whole.outputWindow = nil
-            whole.wantsPixels = false
-            whole.collectHistogram = false
-            whole.histogramSampleLongEdge = 0
-            // Cache off on purpose: this frame's only product is the memo. It must not replace the
-            // stage entries of the canvas on screen, and it must run S1.5 even if a stale S4 entry
-            // could have answered.
-            whole.useCache = false
-            gmwForcedMemo = true
-            do {
-                let prepared = try renderResolved(edit, options: whole)
-                if let out = prepared.output { recycle(output: out) }
-                gmwDisposition = gmwDispositionNow()
-            } catch {
-                // The un-denoised window is still a valid frame; failing the viewport because an
-                // optional preparation allocation failed would be worse. The next frame retries.
-            }
-            gmwForcedMemo = false
-        }
-        /// Appended to the key of the curve and everything below it. Empty for the exact whole-frame
-        /// chain (so the recorded goldens and the 0/0 identity keep their keys), non-empty whenever
-        /// the bytes came from an approximation or a crop.
-        let gmwKeySuffix: String = {
-            switch gmwDisposition {
-            case .off, .transient, .exact, .full: return ""
-            case .drag: return "|gmw=drag"
-            case .crop: return "|gmw=crop"
-            case .unavailable: return "|gmw=none"
-            }
-        }()
+        /// 566-A §12 — the S1.5 memo is now source-sized and independent of the frame canvas, so its
+        /// token is the same for a fit frame, a 1:1 window and an export. It still carries the two
+        /// amounts and the operator generation: two frames with different denoise bytes must never
+        /// share a downstream stage-cache entry. Empty at 0/0 (and on the decode path), so the goldens
+        /// and the `--nr 0 --cnr 0` identity keep their keys.
+        let gmwKeySuffix: String = gmwActive ? gmwMaterialSuffix(edit) : ""
         let compositeStage = usesStageCache
             ? stages.last { RenderGraph.ownsGenericCacheEntry($0) } : nil
         let compositeKey = compositeStage.map {
@@ -2804,6 +2658,16 @@ public final class RenderGraph {
                                              dependency: .pointwise, tiled: false)
             }
         }
+        // 566-A §12 — S1.5 runs on the **decoded buffer**, before S0 and before 修复. Nothing below
+        // changes: S0 samples this texture exactly as it sampled the decode, so any canvas, window or
+        // export is a different projection of one denoised source picture. At 0/0 no texture is
+        // allocated and `current` stays the untouched decode (the pre-566 byte-for-byte frame).
+        if firstStage == 0, gmwActive {
+            current = try denoisedSource(cb: cb, from: current,
+                                         identity: input.identity,
+                                         luma: gmwLuma, chroma: gmwChroma,
+                                         transientOnly: options.stopBefore != nil)
+        }
         for stage in stages[firstStage...] {
             // 256 — the point-colour dropper asks for the bytes S3.6b reads. The cutoff is a
             // *position*: a document without a `.pointColour` stage still stops where it would have
@@ -2819,8 +2683,9 @@ public final class RenderGraph {
             let key = plan.keys.key(for: stage)
                 + (stage.isMaskStage ? tilingSuffix : "")
                 + (stage.index >= RenderStage.maskAtlas.index ? semanticSuffix : "")
-                // 566-A: an approximated or cropped S1.5 output is not the exact chain's output.
-                + (stage.index >= RenderStage.curve.index ? gmwKeySuffix : "")
+                // 566-A §12: every stage reads S1.5's source-sized output, so the two amounts and
+                // the operator generation are part of **every** key, not only the curve's.
+                + gmwKeySuffix
 
             // 249 — 修复 runs **first**, on the decoded source grid, and S0 below consumes its
             // output. The stage's texture is `sourceSize`, not `plan.canvas`; the generic stage cache
@@ -2996,116 +2861,8 @@ public final class RenderGraph {
                 continue
             }
 
-            // 566-A — **S1.5**, the scene-linear GMW denoiser that replaced S3.9's NR branch. It sits
-            // in the same linear slot as the 365 prototype (after S1.6, before S1.7/the curve), runs
-            // for every document whose two denoise strengths are not both 0, and at the explicit
-            // 0/0 pair the pass does not exist at all (so `--nr 0 --cnr 0` is the pre-566 frame byte
-            // for byte). Its material rides the curve link (`EditModel.material(.curve)`).
-            //
-            // The disposition was decided before the walk (see `GMWDisposition`): the chain runs on
-            // the **whole frame only**, a window takes a crop of that result, and a repeat frame
-            // reuses the result bytes. That is what makes two overlapping windows — and fit vs 1:1 —
-            // agree: the statistics are estimated once, from one buffer.
-            if stage == .curve, gmwDisposition != .off {
-                let canvas = plan.canvas
-                let consumed = current
-                let consumedIsTransient = currentIsTransient
-                switch gmwDisposition {
-                case .exact:
-                    // No pass at all: the memo's whole-frame result *is* this frame's S1.5 output.
-                    if recyclesEachStage, consumedIsTransient { pool.recycle(consumed) }
-                    current = gmwCache!.result
-                    currentIsTransient = false
-
-                case .crop:
-                    // The memo was filled by a whole-frame render whose grid is this window's
-                    // `plan.frame`; the window is a rectangle in that grid. One blit, no compute.
-                    let cache = gmwCache!
-                    let out = try pool.obtain(canvas)
-                    let rect = plan.windowRect
-                    guard let blit = cb.makeBlitCommandEncoder() else {
-                        pool.recycle(out)
-                        throw RenderError.commandBufferFailed
-                    }
-                    blit.copy(from: cache.result, sourceSlice: 0, sourceLevel: 0,
-                              sourceOrigin: MTLOrigin(x: rect.x, y: rect.y, z: 0),
-                              sourceSize: MTLSize(width: canvas.width, height: canvas.height,
-                                                  depth: 1),
-                              to: out, destinationSlice: 0, destinationLevel: 0,
-                              destinationOrigin: MTLOrigin(x: 0, y: 0, z: 0))
-                    blit.endEncoding()
-                    if recyclesEachStage, consumedIsTransient { pool.recycle(consumed) }
-                    if !recyclesEachStage { transient.append(out) }
-                    current = out
-                    currentIsTransient = true
-
-                case .drag:
-                    let out = try pool.obtain(canvas)
-                    try PostDenoise.applyCorrection(cb: cb, source: current,
-                                                    correction: gmwCache!.correction!,
-                                                    destination: out)
-                    if recyclesEachStage, consumedIsTransient { pool.recycle(consumed) }
-                    if !recyclesEachStage { transient.append(out) }
-                    current = out
-                    currentIsTransient = true
-
-                case .full:
-                    // Reuse the memo's own texture when the canvas still fits (a settled frame after
-                    // a drag, or a new pair of strengths, overwrites it in place), otherwise
-                    // allocate one. The texture is fully rewritten by this chain, so a key change
-                    // does not require a new allocation.
-                    let destination: MTLTexture
-                    if let cache = gmwCache,
-                       cache.width == canvas.width, cache.height == canvas.height {
-                        destination = cache.result
-                    } else {
-                        destination = try makeGMWResultTexture(width: canvas.width,
-                                                               height: canvas.height)
-                    }
-                    // Only the interactive path pays for the correction field; the settled frame
-                    // writes it so the next drag tick can reuse it.
-                    let interactive = usesStageCache && !options.wantsPixels
-                    let correction = interactive
-                        ? try scratch("gmw-correction", width: canvas.width,
-                                      height: canvas.height, format: .rgba16Float)
-                        : nil
-                    try PostDenoise.encode(cb: cb, source: current, destination: destination,
-                                           lumaNR: gmwLuma, chromaNR: gmwChroma,
-                                           correction: correction,
-                                           scratch: { label, width, height, format in
-                                               try scratch(label, width: width, height: height,
-                                                           format: format)
-                                           })
-                    gmwCache = GMWCache(identity: input.identity, luma: gmwLuma,
-                                        chroma: gmwChroma,
-                                        tuningVersion: PostDenoise.tuningVersion,
-                                        width: canvas.width, height: canvas.height,
-                                        upstream: gmwUpstreamKey, result: destination,
-                                        correction: correction,
-                                        computedAt: CFAbsoluteTimeGetCurrent())
-                    if recyclesEachStage, consumedIsTransient { pool.recycle(consumed) }
-                    current = destination
-                    currentIsTransient = false
-
-                case .transient:
-                    let out = try pool.obtain(canvas)
-                    try PostDenoise.encode(cb: cb, source: current, destination: out,
-                                           lumaNR: gmwLuma, chromaNR: gmwChroma,
-                                           scratch: { label, width, height, format in
-                                               try scratch(label, width: width, height: height,
-                                                           format: format)
-                                           })
-                    if recyclesEachStage, consumedIsTransient { pool.recycle(consumed) }
-                    if !recyclesEachStage { transient.append(out) }
-                    current = out
-                    currentIsTransient = true
-
-                case .unavailable, .off:
-                    // A window with no whole-frame result yet draws the un-denoised frame (the
-                    // caller may ask again once the whole frame arrives). No pass, no memo touch.
-                    break
-                }
-            }
+            // 566-A — S1.5 itself now runs on the decoded source buffer before the walk (see
+            // `denoisedSource`), not in this linear slot. The stage walk is unchanged from here on.
 
             // 365 — the hidden **linear-domain denoise prototype**, at its specified place: after
             // S1.6 and before S1.7 (the curve). It is intentionally not a `RenderStage`: the
@@ -3929,6 +3686,10 @@ public final class RenderGraph {
         var bytes = cacheBytes + s1CacheBytes
         if let e = localEntry { bytes += e.texture.width * e.texture.height * 8 }
         if let e = showMaskEntry { bytes += e.texture.width * e.texture.height * 8 }
+        if let g = gmwCache {
+            bytes += g.base.width * g.base.height * 8
+            bytes += g.result.width * g.result.height * 8
+        }
         if let a = atlasPool {
             bytes += a.texture.width * a.texture.height * 2 * a.texture.arrayLength
         }
@@ -3964,9 +3725,9 @@ public final class RenderGraph {
     /// its hits.
     @discardableResult
     public func releaseIdleTextures() -> Int {
-        // 566-A: S1.5's working set is canvas-sized and lives outside the pool, so "no frame is
-        // coming for this canvas" has to drop it as well. Nothing here is a *cache* the next frame
-        // would hit — every scratch entry is recomputed by the chain that asks for it.
+        // 566-A: S1.5's working set is source-sized and lives outside the pool, so "no frame is
+        // coming" has to drop it as well. Nothing here is a *cache* the next frame would hit —
+        // every scratch entry is recomputed by the chain that asks for it.
         scratchTextures.removeAll()
         return pool.releaseIdle()
     }
@@ -3981,9 +3742,9 @@ public final class RenderGraph {
         let held = heldTextureBytes
         invalidateCache()
         atlasPool = nil
-        // 566-A: S1.5's scratch (and its memo) are canvas-sized too. They are not pool textures,
-        // so "give everything back" has to drop them here or an export leaves the whole GMW working
-        // set (and its result) alive behind a released graph.
+        // 566-A: S1.5's scratch and its source-sized memo are not pool textures, so "give everything
+        // back" has to drop them here or an export leaves the whole GMW working set (and its result)
+        // alive behind a released graph.
         scratchTextures.removeAll()
         return held + pool.releaseIdle()
     }
@@ -4420,7 +4181,13 @@ public final class RenderGraph {
             let p = try kernels.pipeline(file: "s0_geometry", function: function)
             // The identity/pure-CA decision lives in `plan(_:_:)` (`s0Identity`/`s0PureCA`): one
             // place, so the kernel's branch and the trace cannot disagree (029).
-            let identity = plan.s0Identity
+            // 566-A §12 — when S1.5 is on, a window and the whole frame must be the *same* sampling
+            // of the denoised source. The identity copy (integer texel permutation) and the general
+            // map (sub-texel projection) differ by one float16 ULP, which the window contract does
+            // not allow; both sides therefore take the general map whenever denoise is active.
+            let denoiseOn = options.source == .edited
+                && (edit.effects.nonBayerLuminanceNR != 0 || edit.effects.nonBayerColorNR != 0)
+            let identity = plan.s0Identity && !denoiseOn
             // 132: a crop that extends past the photograph has to write the outside as background at
             // θ = 0 too. `g.w` was padding (0 for every document that predates this task), so the
             // kernel can carry the flag without moving any recorded byte.
@@ -6784,10 +6551,57 @@ private func dispatchSharpenTile(_ enc: MTLComputeCommandEncoder, _ size: ImageS
     /// changes, so a preview-sized graph never holds export-sized buffers.
     private var scratchTextures: [String: MTLTexture] = [:]
 
-    /// 566-A — the graph-owned whole-frame S1.5 result. It is not a pool texture: the memo, not the
-    /// frame, owns it, and a window blits out of it after the frame that produced it has been
-    /// recycled. `rgba16Float` matches the canvas format, and `.private` is enough — nothing ever
-    /// reads it on the CPU (the crop is a GPU blit).
+    /// 566-A — the graph-owned, **source-sized** S1.5 result. It is not a pool texture: the memo, not
+    /// the frame, owns it, so every zoom/window/exporter can sample the same denoised buffer.
+    /// `rgba16Float` matches the decode format and `.private` is enough — nothing reads it on the CPU
+    /// (S0 samples it on the GPU).
+    /// 566-A §12 — S1.5's whole input is one picture: the decoded buffer. The memo is keyed by
+    /// `(identity, luma, chroma, tuningVersion, source size)`, and the operator's full-strength
+    /// output is reused for every amount (§13 makes the amount a pointwise mix, so a slider tick is
+    /// one cheap pass and never re-estimates σ). `transientOnly` is the `stopBefore` probe: it gets
+    /// the exact denoised source but must not replace the on-screen memo.
+    private func denoisedSource(cb: MTLCommandBuffer, from source: MTLTexture,
+                                identity: String, luma: Double, chroma: Double,
+                                transientOnly: Bool) throws -> MTLTexture {
+        let w = source.width, h = source.height
+        if !transientOnly, let cache = gmwCache,
+           cache.identity == identity,
+           cache.tuningVersion == PostDenoise.tuningVersion,
+           cache.width == w, cache.height == h {
+            if cache.luma == luma && cache.chroma == chroma { return cache.result }
+            try PostDenoise.mix(cb: cb, source: source, base: cache.base,
+                                destination: cache.result, lumaNR: luma, chromaNR: chroma)
+            gmwCache = GMWCache(identity: identity, luma: luma, chroma: chroma,
+                                tuningVersion: PostDenoise.tuningVersion,
+                                width: w, height: h,
+                                base: cache.base, result: cache.result)
+            return cache.result
+        }
+
+        let base: MTLTexture
+        let result: MTLTexture
+        if transientOnly {
+            base = try scratch("gmw-transient-base", width: w, height: h, format: .rgba16Float)
+            result = try scratch("gmw-transient-result", width: w, height: h, format: .rgba16Float)
+        } else {
+            base = try makeGMWResultTexture(width: w, height: h)
+            result = try makeGMWResultTexture(width: w, height: h)
+        }
+        try PostDenoise.encodeBase(cb: cb, source: source, destination: base,
+                                   scratch: { label, width, height, format in
+                                       try scratch(label, width: width, height: height,
+                                                   format: format)
+                                   })
+        try PostDenoise.mix(cb: cb, source: source, base: base,
+                            destination: result, lumaNR: luma, chromaNR: chroma)
+        if !transientOnly {
+            gmwCache = GMWCache(identity: identity, luma: luma, chroma: chroma,
+                                tuningVersion: PostDenoise.tuningVersion,
+                                width: w, height: h, base: base, result: result)
+        }
+        return result
+    }
+
     private func makeGMWResultTexture(width: Int, height: Int) throws -> MTLTexture {
         let desc = MTLTextureDescriptor.texture2DDescriptor(pixelFormat: .rgba16Float,
                                                             width: max(1, width),

@@ -431,7 +431,6 @@ func cmdRender(_ a: Args) throws {
     let probe = try makeDecoder().probe(url)
     let version = a.value("--version") ?? probe.defaultVersion
     let fileHash = try FileDigest.sha256(of: url)
-    let decodeScale = a.value("--decode-scale").flatMap(Float.init) ?? decodeScaleLadder(scale)
     // 143: the decode is always the as-shot balance; a document's (Kelvin, tint) is an S1 gain. A
     // `--wb` override therefore has to reach the **documents**, not the decoder — patching only the
     // cache key would render the edit's own pair.
@@ -463,6 +462,20 @@ func cmdRender(_ a: Args) throws {
             if let cnr { edits[i].effects.nonBayerColorNR = cnr }
         }
     }
+    // 566-A §19 — S1.5 is pinned to the **full-resolution decode rung**. σ and the edge-band
+    // bilateral radius are estimated once on that buffer; if a 0.5/0.25 `--scale` decoded at its own
+    // rung, the same operator would see a coarser picture (its 4-px radius is 8/16 source pixels) and
+    // re-estimate the quantiles, which is exactly why sharpness and texture collapsed off 1:1.
+    // An explicit `--decode-scale` still wins, and the 0/0 identity keeps today's ladder untouched.
+    let nrActive = edits.contains {
+        $0.effects.nonBayerLuminanceNR != 0 || $0.effects.nonBayerColorNR != 0
+    }
+    // The reference frame of a comparison (`--nr 0 --cnr 0 --scale 0.5`) must stay on today's ladder:
+    // pinning it to rung 1 changed the *reference* bytes and broke the 0/0 identity (§20). Only a
+    // frame that actually denoises needs the full-resolution source.
+    let pinRung = nrActive
+    let decodeScale = a.value("--decode-scale").flatMap(Float.init)
+        ?? (pinRung ? 1.0 : decodeScaleLadder(scale))
     let (decoded, identity) = try decodeForRender(a, url: url, decodeScale: decodeScale,
                                                   fileHash: fileHash, version: version,
                                                   whiteBalance: wb)
