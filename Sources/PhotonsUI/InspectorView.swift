@@ -1702,7 +1702,7 @@ public struct InspectorView: View {
         case .tooGrey:
             return Loc.t("自动颜色：画面几乎没有颜色，未写入")
         case .alreadySaturated:
-            return Loc.t("自动颜色：这张已经足够饱和，两个参数都保持 0")
+            return Loc.t("自动颜色：解出的数值与当前相同，未写入")
         case nil:
             return Loc.t("自动颜色：按彩度中位数与 95 分位同时调整自然饱和度与饱和度")
         }
