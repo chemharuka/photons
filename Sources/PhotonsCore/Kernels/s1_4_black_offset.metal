@@ -46,6 +46,17 @@ kernel void s1_4_black_offset(texture2d<float, access::read> src [[texture(0)]],
     }
     // Column-major, as Metal and `simd_float4x4` both are; `RenderGraph` feeds it from
     // `ColorPrimaries.conversion(from: .decoded, to: .working)`, transposed once at the call site.
-    float3 working = (primaries * float4(c.rgb, 0.0)).xyz;
+    //
+    // 566-A §28 — a neutral source is written through unchanged. The matrix's rows sum to 1, so
+    // `M · (v, v, v) = (v, v, v)` is an identity *in exact arithmetic*; evaluated as three rounded
+    // products, one row can land a float32 ULP below `v`, and a half-float texture write rounds
+    // toward zero — one ULP becomes a whole code on one channel, and S3.6's chroma gate then reads
+    // a hue on a grey. Folding the row residual (see `ColorPrimaries.conversion`) removes the
+    // systematic part but not that per-term rounding. Writing the neutral case straight through is
+    // the exact form of "white maps to white": it touches no non-neutral pixel and no colour math.
+    float3 rgb = c.rgb;
+    float3 working = (rgb.x == rgb.y && rgb.y == rgb.z)
+        ? rgb
+        : (primaries * float4(rgb, 0.0)).xyz;
     dst.write(float4(working + float3(offset), c.a), gid);
 }

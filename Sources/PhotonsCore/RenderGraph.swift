@@ -6665,7 +6665,8 @@ private func dispatchSharpenTile(_ enc: MTLComputeCommandEncoder, _ size: ImageS
         var value = Float(offset)
         enc.setBytes(&value, length: MemoryLayout<Float>.stride, index: 0)
         // The one matrix, from `ColorPrimaries` — no literals here or in the kernel. It is
-        // white-point preserving (row sums 1), so a neutral source stays neutral.
+        // white-point preserving (row sums 1), and the kernel writes an exactly neutral texel
+        // through unchanged so the float32 evaluation cannot cost it a half-float code (§28).
         var primaries = RenderGraph.primariesMatrix(from: ColorPrimaries.decoded,
                                                     to: ColorPrimaries.working)
         enc.setBytes(&primaries, length: MemoryLayout<simd_float4x4>.stride, index: 1)
