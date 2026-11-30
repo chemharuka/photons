@@ -196,7 +196,11 @@ final class AutoDevelopMenu453Tests: XCTestCase {
 
     // MARK: - ③ loupe 画布的 menu(for:)
 
-    func testLoupeCanvasMenuCarriesTheRow() throws {
+    /// 2026-11-28（用户口径）：「对着画布右键，不要出现『自动调整』，暂时不提供对画布右键的选项」
+    /// ⇒ 画布这一面**没有任何右键菜单**。网格/胶片条的行由
+    /// `testGridAndFilmstripShowTheRowForOnePhotoAndHideItForMany` 继续守着，所以这里只钉「画布是关的」。
+    /// 恢复画布菜单时，把这条改回 453 的原断言（menu 非 nil + 恰好一条「自动调整」）。
+    func testLoupeCanvasHasNoRightClickMenuWhileTheCanvasMenuIsOff() throws {
         let assets = try makeSession()
         let single = try XCTUnwrap(assets.first)
         session.setSelection([single.id], anchor: single.id)
@@ -208,13 +212,9 @@ final class AutoDevelopMenu453Tests: XCTestCase {
             with: .rightMouseDown, location: NSPoint(x: 10, y: 10), modifierFlags: [],
             timestamp: 0, windowNumber: 0, context: nil, eventNumber: 1, clickCount: 1,
             pressure: 1))
-        let menu = try XCTUnwrap(loupe.canvasView.menu(for: event),
-                                 "loupe 画布没有右键菜单")
-        let row = try XCTUnwrap(autoRow(in: menu),
-                                "loupe 画布缺「自动调整」: \(menu.items.map(\.title))")
-        XCTAssertEqual(row.title, "自动调整")
-        // 497 — the composite already includes colour; no second auto row.
-        XCTAssertEqual(autoTitles(in: menu), ["自动调整"],
-                       "loupe 画布只能有一条自动项: \(menu.items.map(\.title))")
+        XCTAssertNil(loupe.canvasView.menu(for: event),
+                     "2026-11-28：画布右键暂时不提供任何选项，菜单必须是 nil")
+        XCTAssertNil(loupe.canvasContextMenu(for: event),
+                     "同一个契约的第二条入口：控制器自己也不许返回菜单")
     }
 }

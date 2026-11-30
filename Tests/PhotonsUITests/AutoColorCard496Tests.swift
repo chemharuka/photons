@@ -143,8 +143,13 @@ final class AutoColorCard496Tests: XCTestCase {
         // 是 main 上的既有断言）。所以「色彩卡只动一个字段」这句口径从 498 起不成立 ——
         // 色彩卡管的是**两个色彩滑块**，跨卡的隔离仍然必须逐位成立。
         XCTAssertGreaterThan(after.color.vibrance, before.color.vibrance, "vibrance 变")
-        XCTAssertGreaterThanOrEqual(after.color.saturation, before.color.saturation,
-                                    "saturation 只加不减（498 的护栏）")
+        // 2026-11-27（602ae8b6）把写回从「只升不降」改成**绝对**值：plan 是在归零文档上解出来的，
+        // 所以写回的 vibrance / saturation 必须等于 plan 的绝对值（可以低于文档原值）。
+        let plan = try XCTUnwrap(loupe.lastAutoColorPlanForTesting, "点击后必须留下 plan")
+        XCTAssertEqual(after.color.vibrance, plan.vibrance, accuracy: 1e-9,
+                       "vibrance 写回 = plan 绝对值（不是只升不降）")
+        XCTAssertEqual(after.color.saturation, plan.saturation, accuracy: 1e-9,
+                       "saturation 写回 = plan 绝对值（允许下降）")
         XCTAssertEqual(after.detail, before.detail, "detail 整组不变")
         XCTAssertEqual(after.sharpen, before.sharpen, "sharpen 整组不变")
         XCTAssertEqual(after.effects, before.effects, "effects 整组不变")
@@ -382,18 +387,16 @@ final class AutoColorCard496Tests: XCTestCase {
         XCTAssertNil(loupe.lastAutoColorNoOpReasonForTesting, "写进去了就不该有 no-op 原因")
         XCTAssertEqual(moved, idle, "写过之后回到「我做什么」那句")
 
-        // 第二次按：两个色彩滑块都顶到 100（plan 只能「只加不减」地抬，抬不动）⇒ 合法的 0 + 0，
-        // 必须说明而不是静默。这也是 490 那条「第二次是 no-op」的状态，只是这里直接压在饱和端。
-        session.applyEdit {
-            $0.color.vibrance = 100
-            $0.color.saturation = 100
-        }
-        XCTAssertTrue(session.commitEdit(label: "顶到 100"))
-        XCTAssertNil(loupe.autoColor(), "抬不动就不写")
-        XCTAssertEqual(loupe.lastAutoColorNoOpReasonForTesting, .alreadySaturated)
+        // 第二次按：文档的数值已经等于上一次写回的绝对值 ⇒ 解出来的值与当前相同 ⇒ no-op。
+        // 旧版这里把两根推到 100 期待 no-op，那只在「只升不降」下成立，且与 511 钉的
+        // 「文档处于/高于自动上限时不许被拉低」互相打架（那份契约等另行裁定，579 不碰）。
+        // 这里只钉两种写回口径都不争议的收敛状态。
+        XCTAssertNil(loupe.autoColor(), "与上次写回的值相同 ⇒ 不写")
+        XCTAssertEqual(loupe.lastAutoColorNoOpReasonForTesting, .alreadySaturated,
+                       "枚举名是旧的，含义 = 解出的绝对值与文档相同")
         let settled = view.autoColorHelp
-        print("496b help · 点后 (reason alreadySaturated, sat \(session.edit.color.saturation)) = \(settled)")
-        XCTAssertEqual(settled, Loc.t("自动颜色：这张已经足够饱和，两个参数都保持 0"))
+        print("496b help · 第二次 (reason alreadySaturated, sat \(session.edit.color.saturation)) = \(settled)")
+        XCTAssertEqual(settled, Loc.t("自动颜色：解出的数值与当前相同，未写入"))
 
         // .tooGrey：本仓没有「几乎无颜色」的 RAW 样片，所以这一行按按钮自己调用的那张映射表测，
         // 用的是管线在 画面几乎没有颜色 时写入的那个 case。
