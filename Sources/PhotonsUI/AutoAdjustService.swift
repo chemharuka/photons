@@ -81,6 +81,9 @@ public final class AutoAdjustService {
     /// A menu item reads this for its tooltip so a legitimate 0 + 0 is explained instead of silent.
     enum AutoColorNoOpReason: Equatable, Sendable {
         case tooGrey
+        /// The name is legacy; the meaning is "the solved absolute values already match the document".
+        /// The picture is not necessarily saturated — e.g. the document is at 5 and the plan also solves 5.
+        /// (Renaming touches InspectorView and the tests, so it is deliberately left for another task.)
         case alreadySaturated
     }
     private(set) var lastAutoColorNoOpReasonForTesting: AutoColorNoOpReason?
