@@ -174,14 +174,18 @@ final class RotCropFrameTests: XCTestCase {
         // reverted; the fixture and the render options are identical). This is the "right angles do
         // not move" guard: at `straightenDegrees == 0` the changed branches are not on the path.
         let expected: [String: String] = [
-            "turns=0/full": "50108481b67dde9c588cd03b5a42fc2629767d7a51c8acd0ba589cb22695d9c4",
-            "turns=0/inset": "baccdb535a16647be2669291c683b99cca4f7f285f9bdf7b8e175b4fb9858fa7",
-            "turns=1/full": "5aa171ef8049a106f20d42af149e2672a7dd9d0d2d3d47905745d3bb0ecd8882",
-            "turns=1/inset": "4c2d0f38e3dc08d6820ce350b4b07c02616db4394e7e7f7285cecc502cca4fdd",
-            "turns=2/full": "21c1d39cd54788d53107346065b58df262ddc92fd68ae04418aec268f29440f7",
-            "turns=2/inset": "38867f240103fab6b7d842f3d9ff0e330a06fd5b9b8409df77d19905116fb4b0",
-            "turns=3/full": "f99822fb54c0252f1909af6c2f974736831d9e31106f9fbda6018a6df490f68e",
-            "turns=3/inset": "417d5702c31a777bb06dc6b8b1a33fb9a9e23c6177820759427e5a3a76768b1a",
+            // §26 矩阵换位：0/full 50108481…→b9ae6186…，0/inset baccdb53…→376125fa…，
+            // 1/full 5aa171ef…→ba0cc6e1…，1/inset 4c2d0f38…→e750e579…，
+            // 2/full 21c1d39c…→57068c51…，2/inset 38867f24…→b6056c4c…，
+            // 3/full f99822fb…→ea092f16…，3/inset 417d5702…→613f4b71…
+            "turns=0/full": "b9ae61861682fe6b7e701d078d45d2cd31204af526e3a403396f7fb0206cb365",
+            "turns=0/inset": "376125fae0afaad7c6adaa5ccd626a7a4158ddd780235231a354a7b38a2828b6",
+            "turns=1/full": "ba0cc6e167c395098a3d4bedb631c418038193a1f8edaaac06c52c7275ecb756",
+            "turns=1/inset": "e750e57915512e9badb932c8e71de40fee08950ac84cabcafb404252b958c98b",
+            "turns=2/full": "57068c5101810449cf8f3773169b727449355746bc7517878461ed6f3585c4af",
+            "turns=2/inset": "b6056c4c99a6eb39f4d9f06344015181485ff588b1024229bc6a58cb9f7cd339",
+            "turns=3/full": "ea092f162af3cd4b408e3576cf8171c82c45aeeadedd04f8b669a3398c9c56b1",
+            "turns=3/inset": "613f4b71b4f911d1b97653eedb6ae5754afa94fdf8d847584ed2ce85eb7cdad1",
         ]
         let crops: [(String, CropRect)] = [
             ("full", .full),

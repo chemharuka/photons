@@ -140,11 +140,14 @@ final class BlacksTravelTests: XCTestCase {
     ///
     /// The mapping is exact at these four points (`30·5/3 == 50`, `70·5/7 == 50`, `15·5/3 == 25`), so
     /// "byte identical" is a claim about the same kernel argument, not about a tolerance.
+    // §26 矩阵换位（sRGB→Rec2020 搬到解码之后）导致 fp16 量化点前移：
+    // −30: 9f46cda2… → 4406dba3…；−100: 336f60c3… → cd4dbe6a…；
+    // +30: 4c1bacf6… → 2f6754ea…；+100: 8a221f49… → 0144d4a9…
     private static let preEquivalences: [(slider: Double, oldKernel: Double, hash: String)] = [
-        (-30, -50, "9f46cda232ca33799d3cefaa27cc9f57519b182de77d7c06a6a7ddd03828e280"),
-        (-100, -100, "336f60c33cef748c19d8675dca3e645db32e8adcf3a54d27414491015b8047a0"),
-        (30, 50, "4c1bacf6278590a438b5345fc1431d5e88ae6681834a9cb6055d81db5fae8bbd"),
-        (100, 100, "8a221f49c2d3a5ecef93c04b0de52ce55d71422abefe5e9b0c31dda9b8a1297a"),
+        (-30, -50, "4406dba3a3f1c7bd20697c916350ae798b2bbcd67a869b3b7f49934f23d2c85e"),
+        (-100, -100, "cd4dbe6ae9eac64141aa2eda490c45078f66ea878913c734e94581b3255f4573"),
+        (30, 50, "2f6754ea845f71d6d07addc1c7f79e0f48d6fa5c1d0882754617877018800005"),
+        (100, 100, "0144d4a915646bfe7c43b3d0dbb926145b87270945a7d930ab6e18c4119c02c5"),
     ]
 
     func testTheNamedEquivalencesAreByteIdentical() throws {
