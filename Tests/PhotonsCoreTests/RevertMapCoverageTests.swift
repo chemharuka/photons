@@ -293,7 +293,7 @@ final class RevertMapCoverageTests: XCTestCase {
             pointField("luminance") { $0.luminance = 5 },
         ]
 
-        // Masks — the seven fields plus the eleven local adjustments…
+        // Masks — the seven fields plus the fourteen local adjustments…
         all += [
             maskField("isEnabled") { $0.isEnabled = false },
             maskField("opacity") { $0.opacity = 0.5 },
@@ -330,6 +330,7 @@ final class RevertMapCoverageTests: XCTestCase {
             maskField("adj.tint") { $0.adjustments.tint = 5 },
             maskField("adj.contrast") { $0.adjustments.contrast = 10 },
             maskField("adj.highlights") { $0.adjustments.highlights = 5 },
+            maskField("adj.midtones") { $0.adjustments.midtones = 7 },
             maskField("adj.shadows") { $0.adjustments.shadows = -5 },
             maskField("adj.whites") { $0.adjustments.whites = 3 },
             maskField("adj.blacks") { $0.adjustments.blacks = -3 },
@@ -462,9 +463,9 @@ final class RevertMapCoverageTests: XCTestCase {
                  feather: 0.2, refine: 0.5,
                  components: [MaskComponent(op: .subtract, invert: true, feather: 0.2)],
                  adjustments: LocalAdjustments(amount: 50, exposure: 1, temperature: 10, tint: 5,
-                                               contrast: 10, highlights: 5, shadows: -5,
-                                               whites: 3, blacks: -3, hue: 10, saturation: -10,
-                                               texture: 30, sharpen: 40)),
+                                               contrast: 10, highlights: 5, midtones: 7,
+                                               shadows: -5, whites: 3, blacks: -3, hue: 10,
+                                               saturation: -10, texture: 30, sharpen: 40)),
             Mask(id: Self.shapeMaskID, components: [MaskComponent(
                 shape: .linearGradient(LinearGradientShape(start: NormalizedPoint(0.2, 0.1))))]),
             Mask(id: Self.countMaskID, components: [MaskComponent()]),

@@ -292,7 +292,7 @@ final class DiffCoverageTests: XCTestCase {
             pointField("luminance") { $0.luminance = 5 },
         ]
 
-        // Masks — the seven mask-level fields, the thirteen local adjustments, one component's
+        // Masks — the seven mask-level fields, the fourteen local adjustments, one component's
         // geometry, and the three structural entries.
         all += [
             maskField("isEnabled") { $0.isEnabled = false },
@@ -309,6 +309,7 @@ final class DiffCoverageTests: XCTestCase {
             maskField("adj.tint") { $0.adjustments.tint = 5 },
             maskField("adj.contrast") { $0.adjustments.contrast = 10 },
             maskField("adj.highlights") { $0.adjustments.highlights = 5 },
+            maskField("adj.midtones") { $0.adjustments.midtones = 7 },
             maskField("adj.shadows") { $0.adjustments.shadows = -5 },
             maskField("adj.whites") { $0.adjustments.whites = 3 },
             maskField("adj.blacks") { $0.adjustments.blacks = -3 },

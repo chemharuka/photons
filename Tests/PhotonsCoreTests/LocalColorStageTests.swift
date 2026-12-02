@@ -254,9 +254,9 @@ final class LocalColorStageTests: XCTestCase {
         XCTAssertFalse(local.contains("float3(grey)"), "the mix-towards-grey saturation is gone")
         XCTAssertTrue(local.contains("blacks, contrast travel"),
                       "the S1.6 descriptor keeps its stride and drops the two colour fields")
-        XCTAssertTrue(local.contains("tone_contrast") && local.contains("region_weights")
+        XCTAssertTrue(local.contains("tone_contrast") && local.contains("band_weights")
                       && local.contains("s1_end_points"),
-                      "079: the tone sliders must come from the global include, not a local copy")
+                      "079/581: the tone sliders must come from the global include, not a local copy")
         XCTAssertFalse(local.contains("smoothstep(0.0, 0.5"), "the linear-luma window is gone")
         XCTAssertFalse(local.contains("pow(max(v, 1e-6)"), "the linear-light contrast power is gone")
     }
