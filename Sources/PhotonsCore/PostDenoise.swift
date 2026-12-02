@@ -53,7 +53,15 @@ import Metal
 /// Chroma uses one **joint vector** weight (566-A §11): `c = |(K, M)|`, `w = c²/(c² + (kC·σc·2^(i/2))²)`
 /// applied to both components, so the K/M ratio — and therefore the hue — is preserved exactly.
 ///
-/// Data flow (`y = 0.2126R + 0.7152G + 0.0722B`, `K = R − G`, `M = B − G`):
+/// 566-A §27 — the luma definition follows the buffer's primaries. §26 moved the exit matrix
+/// (`075`, decoded linear sRGB → working Rec.2020) to *before* this operator, so the planes are
+/// Rec.2020 triples; `y` is therefore `c_working · rgb` and the recombination inverts **that** pair
+/// (`G = y − w_r·K − w_b·M`), with the three weights passed in from
+/// `ColorPrimaries.working.luminanceWeights` — never a hard-coded Rec.709 triple. The mismatch cost a
+/// saturated colour up to ~5 % of its luma weight, which showed up as "the same local contrast is
+/// denoised more on a coloured line than on a grey one"; neutral content is unchanged either way.
+///
+/// Data flow (`y = w·rgb`, `K = R − G`, `M = B − G`, `w` the working primaries' weights):
 ///
 ///   1. write the three signed planes, one MAD histogram per plane (plus one for `f(y)`);
 ///   2. one global σ per plane from `median(|∂|) / 0.6745 / √2`;
@@ -73,7 +81,11 @@ enum PostDenoise {
     /// 566-A — the operator generation. Any change that moves a pixel of the S1.5 result must bump
     /// this, because the graph's source-sized result cache is keyed by it: a cached texture from a
     /// previous arithmetic must never answer a request written by this one.
-    static let tuningVersion = 11
+    ///
+    /// 12 — 566-A §27: `y` is now the **working primaries'** luma (`0.2627/0.6780/0.0593` on the
+    /// Rec.2020 buffer §26 produces) instead of Rec.709's triple. Every document with a non-zero
+    /// amount moves a few pixels on saturated content.
+    static let tuningVersion = 12
 
     /// ── parameters, mirrored byte for byte by the shader below ─────────────────────────────────
     private struct Params {
@@ -83,7 +95,16 @@ enum PostDenoise {
         var f: SIMD4<Float>      // luma enabled, chroma enabled, luma amount, chroma amount
         var tex: SIMD4<Float>    // texture-protection lo/hi for the Wiener weight
         var xtra: SIMD4<Float>   // bilateral range σ multiplier, edge threshold σ multiple, band α
+        var yw: SIMD4<Float>     // §27 — working luma weights (r, g, b), w spare
     }
+
+    /// 566-A §27 — the luma weights of the buffer the operator reads. §26 puts the exit matrix in
+    /// front of S1.5, so that buffer is in `ColorPrimaries.working`; one source of truth, no literal
+    /// triple in the shader.
+    private static let lumaWeights: SIMD4<Float> = {
+        let w = ColorPrimaries.working.luminanceWeights
+        return SIMD4(Float(w.x), Float(w.y), Float(w.z), 0)
+    }()
 
     private struct Stats {
         var s: SIMD4<Float>      // σY, σK, σM, active
@@ -154,7 +175,8 @@ enum PostDenoise {
                        dim: SIMD4(1, 1, 1, 0),
                        f: SIMD4(1, 1, amount(lumaNR), amount(chromaNR)),
                        tex: SIMD4(0.55, 0.65, 0, 0),
-                       xtra: SIMD4(2.5, 5.0, 0.5, 0))
+                       xtra: SIMD4(2.5, 5.0, 0.5, 0),
+                       yw: lumaWeights)
         let pso = try pipeline("gmw_mix", device: source.device)
         guard let e = cb.makeComputeCommandEncoder() else { throw RenderError.commandBufferFailed }
         e.setComputePipelineState(pso)
@@ -225,7 +247,8 @@ enum PostDenoise {
                        dim: SIMD4(1, Int32(samples), 4, 0),
                        f: SIMD4(lumaOn, chromaOn, amountY, amountC),
                        tex: SIMD4(0.55, 0.65, 0, 0),
-                       xtra: SIMD4(2.5, 5.0, bandAlpha, 0))
+                       xtra: SIMD4(2.5, 5.0, bandAlpha, 0),
+                       yw: lumaWeights)
 
         func run(_ name: String, _ configure: (MTLComputeCommandEncoder) -> Void,
                  width: Int, height: Int) throws {
@@ -449,7 +472,8 @@ enum PostDenoise {
         int4 dim;    // à-trous step, sample count, bilateral radius, spare
         float4 f;    // luma enabled, chroma enabled, luma amount, chroma amount
         float4 tex;  // texture-protection lo / hi for the Wiener weight
-        float4 xtra; // bilateral range σ multiplier, edge threshold σ multiple, -, -
+        float4 xtra; // bilateral range σ multiplier, edge threshold σ multiple, band α
+        float4 yw;   // §27 — working luma weights (r, g, b), w spare
     };
     struct GMWStats {
         float4 s;    // sigmaY, sigmaK, sigmaM, active
@@ -497,17 +521,20 @@ enum PostDenoise {
         return v < 0.0f ? -(v * v) : v * v;
     }
 
-    inline float3 gmw_planes(float3 rgb) {
+    // §27 — `yw` is the **working primaries'** luma (Rec.2020 here, since §26 puts the exit matrix
+    // before S1.5). `y` and its inverse must use the SAME triple, or the operator is not the identity
+    // at `amount = 0` and a saturated colour changes brightness for free.
+    inline float3 gmw_planes(float3 rgb, float3 yw) {
         // No `max(rgb, 0)`: K/M must see the true signed triple, or an out-of-gamut colour loses
         // its chroma before the Wiener weight is even computed (§25).
-        float y = 0.2126f * rgb.x + 0.7152f * rgb.y + 0.0722f * rgb.z;
+        float y = dot(rgb, yw);
         return float3(y, rgb.x - rgb.y, rgb.z - rgb.y);
     }
 
-    inline float3 gmw_recombine(float y, float k, float m) {
-        // No gamut clamp either: the Rec709 reconstruction is exact, and the signed values go back
-        // untouched. Present/plate maps the gamut at the end of the chain, not the denoiser (§25).
-        float g = y - 0.2126f * k - 0.0722f * m;
+    inline float3 gmw_recombine(float y, float k, float m, float3 yw) {
+        // No gamut clamp either: `G = y − w_r·K − w_b·M` inverts `y = w·rgb` exactly, and the signed
+        // values go back untouched. Present/plate maps the gamut at the end (§25).
+        float g = y - yw.x * k - yw.z * m;
         return float3(g + k, g, g + m);
     }
 
@@ -521,13 +548,13 @@ enum PostDenoise {
         int stride = max(1, min(8, min(w, h) / 256));
         int x = int(gid.x), y = int(gid.y);
         if (x >= w || y >= h) return;
-        float3 a = gmw_planes(src.read(uint2(x, y)).rgb);
+        float3 a = gmw_planes(src.read(uint2(x, y)).rgb, p.yw.xyz);
         planes.write(float4(a, 1.0f), uint2(x, y));
 
         // One deterministic lattice point per stride × stride cell feeds the MAD histograms.
         if ((x % stride) != stride / 2 || (y % stride) != stride / 2) return;
         int nx = min(x + 1, w - 1);
-        float3 b = gmw_planes(src.read(uint2(nx, y)).rgb);
+        float3 b = gmw_planes(src.read(uint2(nx, y)).rgb, p.yw.xyz);
         atomic_fetch_add_explicit(&hist[gmw_bin(a.x - b.x)], 1u, memory_order_relaxed);
         atomic_fetch_add_explicit(&hist[GMW_BINS + gmw_bin(a.y - b.y)], 1u,
                                   memory_order_relaxed);
@@ -962,7 +989,7 @@ enum PostDenoise {
             out.write(src.read(gid), gid);
             return;
         }
-        float3 inP = gmw_planes(src.read(gid).rgb);
+        float3 inP = gmw_planes(src.read(gid).rgb, p.yw.xyz);
         float4 a = acc.read(gid);
         float4 c = coarse.read(gid);
         // In the strong-edge band the **bilateral** result is the luma: the three-level Wiener
@@ -986,7 +1013,7 @@ enum PostDenoise {
         float yy = inP.x + p.f.z * (yDen - inP.x);
         float k = inP.y + p.f.w * (kDen - inP.y);
         float m = inP.z + p.f.w * (mDen - inP.z);
-        out.write(float4(gmw_recombine(yy, k, m), 1.0f), gid);
+        out.write(float4(gmw_recombine(yy, k, m, p.yw.xyz), 1.0f), gid);
     }
 
     // ── 9 · the continuous strength: out = in + amount·(base − in), per axis ─────────────────
@@ -996,12 +1023,12 @@ enum PostDenoise {
                         constant GMWParams &p [[buffer(0)]],
                         uint2 gid [[thread_position_in_grid]]) {
         if (int(gid.x) >= p.size.x || int(gid.y) >= p.size.y) return;
-        float3 inP = gmw_planes(src.read(gid).rgb);
-        float3 baseP = gmw_planes(base.read(gid).rgb);
+        float3 inP = gmw_planes(src.read(gid).rgb, p.yw.xyz);
+        float3 baseP = gmw_planes(base.read(gid).rgb, p.yw.xyz);
         float y = inP.x + p.f.z * (baseP.x - inP.x);
         float k = inP.y + p.f.w * (baseP.y - inP.y);
         float m = inP.z + p.f.w * (baseP.z - inP.z);
-        out.write(float4(gmw_recombine(y, k, m), 1.0f), gid);
+        out.write(float4(gmw_recombine(y, k, m, p.yw.xyz), 1.0f), gid);
     }
     """
 }
