@@ -26,8 +26,9 @@ public enum CombineOp: String, Codable, Sendable, CaseIterable {
 
 // MARK: - local adjustments
 
-/// The eleven local sliders plus `amount`. Parameter-only; applied in S1.6 and S3.5, **never** in
-/// S1.5, so a mask's atlas layer does not depend on its own adjustments (§3.3 item 4).
+/// The thirteen local sliders plus `amount` (581 adds `midtones`). Parameter-only; applied in S1.6 and
+/// S3.5, **never** in S1.5, so a mask's atlas layer does not depend on its own adjustments (§3.3
+/// item 4).
 ///
 /// 派单 056 split the two stages by **domain**: exposure, temperature/tint and the tone shaping are
 /// scene-linear gains and stay in S1.6 (before the curve and the tone map); `hue` and `saturation`
@@ -48,6 +49,10 @@ public struct LocalAdjustments: Sendable, Equatable, Codable {
     public var tint: Double
     public var contrast: Double
     public var highlights: Double
+    /// 581 — 局部**中间调** (−100…100): the same number, the same `S2Regions.travelEV` and the same
+    /// `high_shoulder_ev` the 调整 card's 中间调 uses. Kept next to `highlights`/`shadows` because the
+    /// three are one displacement term (`band_weights`) rather than three independent curves.
+    public var midtones: Double
     public var shadows: Double
     public var whites: Double
     public var blacks: Double
@@ -71,8 +76,8 @@ public struct LocalAdjustments: Sendable, Equatable, Codable {
 
     public init(amount: Double = 100, exposure: Double = 0,
                 temperature: Double = 0, tint: Double = 0,
-                contrast: Double = 0, highlights: Double = 0, shadows: Double = 0,
-                whites: Double = 0, blacks: Double = 0,
+                contrast: Double = 0, highlights: Double = 0, midtones: Double = 0,
+                shadows: Double = 0, whites: Double = 0, blacks: Double = 0,
                 hue: Double = 0, saturation: Double = 0,
                 texture: Double = 0, sharpen: Double = 0) {
         self.amount = amount
@@ -81,6 +86,7 @@ public struct LocalAdjustments: Sendable, Equatable, Codable {
         self.tint = tint
         self.contrast = contrast
         self.highlights = highlights
+        self.midtones = midtones
         self.shadows = shadows
         self.whites = whites
         self.blacks = blacks
@@ -99,6 +105,9 @@ public struct LocalAdjustments: Sendable, Equatable, Codable {
         v.tint = c.val("tint", v.tint)
         v.contrast = c.val("contrast", v.contrast)
         v.highlights = c.val("highlights", v.highlights)
+        // 581 — additive key, same discipline as 181's two: no schema stamp; a document that never
+        // touched 中间调 has no key and decodes to 0, so it re-encodes byte for byte.
+        v.midtones = Self.bounded(c.val("midtones", 0.0), -100, 100)
         v.shadows = c.val("shadows", v.shadows)
         v.whites = c.val("whites", v.whites)
         v.blacks = c.val("blacks", v.blacks)
@@ -130,6 +139,7 @@ public struct LocalAdjustments: Sendable, Equatable, Codable {
         try c.encode(tint, forKey: AnyCodingKey("tint"))
         try c.encode(contrast, forKey: AnyCodingKey("contrast"))
         try c.encode(highlights, forKey: AnyCodingKey("highlights"))
+        if midtones != 0 { try c.encode(midtones, forKey: AnyCodingKey("midtones")) }
         try c.encode(shadows, forKey: AnyCodingKey("shadows"))
         try c.encode(whites, forKey: AnyCodingKey("whites"))
         try c.encode(blacks, forKey: AnyCodingKey("blacks"))
@@ -143,7 +153,8 @@ public struct LocalAdjustments: Sendable, Equatable, Codable {
     /// `amount == 0` means "this mask renders nothing", which is also the identity.
     public var isIdentity: Bool {
         amount <= 0 || (exposure == 0 && temperature == 0 && tint == 0 && contrast == 0
-                        && highlights == 0 && shadows == 0 && whites == 0 && blacks == 0
+                        && highlights == 0 && midtones == 0 && shadows == 0
+                        && whites == 0 && blacks == 0
                         && hue == 0 && saturation == 0)
     }
 
@@ -164,7 +175,8 @@ public struct LocalAdjustments: Sendable, Equatable, Codable {
     /// no S1.6 adjustment is bit-exact against no mask" is a contract (§3.3 item 3).
     public var hasSceneLinearWork: Bool {
         amount > 0 && (exposure != 0 || temperature != 0 || tint != 0 || contrast != 0
-                       || highlights != 0 || shadows != 0 || whites != 0 || blacks != 0)
+                       || highlights != 0 || midtones != 0 || shadows != 0
+                       || whites != 0 || blacks != 0)
     }
 
     /// Scene-linear RGB gain from `exposure` plus the white-balance sliders.
@@ -194,6 +206,9 @@ public struct LocalAdjustments: Sendable, Equatable, Codable {
     /// and a stage's key names only what that stage reads. They ride in
     /// `EditModel.localDetailMaterial` (S3.9's own material) instead.
     ///
+    /// 581 — `;md=` is appended **only when 中间调 is non-zero**, like 181's two keys: a mask that has
+    /// never touched the slider keeps exactly the key it had before the field existed.
+    ///
     /// 346: `bl` prints the **kernel** value (`LightGroup.blacksKernelValue`), the number S1.6 actually
     /// receives — new −30 and old −50 are the same curve and therefore the same key. `blacks == 0`
     /// still prints `0.00000`, so a mask that never touched the slider keeps every byte.
@@ -202,6 +217,7 @@ public struct LocalAdjustments: Sendable, Equatable, Codable {
             + ";con=\(k(contrast));hi=\(k(highlights));sh=\(k(shadows))"
             + ";wh=\(k(whites));bl=\(k(LightGroup.blacksKernelValue(blacks)))"
             + ";hue=\(k(hue));sat=\(k(saturation))"
+            + (midtones != 0 ? ";md=\(k(midtones))" : "")
     }
 }
 

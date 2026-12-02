@@ -519,6 +519,7 @@ extension EditHistory {
             adj("tint", adjBefore.tint, adjAfter.tint)
             adj("contrast", adjBefore.contrast, adjAfter.contrast)
             adj("highlights", adjBefore.highlights, adjAfter.highlights)
+            adj("midtones", adjBefore.midtones, adjAfter.midtones)
             adj("shadows", adjBefore.shadows, adjAfter.shadows)
             adj("whites", adjBefore.whites, adjAfter.whites)
             adj("blacks", adjBefore.blacks, adjAfter.blacks)
@@ -734,7 +735,8 @@ extension EditHistory {
         "isEnabled": Loc.t("启用"), "opacity": Loc.t("不透明度"), "invert": Loc.t("反相"), "feather": Loc.t("羽化"),
         "refine": Loc.t("细化"), "name": Loc.t("名称"), "components": Loc.t("形状"), "added": Loc.t("新增"), "removed": Loc.t("删除"),
         "adj.amount": Loc.t("强度"), "adj.exposure": Loc.t("曝光"), "adj.temperature": Loc.t("色温"), "adj.tint": Loc.t("色调"),
-        "adj.contrast": Loc.t("对比"), "adj.highlights": Loc.t("高光"), "adj.shadows": Loc.t("阴影"),
+        "adj.contrast": Loc.t("对比"), "adj.highlights": Loc.t("高光"), "adj.midtones": Loc.t("中间调"),
+        "adj.shadows": Loc.t("阴影"),
         "adj.whites": Loc.t("白色"), "adj.blacks": Loc.t("黑色"), "adj.hue": Loc.t("色相"), "adj.saturation": Loc.t("饱和"),
         "adj.texture": Loc.t("纹理"), "adj.sharpen": Loc.t("锐化"),
     ]

@@ -1369,6 +1369,9 @@ private struct LocalAdjustU {
     // blacks, contrast travel (079 §2.1.2: the EV of bend at |contrast| = 100, `S2Contrast.travel`'s
     // derivation — was a pad until the masked contrast became 0107's bounded bend), pad, enabled.
     var c: SIMD4<Float>
+    // 581 — midEV, highSlopeK, pad, pad. 中间调 has its own slot (never `b.x`: that is contrast's),
+    // and `highSlopeK` is `S2Regions.highSlope(highlights:)` — the same number S2 receives in `d.x`.
+    var d: SIMD4<Float>
 }
 
 /// 056 — the mirror of `LocalColorDesc` in `s3_5_local_color.metal`. Its own buffer rather than a
@@ -6149,7 +6152,9 @@ private func dispatchSharpenTile(_ enc: MTLComputeCommandEncoder, _ size: ImageS
         // binding valid without inventing a mask.
         if masks.isEmpty { masks.append(MaskDescU(meta: .zero, misc: .zero, rect: .zero)) }
         if shapes.isEmpty { shapes.append(MaskShapeDescU(meta: .zero, p0: .zero, p1: .zero)) }
-        if adjust.isEmpty { adjust.append(LocalAdjustU(a: SIMD4(1, 1, 1, 0), b: .zero, c: SIMD4(0, 0, 0, 0))) }
+        if adjust.isEmpty {
+            adjust.append(LocalAdjustU(a: SIMD4(1, 1, 1, 0), b: .zero, c: SIMD4(0, 0, 0, 0), d: .zero))
+        }
         if colorAdjust.isEmpty { colorAdjust.append(LocalColorU(a: .zero)) }
         if detailAdjust.isEmpty { detailAdjust.append(MaskDetailU(a: .zero, b: .zero)) }
         if strokes.isEmpty {
@@ -6281,14 +6286,16 @@ private func dispatchSharpenTile(_ enc: MTLComputeCommandEncoder, _ size: ImageS
         // neutral settings instead of copying them. 159 adds contrast to that list: it is S2.5's
         // slider now, so a contrast-only mask must leave S1.6's identity branch alone.
         let sceneLinearWork = a.amount > 0 && (a.exposure != 0 || a.temperature != 0 || a.tint != 0
-            || a.highlights != 0 || a.shadows != 0 || a.whites != 0 || a.blacks != 0)
+            || a.highlights != 0 || a.midtones != 0 || a.shadows != 0
+            || a.whites != 0 || a.blacks != 0)
         let active = enabled && sceneLinearWork
-        // 085/306 — the local lifts keep 074's two windows and their own travels. 306 changed the
-        // **global** chain to normalized Gaussians but deliberately left the mask path alone (§4):
-        // `maskTravelEV` carries the old 0.90 / 0.70 / 0.60 and the old gate, so `s1_6_local`'s
-        // pixels do not move. The same slider therefore still means different things inside and
-        // outside a mask until the two paths are unified.
-        let d = S2Regions.maskTravelEV(shadows: a.shadows, midtones: 0, highlights: a.highlights)
+        // 581 — the local lifts now run **the global chain**: 306's normalized Gaussians, 299/306b's
+        // difference shoulder and the same `travelEV` gate. `s1_6_local` evaluates the identical
+        // `band_weights` + `high_shoulder_ev` expression S2 does, so one slider number is one
+        // operation whether a mask or the 调整 card names it. (Before this, `maskTravelEV` carried
+        // 074's 0.90 / 0.70 / 0.60 and pinned 中间调 to 0.)
+        let d = S2Regions.travelEV(shadows: a.shadows, midtones: a.midtones, highlights: a.highlights)
+        let k = S2Regions.highSlope(highlights: a.highlights)
         return LocalAdjustU(
             a: SIMD4(gain.r, gain.g, gain.b, Float(min(max(a.amount, 0), 100) / 100)),
             b: SIMD4(Float(a.contrast), Float(d.high), Float(d.shadow), Float(a.whites)),
@@ -6302,7 +6309,8 @@ private func dispatchSharpenTile(_ enc: MTLComputeCommandEncoder, _ size: ImageS
             // `+0.5 EV` read the windows on different luminances (measured: 4 codes apart, the pin at
             // `LocalColorStageTests:577`).
             c: SIMD4(Float(LightGroup.blacksKernelValue(a.blacks)), Float(Self.localContrastTravelEV),
-                     globalGain * Float(pow(2.0, a.exposure)), active ? 1 : 0))
+                     globalGain * Float(pow(2.0, a.exposure)), active ? 1 : 0),
+            d: SIMD4(Float(d.mid), Float(k), 0, 0))
     }
 
     /// 079 §2.1.2 — `S2Contrast.travel`'s derivation (`8/(whiteEV − blackEV)`, feat/contrast-0107
