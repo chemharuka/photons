@@ -25,13 +25,15 @@ using namespace metal;
 // stages call, in the global order (`tone_shape.metal` is the one body per control):
 //
 //     S1               exposure · WB gain, then blacks/whites        (s1_end_points, 073B/073C)
-//     S2               contrast, then shadows/highlights             (tone_contrast, region_*)
+//     S2               contrast, then shadows/mid/highlights         (tone_contrast, band_weights)
 //     S1.6 (this file) the four tone sliders, same order, same bodies, blended by coverage
 //
 // What that buys, measured (`LocalToneTests`): a mask with `shadows = +100` no longer moves the
 // masked picture's median (±1 code, p5 lifts +8…+12 codes); `contrast = +100` puts **0.00 %** of the
 // masked samples on the display ceiling instead of 14.4 %; and a mask covering the whole frame with
-// one slider at +100 is **bit-identical** to the global slider at +100.
+// one slider at +100 is **bit-identical** to the global slider at +100. **581 extends that last
+// sentence to 阴影 / 中间调 / 高光**: 306's normalized Gaussians and 299's shoulder are now this pass's
+// bodies too, so the mask has a 中间调 and the same number means the same operation on both sides.
 //
 // The clamp moved to the exit (item ④ of the派单): the old `max(v, 0)` at the top of this function
 // deleted the decoder's sub-black samples before the black end point could reach into them, and the
@@ -69,6 +71,10 @@ struct LocalAdjustDesc {
     // for the same reason S2 takes it from the CPU: the axis may move (an HDR white), and then both
     // stages follow instead of the mask silently changing meaning.
     float4 c;
+    // 581 — midEV, highSlopeK, pad, pad. 中间调 rides **its own** slot, never `b.x` (that is
+    // contrast's). `highSlopeK` is `S2Regions.highSlope(highlights:)`, the same number S2 receives in
+    // `S2Params.d.x`, so the mask's 高光 runs the identical band + shoulder expression.
+    float4 d;
 };
 
 static inline float3 local_adjust(float3 v, LocalAdjustDesc d) {
@@ -100,12 +106,15 @@ static inline float3 local_adjust(float3 v, LocalAdjustDesc d) {
     //    receives the mask's contrast number in `d.b.x` so the atlas/descriptor layout is unchanged,
     //    but the display-domain pass owns the pixels.
 
-    // ④ shadows/highlights — S2's **three-window** chain (085), with 中间调 pinned at 0 because a
-    //    local adjustment has no midtone slider yet. Same windows, same travel, same monotonicity
-    //    gate as the global sliders (the CPU already ran `S2Regions.travelEV`), so a mask's
-    //    `shadows +100` is the global `shadows +100` inside the mask and nothing else — which is the
-    //    property `LocalToneTests` measures as "one curve".
-    v *= region_gain3(region_weights3(v), float3(d.b.z, 0.0, d.b.y));
+    // ④ 阴影/中间调/高光 — **S2's own chain, verbatim** (581). `band_weights` and
+    //    `high_shoulder_ev` are the two bodies `s2_tone_map` evaluates; the CPU already ran
+    //    `S2Regions.travelEV` and `S2Regions.highSlope`, so `shadows +100` inside a mask is the
+    //    global `shadows +100`, `midtones` is the same Gaussian band the card's 中间调 drives, and
+    //    the HDR tail gets the same C¹ shoulder. `d.b.z/.y` are the gated shadow/high EVs (the b
+    //    layout predates this change); `d.d.x` is midEV and `d.d.y` is the shoulder's `k`.
+    float3 w = band_weights(v);
+    float lum = max(dot(max(v, 0.0), kWorkingLumaWeights), 1e-9);
+    v *= exp2(dot(w, float3(d.b.z, d.d.x, d.b.y)) + high_shoulder_ev(log2(lum), d.d.y));
 
     // ⑤ Nothing else. Hue and saturation are **not here** any more (派单 056): they are
     //    display-referred and run in S3.5 from the same include S3 uses; a rotation of linear RGB

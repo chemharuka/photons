@@ -1062,6 +1062,7 @@ private extension EditHistory {
             case "tint": adjustments.tint = v
             case "contrast": adjustments.contrast = v
             case "highlights": adjustments.highlights = v
+            case "midtones": adjustments.midtones = v
             case "shadows": adjustments.shadows = v
             case "whites": adjustments.whites = v
             case "blacks": adjustments.blacks = v

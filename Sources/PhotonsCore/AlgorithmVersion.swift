@@ -132,6 +132,14 @@ public enum StageAlgorithmVersion {
     /// (`alpha = 0`). Users who want the highlights back drag the handle up. See
     /// `LuminanceRangeShape` for why `default` and the v1 decode fallback are separate constants.
     public static let maskAtlas = 6
+    /// **7** — 581: S1.6's 阴影/中间调/高光 run **the global chain** now — `S2Regions.travelEV`
+    /// (1.24 / 0.96 / 0.83 EV + the Gaussian-slope gate), `band_weights` and `high_shoulder_ev`, the
+    /// same bodies S2 evaluates. The mask gained 中间调 (`d.d.x`), so the same stored
+    /// `shadows`/`highlights` numbers render different pixels than generation 6's 074 windows
+    /// (0.90 / 0.60). A mask whose 阴影/中间调/高光 are **all** 0 keeps the old bytes: its band term
+    /// is `exp2(0)` in both generations (the identity gate at `hasSceneLinearWork`), so only a nonzero
+    /// region slider can tell the two chains apart. This is the accepted one-time pixel semantics
+    /// change (user: 「一个数一个操作」), not a document migration.
     /// **4** — 159: contrast left S1.6 for S2.5 (after the tone map). A mask that carries a contrast
     /// value no longer runs the scene-linear `tone_contrast` here; the same stored number is applied
     /// by the display-domain residual operator, so the pixels inside such a mask change. A mask whose
@@ -144,7 +152,7 @@ public enum StageAlgorithmVersion {
     /// **5** — 342: S1.6 calls the same `s1_end_points`, so a mask that carries `blacks < −50` now runs
     /// the second crush level too (a full-coverage mask stays within 1 code of the global slider).
     /// Masks with `blacks ≥ −50` are bit-identical to 4.
-    public static let localApply = 6
+    public static let localApply = 7
     /// **3** — 357: 派单 137 is **reverted**. A curve must be non-decreasing again: a document holding a
     /// descending point list renders the identity (the fold fallback), W is never substituted and the
     /// kernel's tail-slope floor is 0 again — so the *same* stored points produce the pixels generation
