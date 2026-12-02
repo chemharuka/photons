@@ -2,13 +2,18 @@ import XCTest
 import Metal
 @testable import PhotonsCore
 
-/// Probe: does the shipped S1.5 operator (GMW) keep the **contrast of thin dark lines**?
+/// 566-A §28 — does the S1.5 operator keep the **contrast of thin dark lines**? (contract test)
 ///
 /// The user's report: 「细节卡片-降噪 … 大幅削减局部对比度，例如黑色的线条会被降噪给变为浅灰色」.
 /// These synthetic frames contain horizontal lines of known width and contrast on a flat, noisy
 /// field, so `line contrast after / before` is a direct, operator-domain (scene-linear) number —
 /// no tone curve, no display quantisation in between.
-final class DenoiseLineContrastProbeTests: XCTestCase {
+///
+/// Before §28 the same fixture read 85.4 % (1-px faint), 92.8 % (1-px dark) and 97.0 % (1-px
+/// black) at amount 100; the structure gate lifts those to 96.0 / 96.9 / 98.3 % at a flat-grain
+/// cost of 50.5 → 51.2 %. The thresholds below are the pre-§28 numbers plus a margin, so removing
+/// the gate fails them and over-protecting the noise (gate forced on: grain 98.7 %) fails too.
+final class DenoiseStructureGateTests: XCTestCase {
 
     private struct Scratch {
         let device: MTLDevice
@@ -163,14 +168,28 @@ final class DenoiseLineContrastProbeTests: XCTestCase {
                      gOff, gBase, 100 * gBase / gOff))
 
         print("PROBE line                 before    base100   keep100   half50   keep50")
+        var kept: [String: Double] = [:]
         for line in lines {
             let (cOff, bg) = contrast(off, w: w, line: line, x0: 24, x1: w - 24)
             let (cBase, _) = contrast(base, w: w, line: line, x0: 24, x1: w - 24)
             let (cHalf, _) = contrast(half, w: w, line: line, x0: 24, x1: w - 24)
+            kept[line.name] = cBase / max(cOff, 1e-9)
             print(String(format: "PROBE %-18@ bg=%.4f  %.5f   %.5f   %5.1f%%   %.5f   %5.1f%%",
                          line.name as NSString, bg, cOff, cBase, 100 * cBase / max(cOff, 1e-9),
                          cHalf, 100 * cHalf / max(cOff, 1e-9)))
         }
+        // §28 — the structure gate is what keeps these; without it the faint 1-px line reads 85.4 %.
+        XCTAssertGreaterThanOrEqual(kept["1px black"] ?? 0, 0.975,
+                                    "§28: a 1-px black line keeps ≥97.5 % of its contrast")
+        XCTAssertGreaterThanOrEqual(kept["1px faint"] ?? 0, 0.92,
+                                    "§28: a faint 1-px line keeps ≥92 % (85.4 % before the gate)")
+        XCTAssertGreaterThanOrEqual(kept["2px faint"] ?? 0, 0.90,
+                                    "§28: the ±2 pair in the ridge test is what catches a 2-px line")
+        // …and the gate must not have bought that by keeping the grain.
+        XCTAssertLessThanOrEqual(gBase / gOff, 0.60,
+                                 "§28: flat grain still falls by ≥40 % at amount 100")
+        XCTAssertGreaterThanOrEqual(gBase / gOff, 0.35,
+                                    "§28: a gate that protects everything would read ~0.99")
     }
 
     /// Dense structure: 1-px black lines every 8 px. The global σ is estimated from the frame's
@@ -199,5 +218,7 @@ final class DenoiseLineContrastProbeTests: XCTestCase {
         }
         print(String(format: "PROBE dense 1px lines  contrast kept: base100 %.1f%%, half50 %.1f%%",
                      100 * keepBase / n, 100 * keepHalf / n))
+        XCTAssertGreaterThanOrEqual(keepBase / n, 0.985,
+                                    "§28: dense 1-px structure keeps ≥98.5 % (97.9 % before)")
     }
 }
