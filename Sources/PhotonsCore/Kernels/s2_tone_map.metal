@@ -31,7 +31,8 @@ using namespace metal;
 // `b.xyz` as the three EV displacements and `d.x` as the 高光 slope `k`.
 //
 // Direction (派单 008 A): Lightroom's, i.e. **all three region sliders brighten towards +**. The
-// 074 two-window `region_weights` / `region_weights3` remain for `s1_6_local` (the mask path).
+// 074 two-window `region_weights` survives for S3.8's grading windows; 581 deleted
+// `region_weights3` (mask path) and made `s1_6_local` read `band_weights` + `high_shoulder_ev` too.
 //
 // Matte (派单 008 B): the canvas may be larger than the picture (letterbox) and everything outside the
 // content rect is 0. A shadow/highlight lift treats 0 as a picture pixel, which is how "drag shadows"

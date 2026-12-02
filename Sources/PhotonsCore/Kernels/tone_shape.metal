@@ -27,10 +27,11 @@ using namespace metal;
 // This file is a **sibling of `primaries.metal`, not a client of it**: the including kernel must
 // `#include "primaries.metal"` first (a kernel may not include the same header twice).
 //
-// **306b**: S2's global 阴影/中间调/高光 uses the normalized Gaussian `band_weights` below plus the
-// difference shoulder `high_shoulder_ev`. The mask pass (`s1_6_local`) still reads 074's two-window
-// `region_weights` / `region_gain` and 085's `region_weights3` / `region_gain3`; that is deliberately
-// unsynchronised until the local pass is unified (a later task), so all bodies stay here.
+// **306b, unified by 581**: S2's global 阴影/中间调/高光 uses the normalized Gaussian `band_weights`
+// below plus the difference shoulder `high_shoulder_ev`. **581 made the mask pass (`s1_6_local`) read
+// the same two bodies and `S2Regions.travelEV`**, so the 074 two-window family is no longer a local
+// adjustment body. `region_weights` survives because S3.8's grading windows still call it; the
+// three-window `region_weights3` / `region_gain3` were deleted with the unification.
 
 // ── 074 R2 — the two region windows, in EV relative to display white ──────────────────────────────
 //
@@ -121,38 +122,8 @@ static inline float3 band_weights(float3 v) {
 // the very top instead of eating the HDR range.
 //
 // The CPU owns the travel and its monotonicity gate (`S2Regions`); these functions take **EV**.
-// **306b**: this shape is the **mask path only**. S2's global chain uses `band_weights` for all three
-// bands and adds `high_shoulder_ev` (below) for the HDR-tail difference.
-constant float REGION3_SHADOW_LO_EV = -5.4;
-constant float REGION3_SHADOW_HI_EV = -3.9;
-constant float REGION3_MID_LO_EV = -2.4;
-constant float REGION3_MID_HI_EV = -0.9;
-constant float REGION3_HIGH_LO_EV = 4.0;
-constant float REGION3_HIGH_HI_EV = 6.0;
-
-/// `(shadow, mid, high)` for one pixel, each 0…1. **Mask path only since 306** — S2's global chain
-/// uses `band_weights` above.
-///
-/// The third component stays because `s1_6_local` (074's mask path) still reads
-/// `region_gain3(region_weights3(v), …)` with the EV travel, and its two-window family is
-/// intentionally unchanged. S2's global chain now uses all three of `band_weights`, so 高光 drives its
-/// neighbours there; the mask's 高光 keeps 074's displacement semantics.
-static inline float3 region_weights3(float3 v) {
-    float lum = max(dot(max(v, 0.0), kWorkingLumaWeights), 1e-9);
-    float L = log2(lum);
-    float a = smoothstep(REGION3_SHADOW_LO_EV, REGION3_SHADOW_HI_EV, L);
-    float b = smoothstep(REGION3_MID_LO_EV, REGION3_MID_HI_EV, L);
-    float c = smoothstep(REGION3_HIGH_LO_EV, REGION3_HIGH_HI_EV, L);
-    return float3(1.0 - a, a * (1.0 - b), b * (1.0 - c));
-}
-
-/// The one gain of the three lifts: `exp2(shadow·Δs + mid·Δm + high·Δh)`, `dEV` already in EV.
-///
-/// Still used **verbatim** by `s1_6_local` (the mask path). S2 uses only `.xy` of the weights and
-/// adds `high_shoulder_ev` instead; see the 299 note on `region_weights3`.
-static inline float region_gain3(float3 w, float3 dEV) {
-    return exp2(dot(w, dEV));
-}
+// (The 085 three-window `region_weights3` / `region_gain3` that 306 kept for the mask path were
+// deleted by 581: `s1_6_local` now uses `band_weights` + `high_shoulder_ev`, the same bodies S2 does.)
 
 // ── 299 / 306b — 高光: the band plus a C¹ difference shoulder above display white ───────────────
 //

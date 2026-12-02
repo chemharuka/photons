@@ -158,12 +158,12 @@ final class LocalWhiteBalanceTests: XCTestCase {
                        + ";con=5.00000;hi=6.00000;sh=7.00000;wh=8.00000;bl=15.00000"
                        + ";hue=10.00000;sat=11.00000",
                        "the mask's document key must not gain a token for a derived gain")
-        XCTAssertEqual(StageAlgorithmVersion.localApply, 6,
-                       "S1.6's pixels changed for the same parameters (159: contrast left S1.6 for S2.5)")
+        XCTAssertEqual(StageAlgorithmVersion.localApply, 7,
+                       "581: S1.6 now runs S2's band_weights + high_shoulder_ev and its travelEV")
         // 与上一条是同一条事实的第二半：渲染路径实际读的是 `version(of:)`，它必须与常量一致。
         // 保留这条是因为 `AlgorithmVersion.version(of:)` 是手写的 switch（源码注释：每个 case
         // 都要显式回答），映射本身值得钉一次，而不是假定常量改了访问器就会跟着改。
-        XCTAssertEqual(StageAlgorithmVersion.version(of: .localApply), 6)
+        XCTAssertEqual(StageAlgorithmVersion.version(of: .localApply), 7)
         // And the gain is derived, not stored: decoding a document that carries only the WB pair
         // reproduces the same three numbers.
         let json = Data(#"{"amount":100,"temperature":30,"tint":12}"#.utf8)
@@ -443,6 +443,7 @@ private struct LocalApplyHarness {
         var a: SIMD4<Float>   // gainR, gainG, gainB, amountScale
         var b: SIMD4<Float>   // contrast, highlights, shadows, whites
         var c: SIMD4<Float>   // blacks, contrast travel, pad, enabled
+        var d: SIMD4<Float>   // 581: midEV, highSlopeK, pad, pad
     }
 
     static let repoRoot = URL(fileURLWithPath: #filePath)
@@ -507,7 +508,8 @@ private struct LocalApplyHarness {
     /// The descriptor the app would build for one mask: `LocalAdjustU` with a WB-only slider set.
     private func makeBuffers(gain: (r: Float, g: Float, b: Float)) -> (MTLBuffer, MTLBuffer) {
         var params = Params(a: SIMD4(1, 1, 0, 0))
-        var adjust = Adjust(a: SIMD4(gain.r, gain.g, gain.b, 1), b: .zero, c: SIMD4(0, 1, 0, 1))
+        var adjust = Adjust(a: SIMD4(gain.r, gain.g, gain.b, 1), b: .zero, c: SIMD4(0, 1, 0, 1),
+                            d: SIMD4(0, 1, 0, 0))
         let p = device.makeBuffer(bytes: &params, length: MemoryLayout<Params>.stride,
                                   options: .storageModeShared)!
         let a = device.makeBuffer(bytes: &adjust, length: MemoryLayout<Adjust>.stride,

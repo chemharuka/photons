@@ -31,10 +31,10 @@ final class MaskSliderRowTests: XCTestCase {
         // The two tables the card iterates: 不透明度/羽化/精修 + 强度/曝光/…/饱和.
         XCTAssertEqual(MaskSliderRow.all.map(\.title),
                        ["不透明度", "羽化", "精修",
-                        "强度", "曝光", "对比", "高光", "阴影", "白色", "黑色",
+                        "强度", "曝光", "对比", "高光", "中间调", "阴影", "白色", "黑色",
                         "色温", "色调", "色相", "饱和", "纹理", "锐化"],
-                       "the mask rows are the mask-level three plus the thirteen local ones, in draw order")
-        XCTAssertEqual(MaskSliderRow.all.count, 16)
+                       "the mask rows are the mask-level three plus the fourteen local ones, in draw order")
+        XCTAssertEqual(MaskSliderRow.all.count, 17)
 
         for row in MaskSliderRow.all {
             let session = CatalogSession()

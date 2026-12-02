@@ -193,8 +193,8 @@ final class CacheVersionTests: XCTestCase {
                        "306: normalized Gaussian bands (1.24/0.96/0.83 EV travel)")
         XCTAssertEqual(StageAlgorithmVersion.sceneLinear, 10,
                        "346: the blacks slider maps 0…30 → 0…50 kernel units (new −30 is old −50)")
-        XCTAssertEqual(StageAlgorithmVersion.localApply, 6,
-                       "346: S1.6 receives the mapped blacks, so a mask at 30 runs the old 50")
+        XCTAssertEqual(StageAlgorithmVersion.localApply, 7,
+                       "581: S1.6 runs the global Gaussian bands + shoulder and has 中间调")
         XCTAssertEqual(StageAlgorithmVersion.contrast, 3,
                        "159/228: contrast is the display-domain residual operator (S2.5)")
         XCTAssertEqual(StageAlgorithmVersion.maskAtlas, 6,

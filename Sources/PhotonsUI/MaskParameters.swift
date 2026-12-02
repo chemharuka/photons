@@ -160,15 +160,16 @@ public enum MaskLevelParameter: String, CaseIterable, Sendable {
 
 // MARK: local adjustments
 
-/// The eleven local sliders plus `amount`, in the order the panel draws them — which is the order
-/// `LocalAdjustments` declares them in.
+/// The thirteen local sliders plus `amount`, in the order the panel draws them — which is the order
+/// `LocalAdjustments` declares them in, and (for the four tone rows) the order the 调整 card uses:
+/// 曝光 → 对比 → 高光 → 中间调 → 阴影 → 白色 → 黑色.
 ///
 /// Every range is the one the *document* is defined in:
 ///   · `amount` — "0…100，默认 100（整体 lerp）";
 ///   · `exposure` — "−4…4 EV" (`LocalAdjustments.gain` clamps to ±4 too);
 ///   · `temperature` / `tint` — "−100…100"; temperature is a relative shift mapped as
 ///     `6500 K + 30 K/unit`, so it is *not* a kelvin slider (that is the global Light card's);
-///   · `contrast` / `highlights` / `shadows` / `whites` / `blacks` / `hue` / `saturation` —
+///   · `contrast` / `highlights` / `midtones` / `shadows` / `whites` / `blacks` / `hue` / `saturation` —
 ///     "−100…100", and `s1_6_local.metal` divides each by 100 before use.
 ///   · 181 — 纹理 (−100…100) and 锐化 (0…100). Both are **S3.9's**, applied in the display-referred
 ///     domain from the S1.5 atlas, because the global 效果 card's 纹理 lives there (079: one slider
@@ -179,6 +180,7 @@ public enum MaskAdjustmentParameter: String, CaseIterable, Sendable {
     case exposure
     case contrast
     case highlights
+    case midtones
     case shadows
     case whites
     case blacks
@@ -195,6 +197,7 @@ public enum MaskAdjustmentParameter: String, CaseIterable, Sendable {
         case .exposure: return Loc.t("曝光")
         case .contrast: return Loc.t("对比")
         case .highlights: return Loc.t("高光")
+        case .midtones: return Loc.t("中间调")
         case .shadows: return Loc.t("阴影")
         case .whites: return Loc.t("白色")
         case .blacks: return Loc.t("黑色")
@@ -213,6 +216,7 @@ public enum MaskAdjustmentParameter: String, CaseIterable, Sendable {
         case .exposure: return \.exposure
         case .contrast: return \.contrast
         case .highlights: return \.highlights
+        case .midtones: return \.midtones
         case .shadows: return \.shadows
         case .whites: return \.whites
         case .blacks: return \.blacks
@@ -241,6 +245,7 @@ public enum MaskAdjustmentParameter: String, CaseIterable, Sendable {
         case .temperature, .tint: return "%+.0f"
         case .texture: return "%+.0f"
         case .sharpen: return "%.0f"
+        case .midtones: return "%.0f"
         default: return "%+.0f"
         }
     }
@@ -269,6 +274,8 @@ public enum MaskAdjustmentParameter: String, CaseIterable, Sendable {
         case .contrast, .highlights, .shadows, .whites, .blacks:
             // 056: the tone half stayed in S1.6, where scene-linear is the right domain for them.
             return Loc.t("−100…100；S1.6 按 /100 归一后作用在场景线性像素上（对比以 0.18 为枢轴）")
+        case .midtones:
+            return Loc.t("−100…100；与调整卡同一个 S2Regions.travelEV、同一个高光差肩：S1.6 用 band_weights + high_shoulder_ev，落点与全局「中间调」一致")
         case .hue, .saturation:
             // 056: colour moved to S3.5, **after** the tone map, so a local slider means what the
             // global one means (same `color_hsl.metal`, same numbers — measured equal to 0 codes).
@@ -457,7 +464,7 @@ public struct MaskSliderRow: Sendable, Identifiable, Equatable {
                       help: parameter.help)
     }
 
-    /// 强度 plus the ten local sliders, in the order `LocalAdjustments` declares them.
+    /// 强度 plus the thirteen local sliders, in the order `LocalAdjustments` declares them.
     public static let adjustments: [MaskSliderRow] = MaskAdjustmentParameter.allCases.map { parameter in
         // 曝光 keeps two decimals (and `.asIs`, like the Light card's 曝光); the rest print whole
         // numbers and round outward — the same two rules the tone rows follow.
