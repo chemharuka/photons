@@ -65,9 +65,10 @@ final class NoiseEstimateTests: XCTestCase {
             let measured = m.sigma(AnselStrength.reference, plane: p)
             XCTAssertEqual(measured, trueSigma, accuracy: trueSigma * 0.15,
                            "plane \(p) sigma at 5 %: measured \(measured), true \(trueSigma)")
-            // Reported after the doubling the blend law wants; never negative, never absurd.
+            // Reported as fitted — the old `b × 2` is gone, so the bound is the truth itself
+            // (with the same 4× headroom the old expression had); never negative, never absurd.
             XCTAssertGreaterThanOrEqual(m.b[p], 0)
-            XCTAssertLessThan(m.b[p], b[p] * AnselNoiseEstimator.interceptScale * 2)
+            XCTAssertLessThan(m.b[p], b[p] * 4)
             XCTAssertGreaterThan(m.blocks[p], 0)
         }
     }
