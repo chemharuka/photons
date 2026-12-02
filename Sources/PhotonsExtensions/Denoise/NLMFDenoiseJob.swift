@@ -128,10 +128,11 @@ public struct NLMFDenoiseJob: Sendable {
     ///   the visible artefact.
     /// - `strength`: left `nil` — the library derives it from the frame's measured
     ///   noise (`NLMFStrength`), because one value cannot suit ISO 800 and ISO 3200.
-    ///   1.0 plastifies fine texture; the derived value never goes above 0.85.
+    ///   1.0 hands the product to the model's own field with no margin; the derived
+    ///   value never goes above 0.95.
     /// - `highlightTaper / taperLow / taperHigh`: `0.18` of the blend is given up
     ///   over 0.05–0.25 of linear RAW brightness, so shadows keep the whole
-    ///   strength and the highlights keep `0.85 × 0.82 ≈ 0.70`.
+    ///   strength and the highlights keep `0.95 × 0.82 ≈ 0.78`.
     ///
     ///   The knees were chosen by measuring, not by feel: 0.18–0.60 (mid-grey and
     ///   up) turned out to act on 0.2 % of a dark museum frame — the gold
