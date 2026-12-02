@@ -27,11 +27,21 @@
 //  MAD → sigma is `MAD / 0.6745 / √2`: 0.6745 converts a MAD to a standard deviation, and √2 undoes
 //  the doubling of variance that a difference of two independent samples introduces.
 //
-//  The read-noise floor is doubled (`interceptScale`). The model describes the sensor, but a
-//  rendered picture lifts the shadows 2–4×, where residual grain is amplified on screen in a way
-//  the linear model never sees. Doubling `b` multiplies sigma only where `b` dominates — dark
-//  pixels. This is a *look* decision shared with the other denoiser, not physics; it is applied
-//  here so both engines agree.
+//  Step 3, which the first two make possible: **fit in log sigma, with relative weights, robustly**.
+//  The model is multiplicative, so an absolute-error fit in variance lets the brightest bin — where
+//  the variance is largest — set the line while the dark bins that carry the intercept scatter
+//  freely. Measured on four 60 MP frames, ordinary least squares through the binned envelope misses
+//  the envelope itself by 4–24 % and the camera's own NoiseProfile by 2–39 %; the same bins fitted
+//  in log space with Huber reweighting land within 1.5–13 % and 0.7–26 %. It fails hardest on a
+//  narrow brightness range (a museum interior whose darkest block mean is 0.015) and at low ISO,
+//  where it collapses to a nearly flat sigma — the wrong *shape*, not just the wrong level.
+//
+//  There is no fudge factor on the intercept (the old `b × 2` is gone). It existed to make the
+//  network filter harder in the shadows, which was compensating for that biased intercept; it moved
+//  the curve's whole shape to change one level. How hard to filter is `AnselStrength`'s decision and
+//  it acts through the blend. The ceiling moved 0.85 → 0.95 for the same reason: with the honest
+//  sigma the network keeps 1.4–1.8× more high-frequency energy in the shadows and midtones, and no
+//  blend weight below 1.0 can buy that removal back.
 //
 
 import Foundation
@@ -40,7 +50,7 @@ import Foundation
 public struct NoiseEstimateModel: Sendable, Equatable {
     /// Shot-noise slope per plane.
     public let a: [Double]
-    /// Read-noise variance per plane — already multiplied by `interceptScale`.
+    /// Read-noise variance per plane, as fitted.
     public let b: [Double]
     /// Blocks that fed each plane's fit, for diagnostics.
     public let blocks: [Int]
@@ -100,8 +110,8 @@ public enum AnselNoiseEstimator {
     public static let block = 32
     /// Brightness bins across the histogram.
     public static let bins = 40
-    /// Multiplier on the fitted intercept; see the file header.
-    public static let interceptScale = 2.0
+    /// Huber constant for the robust reweighting, in units of the residual's MAD.
+    public static let huber = 1.6
     /// Percentile taken inside each bin — the lower envelope.
     ///
     /// 15 rather than 10: raising it moves sigma up on every frame, which is the safe direction.
@@ -170,8 +180,7 @@ public enum AnselNoiseEstimator {
             }
             let (aa, bb) = fit(stats)
             a[p] = aa
-            // Doubled only where it dominates, i.e. in the shadows; see the file header.
-            b[p] = bb * interceptScale
+            b[p] = bb
             counts[p] = stats.count
             plane = []
         }
@@ -223,14 +232,22 @@ public enum AnselNoiseEstimator {
         return out
     }
 
-    /// Fit `Var = a·x + b` to the lower envelope of the cloud, with `a, b ≥ 0`.
+    /// Fit `sigma(x) = sqrt(a·x + b)` to the lower envelope, in log sigma with relative weights
+    /// and Huber reweighting, with `a, b >= 0`. See the file header for why each of the three
+    /// choices is there and what it buys, measured.
+    ///
+    /// Gauss-Newton in `(log a, log b)` on a fixed Huber objective, with backtracking: the step is
+    /// only taken if it lowers the loss. The parameters stay positive by construction, which is what
+    /// makes `sqrt` safe downstream, and are bounded to physically possible values — the first cut
+    /// without backtracking diverged to `a = 10` (sigma = 0.71 at white) on one plane of L1030956.
     static func fit(_ pairs: [(Double, Double)]) -> (Double, Double) {
         guard pairs.count >= bins else { return (0, 0) }
         let sorted = pairs.sorted { $0.0 < $1.0 }
         let perBin = max(1, sorted.count / bins)
 
         var bx: [Double] = []
-        var by: [Double] = []
+        var bs: [Double] = []
+        var bn: [Double] = []
         for start in stride(from: 0, to: sorted.count, by: perBin) {
             let slice = sorted[start..<min(start + perBin, sorted.count)]
             if slice.count < 20 { continue }
@@ -242,37 +259,105 @@ public enum AnselNoiseEstimator {
             }
             if sigmas.count < 10 { continue }
             sigmas.sort()
-            let lo = percentileOfSorted(sigmas, lowPercentile / 100.0)
-            bx.append(meanSum / Double(slice.count))
-            by.append(lo * lo)          // variance
+            bx.append(meanSum / Double(sigmas.count))
+            bs.append(percentileOfSorted(sigmas, lowPercentile / 100.0))
+            bn.append(Double(sigmas.count))
         }
         guard bx.count >= 3 else { return (0, 0) }
 
-        // Ordinary least squares, then clamp: a negative intercept only means the dark end is
-        // noisier than a straight line predicts, and a negative slope would make sigma fall with
-        // brightness, which has no physical basis.
-        var sx = 0.0, sy = 0.0, sxx = 0.0, sxy = 0.0
-        let n = Double(bx.count)
-        for i in 0..<bx.count {
-            sx += bx[i]; sy += by[i]
-            sxx += bx[i] * bx[i]; sxy += bx[i] * by[i]
-        }
-        let denom = n * sxx - sx * sx
-        guard abs(denom) > 1e-18 else { return (0, 0) }
-        var a = (n * sxy - sx * sy) / denom
-        var b = (sy - a * sx) / n
-        if a < 0 { a = 0 }
-        if b < 0 {
-            // Pin the intercept to the darkest bins and refit the slope through it.
-            b = by.prefix(2).min() ?? 0
-            var num = 0.0, den = 0.0
-            for i in 0..<bx.count {
-                num += bx[i] * (by[i] - b)
-                den += bx[i] * bx[i]
+        let start = leastSquaresVar(x: bx, v: bs.map { $0 * $0 }, w: bn)
+        var a = clamp(start.0, 1e-12, 1e-2)
+        var b = clamp(start.1, 1e-14, 1e-3)
+        let logS = bs.map { log($0) }
+
+        @inline(__always) func residual(_ a: Double, _ b: Double) -> [Double] {
+            (0..<bx.count).map { i in
+                logS[i] - 0.5 * log(max(a * bx[i] + b, 1e-300))
             }
-            a = den > 1e-18 ? num / den : 0
+        }
+
+        let r0 = residual(a, b)
+        let centre0 = median(r0)
+        let scale = max(1.4826 * median(r0.map { abs($0 - centre0) }), 0.02)
+
+        func loss(_ a: Double, _ b: Double) -> Double {
+            var total = 0.0
+            for (i, r) in residual(a, b).enumerated() {
+                let u = abs(r) / scale
+                total += bn[i] * (u <= huber ? 0.5 * u * u : huber * (u - 0.5 * huber))
+            }
+            return total
+        }
+
+        var bestLoss = loss(a, b)
+        for _ in 0..<60 {
+            let r = residual(a, b)
+            let w: [Double] = (0..<bx.count).map { i in
+                let u = abs(r[i]) / scale
+                return u <= huber ? bn[i] : bn[i] * huber / u
+            }
+            var jaa = 0.0, jab = 0.0, jbb = 0.0, ga = 0.0, gb = 0.0
+            for i in 0..<bx.count {
+                let v = a * bx[i] + b
+                guard v > 0, v.isFinite else { continue }
+                let ja = 0.5 * a * bx[i] / v
+                let jb = 0.5 * b / v
+                jaa += w[i] * ja * ja
+                jab += w[i] * ja * jb
+                jbb += w[i] * jb * jb
+                ga += w[i] * ja * r[i]
+                gb += w[i] * jb * r[i]
+            }
+            let det = jaa * jbb - jab * jab
+            guard abs(det) > 1e-18, det.isFinite else { break }
+            let da = (jbb * ga - jab * gb) / det
+            let db = (jaa * gb - jab * ga) / det
+            guard da.isFinite, db.isFinite, abs(da) + abs(db) > 1e-12 else { break }
+
+            var stepped = false
+            var t = 1.0
+            for _ in 0..<20 {
+                let na = clamp(a * exp(t * da), 1e-12, 1e-2)
+                let nb = clamp(b * exp(t * db), 1e-14, 1e-3)
+                let l = loss(na, nb)
+                if l < bestLoss {
+                    a = na; b = nb; bestLoss = l; stepped = true
+                    break
+                }
+                t *= 0.5
+            }
+            if !stepped { break }
         }
         return (a, b)
+    }
+
+    @inline(__always)
+    static func clamp(_ v: Double, _ lo: Double, _ hi: Double) -> Double {
+        guard v.isFinite else { return lo }
+        return min(max(v, lo), hi)
+    }
+
+    /// Ordinary least squares of `v = a·x + b` with per-point weights.
+    static func leastSquaresVar(x: [Double], v: [Double], w: [Double]) -> (Double, Double) {
+        let sw = w.reduce(0, +)
+        guard sw > 0 else { return (0, 0) }
+        var mx = 0.0, mv = 0.0
+        for i in 0..<x.count { mx += w[i] * x[i]; mv += w[i] * v[i] }
+        mx /= sw
+        mv /= sw
+        var sxx = 0.0, sxy = 0.0
+        for i in 0..<x.count {
+            sxx += w[i] * (x[i] - mx) * (x[i] - mx)
+            sxy += w[i] * (x[i] - mx) * (v[i] - mv)
+        }
+        guard sxx > 1e-18 else { return (0, mv) }
+        return (sxy / sxx, mv - sxy / sxx * mx)
+    }
+
+    /// Median of an unsorted array (sorts a copy; the arrays here are <= 40 long).
+    static func median(_ values: [Double]) -> Double {
+        guard !values.isEmpty else { return 0 }
+        return percentileOfSorted(values.sorted(), 0.5)
     }
 
     /// Value at `q` of an already-sorted array (linear interpolation).
@@ -300,7 +385,11 @@ public enum AnselStrength {
     public static let sigmaLow = 0.00369
     public static let sigmaHigh = 0.00721
     public static let strengthLow = 0.70
-    public static let strengthHigh = 0.85
+    /// 0.95, not 1.0: at 1.0 the network's own field is used untouched and every artefact it makes
+    /// is at full weight. It rose from 0.85 on 2026-12-02 with the estimator fix — see the file
+    /// header (the honest sigma leaves 1.4–1.8× more shadow/midtone HF, and the blend cannot make
+    /// that up).
+    public static let strengthHigh = 0.95
 
     /// Linear in log sigma between the anchors, clamped outside them.
     ///
