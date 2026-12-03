@@ -4217,6 +4217,11 @@ extension LoupeController {
             let histogram = try graph.measureHistogram(request.edit, bins: 256,
                                                        headroom: request.ceiling,
                                                        ceiling: HighlightCeiling.current)
+            // 584 — this graph measured a **whole-picture** render, and nothing will ask it for those
+            // source-sized memos again until the next measurement: the frame path is a different
+            // graph on another queue. Hand its caches and idle pool back now instead of keeping a
+            // second 60 MP working set alive beside the frame graph.
+            graph.releaseAllTextures()
             histogramLock.lock()
             pictureRenderUses += 1
             histogramLock.unlock()
