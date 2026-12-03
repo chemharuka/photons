@@ -3715,6 +3715,16 @@ public final class LoupeController: NSViewController, HeadroomSource {
         }
     }
 
+    /// 584 — the diagnostics the bench and the lifecycle acceptance read.
+    ///
+    /// `heldGraphBytesBySlot` is the current frame graph's own accounting (source pass, GMW memos,
+    /// stage cache, atlas, pool, scratch); `liveRenderGraphCount` is the process-wide count. Both are
+    /// read-only and cheap; neither allocates or renders.
+    public var heldGraphBytesBySlot: [String: Int] { frameState.graph?.heldBytesBySlot ?? [:] }
+    public var liveRenderGraphCount: Int { RenderGraph.liveGraphCount }
+    public var peakLiveRenderGraphCount: Int { RenderGraph.peakLiveGraphCount }
+    public var textureAllocatedBytes: Int { frameState.graph?.textureAllocatedBytes ?? 0 }
+
     /// P1b — give this graph's **idle** textures back to the device.
     ///
     /// The idle list exists for one reason: the next frame of the same canvas reuses a texture instead
@@ -5185,9 +5195,13 @@ public final class LoupeController: NSViewController, HeadroomSource {
             // P1b: a different rung of this picture (or another picture) means the graph's idle
             // textures are for a canvas nobody will ask for again. Hand them back *before* the new
             // source is built, not at the same moment as its 483 MB source texture.
-            previous.graph?.releaseIdleTextures()
-            // A new source needs a new graph, so the graph group is deliberately **not** carried
-            // forward here: the `identity` check below then always builds one.
+            //
+            // 584 — and "idle" is not enough for the old graph: the canvas texture the layer is
+            // still showing holds it alive through `canvasTexture`/`lastFrame`, so its stage cache
+            // (≤1.5 GB), atlas and GMW result would ride along beside the new graph. `releaseAll`
+            // drops every cache slot and every *idle* pool texture; the pixels on screen are not in
+            // either (the S4 output is a live frame, not an idle entry), so the present still works.
+            previous.graph?.releaseAllTextures()
         }
         let capabilities = outcome.rung.capabilities
         let usedCache = outcome.cached

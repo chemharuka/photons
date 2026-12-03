@@ -660,6 +660,13 @@ func cmdBench(_ a: Args) throws {
     note(String(format: "frame      p50 %.2f ms  p95 %.2f ms  min %.2f  max %.2f",
                 median(samples), percentile(samples, 0.95), samples.min() ?? 0, samples.max() ?? 0))
     note(String(format: "gpu only   p50 %.2f ms  p95 %.2f ms", median(gpuSamples), percentile(gpuSamples, 0.95)))
+    // 584 — the memory line: every slot this graph is still holding after the measured frames, so a
+    // footprint can be attributed to a memo instead of guessed at. `sourcePass`/`gmw*` are the
+    // source-sized ones; `stageCache`/`atlas`/`poolIdle` are canvas-sized.
+    let slots = graph.heldBytesBySlot
+    let heldMB = slots.keys.sorted().map { "\($0)=\(slots[$0]! / 1_000_000)MB" }.joined(separator: " ")
+    note("held       \(heldMB.isEmpty ? "none" : heldMB)")
+    note("memo       \(graph.heldMemoBytes / 1_000_000) MB / budget \(graph.memoBudget / 1_000_000) MB · liveGraphs \(RenderGraph.liveGraphCount)")
     let budget = 16.7
     let p95 = percentile(samples, 0.95)
     if p95 <= budget {
