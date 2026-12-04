@@ -105,6 +105,69 @@ final class HealDispatchTests: XCTestCase {
         }
     }
 
+    /// 588 — the user's sentence, as an assertion: after a repair, every pixel *outside* the
+    /// spot's bbox must be the frame the same document renders with no heal at all, byte for byte.
+    /// The pre-588 bbox path seeded the output with the wrong (uninitialised) bytes, so the whole
+    /// picture outside the spot was garbage.
+    ///
+    /// Sharpen is off on this document: S3.10 is a spatial USM, so a legitimate change *inside* the
+    /// disk necessarily reaches a few pixels outside the box. The invariant under test is the heal
+    /// stage's: its bytes outside the bbox must be the input's, and the pointwise stages after it
+    /// then cannot move them.
+    func testPixelsOutsideTheSpotBBoxAreTheNoHealFrame() throws {
+        let size = ImageSize(width: 320, height: 240)
+        let graph = try makeGraph(picture(size.width, size.height), identity: "heal-outside")
+        var doc = EditModel.neutral
+        doc.sharpen.amount = 0
+        doc.healSpots = spots(1, Self.layouts[0], size: size)
+        var plainDoc = doc
+        plainDoc.healSpots = []
+        var o = RenderOptions(scale: 1, useCache: false, wantsPixels: true)
+        o.healFullCanvasDispatch = false
+        let healed = try XCTUnwrap(graph.render(doc, options: o).display)
+        let plain = try XCTUnwrap(graph.render(plainDoc, options: RenderOptions(
+            scale: 1, useCache: false, wantsPixels: true)).display)
+
+        // The same rectangle `healBBox` derives: r·(1 + feather) + 1 around the centre, clamped.
+        let short = Double(min(size.width, size.height))
+        let boxes: [(x0: Int, y0: Int, x1: Int, y1: Int)] = doc.migratedHealSpots(sourceSize: size).map { spot in
+            let r = spot.clampedRadius * short
+            let half = r * (1 + max(spot.feather, 0)) + 1
+            let cx = spot.center.x * Double(size.width)
+            let cy = spot.center.y * Double(size.height)
+            return (Int(min(max((cx - half).rounded(.down), 0), Double(size.width))),
+                    Int(min(max((cy - half).rounded(.down), 0), Double(size.height))),
+                    Int(min(max((cx + half).rounded(.up), 0), Double(size.width))),
+                    Int(min(max((cy + half).rounded(.up), 0), Double(size.height))))
+        }
+        XCTAssertFalse(boxes.isEmpty)
+
+        var compared = 0
+        var mismatches = 0
+        var firstMismatch: (Int, Int)?
+        for y in 0..<size.height {
+            for x in 0..<size.width {
+                if boxes.contains(where: { x >= $0.x0 && x < $0.x1 && y >= $0.y0 && y < $0.y1 }) {
+                    continue
+                }
+                let p = (y * size.width + x) * 4
+                compared += 1
+                if healed.rgba[p] != plain.rgba[p] || healed.rgba[p + 1] != plain.rgba[p + 1]
+                    || healed.rgba[p + 2] != plain.rgba[p + 2]
+                    || healed.rgba[p + 3] != plain.rgba[p + 3] {
+                    mismatches += 1
+                    if firstMismatch == nil { firstMismatch = (x, y) }
+                }
+            }
+        }
+        print("588 outside-bbox: \(compared) pixels compared, \(mismatches) differ"
+              + (firstMismatch.map { ", first at \($0.0),\($0.1)" } ?? ""))
+        XCTAssertGreaterThan(compared, 0, "the bbox must not cover the whole frame")
+        XCTAssertEqual(mismatches, 0,
+                       "bbox 之外的像素必须与无 heal 的同一帧逐字节相同"
+                       + (firstMismatch.map { "（首个差异 \($0.0),\($0.1)）" } ?? ""))
+    }
+
     func testZeroSpotsDoNotEncodeThePassAndMatchTheNeutralDocument() throws {
         let size = ImageSize(width: 320, height: 240)
         let graph = try makeGraph(picture(size.width, size.height), identity: "heal-dispatch-empty")
