@@ -2862,7 +2862,11 @@ public final class RenderGraph {
                     currentIsTransient = false
                     continue
                 }
-                let out = try pool.obtain(sourceSize)
+                // 588 — heal's output keeps the input's pixel format. The bbox path seeds it with a
+                // blit, which is only legal between matching formats; and preserving the format also
+                // keeps every pixel outside a spot bit-identical to the no-heal frame instead of
+                // rounding it through half precision.
+                let out = try pool.obtain(sourceSize, format: current.pixelFormat)
                 let consumed = current
                 let consumedIsTransient = currentIsTransient
                 try encodeHeal(cb: cb, into: out, from: current, edit: edit, options: options)
@@ -4073,6 +4077,20 @@ public final class RenderGraph {
 
     private func readback(_ texture: MTLTexture, primaries: OutputPrimaries, bitDepth: Int) -> DisplayImage {
         let w = texture.width, h = texture.height
+        // 588 — a `stopBefore` probe can now hand back a **float32** source-sized texture (the heal
+        // output, when the input to the pass was float32). Read it in its own format instead of
+        // treating its bytes as `Float16`s.
+        if texture.pixelFormat == .rgba32Float {
+            var raw = [Float](repeating: 0, count: w * h * 4)
+            raw.withUnsafeMutableBytes { buf in
+                texture.getBytes(buf.baseAddress!,
+                                 bytesPerRow: w * 4 * MemoryLayout<Float>.size,
+                                 from: MTLRegionMake2D(0, 0, w, h),
+                                 mipmapLevel: 0)
+            }
+            let rgba = raw.map { Float16($0) }
+            return DisplayImage(width: w, height: h, rgba: rgba, primaries: primaries, bitDepth: bitDepth)
+        }
         var raw = [UInt16](repeating: 0, count: w * h * 4)
         raw.withUnsafeMutableBytes { buf in
             texture.getBytes(buf.baseAddress!,
@@ -4266,7 +4284,11 @@ public final class RenderGraph {
             return
         }
 
-        // Everything outside the spots is the input verbatim.
+        // Everything outside the spots is the input verbatim. 588 — `out` must have `src`'s pixel
+        // format for this blit: a texture blit does not convert formats, and S1's source pass hands
+        // heal an `rgba32Float` texture. When the pool handed back `rgba16Float` the copy was
+        // invalid and left the whole frame outside the bboxes as uninitialised memory — the
+        // user-visible 「只有修复所在的正方形是对的」 corruption.
         try blit(cb, from: src, to: out, x: 0, y: 0,
                  width: canvas.width, height: canvas.height)
 
@@ -4300,7 +4322,9 @@ public final class RenderGraph {
         //
         // Ported from LightCraft (MIT) — crates/pipeline/src/spots.rs, heal branch. σ = max(r·0.6, 1)
         // is the one Swift constant; the two Gaussians and the division live in `s1_9_heal.metal`.
-        let scratchTexture = try pool.obtain(canvas)
+        // 588 — the scratch receives the apply pass's output and is blitted back into `out`, so it
+        // must share `out`'s format for the same reason the frame seed does.
+        let scratchTexture = try pool.obtain(canvas, format: out.pixelFormat)
         let lowpass = try kernels.pipeline(file: "s1_9_heal", function: "s1_9_heal_lowpass")
         for (i, spot) in spots.enumerated() {
             guard let box = healBBox(spot, canvas: canvas) else { continue }
@@ -7609,9 +7633,36 @@ final class TexturePool {
 
     var idleCount: Int { free.values.reduce(0) { $0 + $1.count } }
 
+    /// 588 — the idle list is keyed by size **and** pixel format. Before this the key was only the
+    /// size, so a stage that needs a float32 source-sized buffer could not use the pool at all: the
+    /// next `obtain` of the same size would hand that float32 texture to an `rgba16Float` stage and
+    /// vice versa. `rgba16Float` keeps the historical key so its behaviour and counters are unchanged.
+    private func idleKey(_ size: ImageSize, _ format: MTLPixelFormat) -> String {
+        format == .rgba16Float ? size.keyString : "\(size.keyString):\(format.rawValue)"
+    }
+
+    private func idleKey(_ texture: MTLTexture) -> String {
+        idleKey(ImageSize(width: texture.width, height: texture.height), texture.pixelFormat)
+    }
+
+    private static func bytesPerPixel(_ format: MTLPixelFormat) -> Int {
+        switch format {
+        case .rgba32Float, .rgba32Uint, .rgba32Sint: return 16
+        default: return 8
+        }
+    }
+
+    private func bytes(_ size: ImageSize, _ format: MTLPixelFormat) -> Int {
+        size.width * size.height * Self.bytesPerPixel(format)
+    }
+
     func obtain(_ size: ImageSize) throws -> MTLTexture {
-        let key = size.keyString
-        let bytes = size.width * size.height * 8
+        try obtain(size, format: .rgba16Float)
+    }
+
+    func obtain(_ size: ImageSize, format: MTLPixelFormat) throws -> MTLTexture {
+        let key = idleKey(size, format)
+        let bytes = bytes(size, format)
         if bytes > frameBytes { frameBytes = bytes }
         if var list = free[key], let t = list.popLast() {
             if list.isEmpty { free[key] = nil } else { free[key] = list }
@@ -7623,7 +7674,7 @@ final class TexturePool {
             reuses += 1
             return t
         }
-        let desc = MTLTextureDescriptor.texture2DDescriptor(pixelFormat: .rgba16Float,
+        let desc = MTLTextureDescriptor.texture2DDescriptor(pixelFormat: format,
                                                            width: size.width,
                                                            height: size.height,
                                                            mipmapped: false)
@@ -7646,12 +7697,13 @@ final class TexturePool {
     func own(_ texture: MTLTexture) {
         let id = ObjectIdentifier(texture)
         if idle.contains(id) {
-            let key = "\(texture.width)x\(texture.height)"
+            let key = idleKey(texture)
             if let list = free[key], let i = list.firstIndex(where: { $0 === texture }) {
                 var rest = list
                 rest.remove(at: i)
                 if rest.isEmpty { free[key] = nil } else { free[key] = rest }
-                idleBytes -= texture.width * texture.height * 8
+                idleBytes -= bytes(ImageSize(width: texture.width, height: texture.height),
+                                   texture.pixelFormat)
                 if let f = freeOrder.lastIndex(of: key) { freeOrder.remove(at: f) }
             }
             idle.remove(id)
@@ -7670,7 +7722,7 @@ final class TexturePool {
     }
 
     func recycle(_ texture: MTLTexture) {
-        let key = "\(texture.width)x\(texture.height)"
+        let key = idleKey(texture)
         let id = ObjectIdentifier(texture)
         // 438 — a texture this pool never issued is **not** the pool's to circulate. The window canvas
         // cache owns its copies, the backdrop cache owns its low-resolution picture, the decoder owns
@@ -7685,7 +7737,8 @@ final class TexturePool {
         // A texture the graph owns is not the pool's to hand out (P1e), and one that is already idle
         // must not enter the list twice — both would end with two live stages sharing one texture.
         guard owned[id] == nil, !idle.contains(id) else { return }
-        let bytes = texture.width * texture.height * 8
+        let bytes = bytes(ImageSize(width: texture.width, height: texture.height),
+                          texture.pixelFormat)
         idleBytes += bytes
         idle.insert(id)
         free[key, default: []].append(texture)
@@ -7701,7 +7754,8 @@ final class TexturePool {
             guard var list = free[key], !list.isEmpty else { continue }
             let dropped = list.removeFirst()
             if list.isEmpty { free[key] = nil } else { free[key] = list }
-            let bytes = dropped.width * dropped.height * 8
+            let bytes = bytes(ImageSize(width: dropped.width, height: dropped.height),
+                              dropped.pixelFormat)
             idle.remove(ObjectIdentifier(dropped))
             // 438: the identity leaves the pool with the texture. A released `MTLTexture` can be
             // deallocated and its address reused by the next `makeTexture`, so a stale entry here
