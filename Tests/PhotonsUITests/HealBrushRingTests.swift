@@ -231,6 +231,66 @@ final class HealBrushRingTests: XCTestCase {
               + "decode \(decodesBefore) → \(decodeTotal())")
     }
 
+    // MARK: - 5b. the drawn ring sits under the pointer (not mirrored)
+
+    /// The centre of the pixels the ring actually drew, in **view points** (y down).
+    ///
+    /// The ring is two `CAShapeLayer`s, so `ringCenter` alone cannot catch a layer-geometry mirror:
+    /// both the stored centre and the getter can agree while the path is painted upside down. This
+    /// renders the ring's layer tree and reads the red stroke back, which is the coordinate the eye
+    /// sees. `CGBitmapContext`'s first memory row is the top row, so a memory row **is** a view y.
+    private func drawnRingCenter(_ ring: BrushRingView) throws -> CGPoint? {
+        let width = Int(ring.bounds.width.rounded())
+        let height = Int(ring.bounds.height.rounded())
+        guard width > 1, height > 1, let layer = ring.layer else { return nil }
+        var pixels = [UInt8](repeating: 0, count: width * height * 4)
+        let space = CGColorSpaceCreateDeviceRGB()
+        let context = try XCTUnwrap(CGContext(
+            data: &pixels, width: width, height: height, bitsPerComponent: 8,
+            bytesPerRow: width * 4, space: space,
+            bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue))
+        layer.render(in: context)
+
+        var minX = width, maxX = -1, minY = height, maxY = -1
+        for y in 0..<height {
+            for x in 0..<width {
+                let i = (y * width + x) * 4
+                let r = pixels[i], g = pixels[i + 1], b = pixels[i + 2], a = pixels[i + 3]
+                guard a > 20, r > 80, r > g + 30, r > b + 30 else { continue }
+                minX = min(minX, x); maxX = max(maxX, x)
+                minY = min(minY, y); maxY = max(maxY, y)
+            }
+        }
+        guard maxX >= minX, maxY >= minY else { return nil }
+        return CGPoint(x: CGFloat(minX + maxX + 1) / 2,
+                       y: CGFloat(minY + maxY + 1) / 2)
+    }
+
+    /// 587 — the reported under/over mirror. Both points are deliberately off the vertical centre:
+    /// a ring that is flipped about `height / 2` lands at the *other* one, ~50 % of the canvas away.
+    func testTheDrawnRingIsUnderThePointerAtBothHeights() throws {
+        let (loupe, session) = try makeLoupe()
+        session.healTool = true
+        session.healRadius = 0.15
+        let bounds = loupe.canvasView.bounds
+
+        for fraction in [0.25, 0.75] {
+            let point = CGPoint(x: bounds.width * 0.40, y: bounds.height * CGFloat(fraction))
+            loupe.pointerMoved(to: point)
+            CropUITestSupport.pump(0.02)
+
+            XCTAssertTrue(loupe.healRingIsVisible, "修复 打开且指针在画布上时圈必须在")
+            let drawn = try XCTUnwrap(try drawnRingCenter(loupe.canvasView.brushRing),
+                                      "the ring layer drew no pixels at y=\(fraction)")
+            XCTAssertEqual(drawn.x, point.x, accuracy: 1,
+                           "圈心的 x 必须就是指针的 x")
+            XCTAssertEqual(drawn.y, point.y, accuracy: 1,
+                           "圈心画在 y=\(drawn.y)，指针在 y=\(point.y)：环是上下镜像的")
+            print(String(format: "RING drawn center=(%.1f,%.1f) pointer=(%.1f,%.1f) h=%.1f",
+                         drawn.x, drawn.y, point.x, point.y, bounds.height))
+        }
+    }
+
     // MARK: - 5. the click keeps it and the tool takes it away
 
     func testTheRingSurvivesTheClickAndDisappearsWithTheTool() throws {
