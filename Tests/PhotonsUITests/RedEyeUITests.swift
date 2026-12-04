@@ -174,10 +174,12 @@ final class RedEyeUITests: XCTestCase {
             XCTAssertTrue(source.contains(identifier), "缺 \(identifier)")
         }
         XCTAssertTrue(source.contains("RedEye.radiusPointsRange"), "半径滑杆的 0.5…8 pt 行程")
-        XCTAssertTrue(source.contains("HealToolMode.allCases"), "修复 / 红眼 分段")
+        XCTAssertTrue(source.contains("HealToolMode.allCases"), "修复 / 红眼 两个入口")
         XCTAssertTrue(source.contains("点一下修一只红眼；拖动连续修补"))
-        // The pre-229 heal controls stay where they were.
-        XCTAssertTrue(source.contains("inspector.heal.tool"))
+        // 586 — 红眼 is an entry button (eye glyph), not a segment, and the first row's old id is
+        // gone; the pre-229 修复 mode picker and per-spot controls stay.
+        XCTAssertTrue(source.contains("inspector.heal.arm.redeye"), "红眼 入口带自己的读回点")
+        XCTAssertFalse(source.contains("inspector.heal.tool"), "第一行不再可点")
         XCTAssertTrue(source.contains("inspector.heal.mode"))
     }
 
