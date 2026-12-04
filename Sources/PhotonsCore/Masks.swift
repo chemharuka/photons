@@ -1502,6 +1502,26 @@ public struct MaskCanvasMapping: Sendable, Equatable {
         self.quarterTurns = geometry.quarterTurns
     }
 
+    /// The **photograph's own rectangle** in canvas pixels: where this frame's picture is drawn,
+    /// half-open `[x0, x1) × [y0, y1)`.
+    ///
+    /// `content` is the picture's size and `origin` its top-left, so this is the image of the crop
+    /// frame — the one rectangle a mask may have coverage in. With no window it is the letterboxed
+    /// content rect (what every pre-window caller had); at a 1:1 **window** it is the picture inside
+    /// the window, i.e. the whole canvas when the window lies inside the photograph and only part of
+    /// it when the window reaches past the frame. The `matte`/background the loupe shows around a
+    /// small picture is *outside* this rect, and a mask evaluated against the window instead of the
+    /// picture would paint it (589).
+    ///
+    /// The left/top edge is the first **canvas** pixel whose centre maps inside the frame:
+    /// `pixel + ½ − origin ≥ 0 ⟺ pixel ≥ origin − ½`, hence the outward `ceil`.
+    public var photoRect: MaskRect {
+        let x0 = Int((originX - 0.5).rounded(.up))
+        let y0 = Int((originY - 0.5).rounded(.up))
+        return MaskRect(x0: x0, y0: y0,
+                        x1: x0 + content.width, y1: y0 + content.height)
+    }
+
     /// Continuous canvas pixel centre-space position of a normalised source point. Points outside
     /// the crop map outside the content rectangle (they are clipped later, not clamped — clamping
     /// here would fold a mask that lives entirely outside the crop onto the visible frame).
@@ -1712,18 +1732,31 @@ public enum MaskBounds {
     ///
     /// · **Inversion**, at either level. `canvasRect` bounds the *shape's support*, but an inverted
     ///   mask covers everything outside that support (`1 − 0 = opacity`), so the honest box is the
-    ///   canvas. Same for an inverted component. (This is also why `canvasRect` alone is not usable
-    ///   as a tiling region for an inverted mask — a cost this function already refuses to pay.)
+    ///   whole picture. Same for an inverted component. (This is also why `canvasRect` alone is not
+    ///   usable as a tiling region for an inverted mask — a cost this function already refuses to
+    ///   pay.)
     /// · **No bound at all** (`canvasRect == nil`: an unsupported kind, or a box entirely outside the
-    ///   canvas). `nil` means "nothing to say", not "nothing to draw", so it also answers the canvas.
+    ///   canvas). `nil` means "nothing to say", not "nothing to draw", so it also answers the whole
+    ///   picture.
     ///
     /// A box that is too large costs time; a box that is too small costs pixels. Every uncertain
-    /// branch here therefore answers the canvas.
+    /// branch here therefore answers the whole picture — never the canvas, whose matte is not part of
+    /// the photograph (589).
     public static func rasterRect(for mask: Mask, mapping: MaskCanvasMapping) -> MaskRect {
-        let full = MaskRect(0, 0, mapping.canvas.width, mapping.canvas.height)
-        guard mask.isEnabled, !mask.components.isEmpty else { return full }
-        if mask.invert || mask.components.contains(where: { $0.invert }) { return full }
-        return canvasRect(for: mask, mapping: mapping) ?? full
+        // 589 — every mask is a predicate over the **photograph**, so its coverage can only exist
+        // inside the picture's own rect. The canvas of a windowed render also holds matte (a 0.5×
+        // camera's window is larger than the photo, a `.document` box holds the crop's surround):
+        // evaluating a linear/inverted/content mask there painted the matte solid red with a hard
+        // edge at the photo boundary. Clipping the raster box to `photoRect` is what makes the
+        // kernel's own "outside the box ⇒ exactly +0.0" rule answer `coverage == 0` outside the
+        // photo — the same clip the overlay's `mix(_, _, 0)` needs to leave those pixels byte-exact.
+        let picture = mapping.photoRect.clamped(to: mapping.canvas)
+        guard mask.isEnabled, !mask.components.isEmpty else { return picture }
+        if mask.invert || mask.components.contains(where: { $0.invert }) { return picture }
+        guard let box = canvasRect(for: mask, mapping: mapping) else { return picture }
+        let x0 = max(box.x0, picture.x0), y0 = max(box.y0, picture.y0)
+        let x1 = min(box.x1, picture.x1), y1 = min(box.y1, picture.y1)
+        return x1 > x0 && y1 > y0 ? MaskRect(x0: x0, y0: y0, x1: x1, y1: y1) : .empty
     }
 
     /// `∪ bounds(m)` for a set of masks — the dirty rectangle of a stage (§3.4 step 2).
