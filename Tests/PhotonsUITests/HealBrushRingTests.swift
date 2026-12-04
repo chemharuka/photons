@@ -231,6 +231,87 @@ final class HealBrushRingTests: XCTestCase {
               + "decode \(decodesBefore) → \(decodeTotal())")
     }
 
+    // MARK: - 5b. the drawn ring sits under the pointer (not mirrored)
+
+    /// The centre of the pixels the ring actually drew, in **top-down bitmap points**.
+    ///
+    /// `ringCenter` alone cannot catch a layer-geometry mirror: the stored centre and the getter can
+    /// agree while the path is painted upside down. Rendering `loupe.view.layer` — not
+    /// `canvasView.layer` — is what makes the test faithful: `CALayer.render(in:)` treats its
+    /// receiver as the root and ignores the receiver's own `isGeometryFlipped`, and the canvas'
+    /// flip is exactly the one that turns the ring into the reported y-mirror. Rendering the
+    /// canvas' superlayer keeps the canvas as a **sublayer**, so its flip (and the ring's own)
+    /// apply the same way the window server applies them. `CGBitmapContext`'s first memory row is
+    /// the top row, so a memory row **is** a top-down y.
+    private func drawnRingCenter(in layer: CALayer?, width: Int, height: Int) throws -> CGPoint? {
+        guard width > 1, height > 1, let layer else { return nil }
+        var pixels = [UInt8](repeating: 0, count: width * height * 4)
+        let space = CGColorSpaceCreateDeviceRGB()
+        let context = try XCTUnwrap(CGContext(
+            data: &pixels, width: width, height: height, bitsPerComponent: 8,
+            bytesPerRow: width * 4, space: space,
+            bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue))
+        layer.render(in: context)
+
+        var minX = width, maxX = -1, minY = height, maxY = -1
+        for y in 0..<height {
+            for x in 0..<width {
+                let i = (y * width + x) * 4
+                let r = Int(pixels[i]), g = Int(pixels[i + 1])
+                let b = Int(pixels[i + 2]), a = Int(pixels[i + 3])
+                guard a > 20, r > 80, r > g + 30, r > b + 30 else { continue }
+                minX = min(minX, x); maxX = max(maxX, x)
+                minY = min(minY, y); maxY = max(maxY, y)
+            }
+        }
+        guard maxX >= minX, maxY >= minY else { return nil }
+        return CGPoint(x: CGFloat(minX + maxX + 1) / 2,
+                       y: CGFloat(minY + maxY + 1) / 2)
+    }
+
+    /// 587 — the reported under/over mirror. Both points are deliberately off the vertical centre:
+    /// a ring that is flipped about `height / 2` lands at the *other* one, ~50 % of the canvas away.
+    /// The last round's test rendered `brushRing.layer` alone and was therefore green while the app
+    /// was still mirrored; this one renders the real hierarchy (canvas inside `loupe.view`).
+    func testTheDrawnRingIsUnderThePointerAtBothHeights() throws {
+        let (loupe, session) = try makeLoupe()
+        session.healTool = true
+        session.healRadius = 0.15
+        let canvas = loupe.canvasView
+        let host = loupe.view
+        let bounds = canvas.bounds
+
+        // The loupe's chrome (crop frame, HUDs, status chip) lives in the same host layer and none
+        // of it is the ring. Take it out of the render so the red bbox is the ring and only the ring.
+        let siblings = host.subviews.filter { $0 !== canvas }.map { ($0, $0.isHidden) }
+        siblings.forEach { $0.0.isHidden = true }
+        defer { siblings.forEach { $0.0.isHidden = $0.1 } }
+
+        for fraction in [0.25, 0.75] {
+            let point = CGPoint(x: bounds.width * 0.40, y: bounds.height * CGFloat(fraction))
+            loupe.pointerMoved(to: point)
+            CropUITestSupport.pump(0.02)
+
+            XCTAssertTrue(loupe.healRingIsVisible, "修复 打开且指针在画布上时圈必须在")
+            let hostBounds = host.bounds
+            let drawn = try XCTUnwrap(try drawnRingCenter(
+                in: host.layer,
+                width: Int(hostBounds.width.rounded()),
+                height: Int(hostBounds.height.rounded())),
+                "the ring layer drew no pixels at y=\(fraction)")
+            // The bitmap is top-down; the host is a normal (unflipped) view, so its converted
+            // y must be mirrored once to reach the bitmap's row.
+            let inHost = canvas.convert(point, to: host)
+            let expected = CGPoint(x: inHost.x, y: hostBounds.height - inHost.y)
+            XCTAssertEqual(drawn.x, expected.x, accuracy: 1,
+                           "圈心的 x 必须就是指针的 x")
+            XCTAssertEqual(drawn.y, expected.y, accuracy: 1,
+                           "圈心画在 y=\(drawn.y)，指针在 y=\(expected.y)：环是上下镜像的")
+            print(String(format: "RING drawn center=(%.1f,%.1f) pointer=(%.1f,%.1f) h=%.1f",
+                         drawn.x, drawn.y, expected.x, expected.y, bounds.height))
+        }
+    }
+
     // MARK: - 5. the click keeps it and the tool takes it away
 
     func testTheRingSurvivesTheClickAndDisappearsWithTheTool() throws {

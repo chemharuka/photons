@@ -1409,6 +1409,10 @@ extension LoupeController {
     /// Redraw the ring from the current radius and pointer. Pure overlay work: no render request,
     /// no decode, no history.
     func refreshHealRing() {
+        // 587 — `viewPoint → canvasPoint` is the event's `convert(_:from: nil)`, already applied when
+        // `pointerMoved(to:)` stored `pointerCanvasPoint`: both sides are view points, y **down**.
+        // `BrushRingView` shares that same flipped space (its own layers contribute no flip), so the
+        // stored point is used as-is — one conversion, no `height - y`.
         guard session?.healTool == true,
               let point = pointerCanvasPoint,
               let radius = healRingRadiusInPoints else {
