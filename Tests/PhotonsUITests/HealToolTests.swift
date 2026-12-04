@@ -126,8 +126,11 @@ final class HealToolTests: XCTestCase {
     func testTheHealCardCarriesTheHealToolAndItsRows() throws {
         let heal = try Self.source("Sources/PhotonsUI/HealCardPanel.swift")
         XCTAssertTrue(heal.contains("InspectorCardShell"), "修复卡要用同一套卡头与玻璃底")
-        XCTAssertTrue(heal.contains("inspector.heal.tool"),
-                      "工具按钮带读回点，--ui-smoke 才能证明它在树里")
+        // 586 — the entry moved to the second row, so the old first-row id must be gone.
+        XCTAssertFalse(heal.contains("inspector.heal.tool"),
+                       "第一行是状态，不再有可点的 inspector.heal.tool")
+        XCTAssertTrue(heal.contains("inspector.heal.arm.heal"), "修复 入口带自己的读回点")
+        XCTAssertTrue(heal.contains("inspector.heal.arm.redeye"), "红眼 入口带自己的读回点")
         XCTAssertTrue(heal.contains("session.deleteHealSpot(spot.id)"), "每一行可以删除")
         XCTAssertTrue(heal.contains("session.setHealRadius("), "每一行可以调半径")
 
@@ -181,10 +184,13 @@ final class HealToolTests: XCTestCase {
         XCTAssertTrue(maskSource.contains("newMaskMenu"), "空蒙版卡仍保留新建入口")
 
         // 3. the empty card is usable: click the real button, through its own probe's frame.
-        let tool = try XCTUnwrap(Self.view(of: "HealToolProbe", in: host))
-        XCTAssertFalse((tool as? HealToolProbe)?.isArmed ?? true)
+        let tool = try XCTUnwrap(Self.view(withAccessibilityID: "inspector.heal.arm.heal", in: host)
+                                    as? HealToolProbe)
+        XCTAssertEqual(tool.mode, .heal)
+        XCTAssertFalse(tool.isArmed)
         Self.click(tool, in: window)
         XCTAssertTrue(s.healTool, "空修复卡上的「修复」按钮必须可点")
+        XCTAssertEqual(s.healToolMode, .heal)
         XCTAssertEqual(s.maskTool, .off, "修复与画笔互斥")
 
         // 4. a click on the canvas lands the row in 修复, not in 蒙版.
@@ -208,6 +214,79 @@ final class HealToolTests: XCTestCase {
                      "蒙版卡里不应出现修复卡")
         XCTAssertFalse(maskSource.contains("inspector.heal."),
                        "蒙版卡里不应出现任何 inspector.heal.* 节点")
+    }
+
+    // MARK: - 4. 586: status row + two entry buttons
+
+    /// A — the first row is a read-only status line, and both icon+label entries exist inside the
+    /// card. The AX identifiers come from each entry's own probe because `swift test` is not a
+    /// trusted accessibility client.
+    func testTheFirstRowIsStatusAndBothArmButtonsAreInsideTheCard() throws {
+        let s = session()
+        let (window, host) = Self.host(HealCardPanel(session: s),
+                                       size: CGSize(width: 330, height: 500))
+        defer { window.contentView = nil }
+
+        let identifiers = Self.allViews(in: host).compactMap { $0.accessibilityIdentifier() }
+        XCTAssertFalse(identifiers.contains("inspector.heal.tool"),
+                       "第一行不再发布 inspector.heal.tool：\(identifiers)")
+
+        let heal = try XCTUnwrap(Self.view(withAccessibilityID: "inspector.heal.arm.heal", in: host)
+                                    as? HealToolProbe)
+        let redeye = try XCTUnwrap(Self.view(withAccessibilityID: "inspector.heal.arm.redeye", in: host)
+                                      as? HealToolProbe)
+        XCTAssertEqual(heal.mode, .heal)
+        XCTAssertEqual(redeye.mode, .redeye)
+        XCTAssertFalse(heal.isArmed)
+        XCTAssertFalse(redeye.isArmed)
+
+        let card = host.bounds
+        for probe in [heal, redeye] {
+            let frame = probe.convert(probe.bounds, to: host)
+            XCTAssertFalse(frame.isEmpty, "\(probe.mode) 入口必须有可点的 frame")
+            XCTAssertTrue(card.contains(frame), "\(probe.mode) 入口必须在卡片内：\(frame) / \(card)")
+        }
+        let healFrame = heal.convert(heal.bounds, to: host)
+        let redeyeFrame = redeye.convert(redeye.bounds, to: host)
+        XCTAssertEqual(healFrame.midY, redeyeFrame.midY, accuracy: 0.5, "两个入口在同一行")
+        XCTAssertLessThan(healFrame.minX, redeyeFrame.minX, "修复在左、红眼在右")
+    }
+
+    /// B — either entry arms the one spot tool with its preset; clicking the active entry again
+    /// disarms it; the two highlighted states are mutually exclusive.
+    func testEitherArmButtonArmsItsPresetAndClickingItAgainDisarms() throws {
+        let s = session()
+        s.maskTool = .brush
+        let (window, host) = Self.host(HealCardPanel(session: s),
+                                       size: CGSize(width: 330, height: 500))
+        defer { window.contentView = nil }
+
+        let heal = try XCTUnwrap(Self.view(withAccessibilityID: "inspector.heal.arm.heal", in: host)
+                                    as? HealToolProbe)
+        let redeye = try XCTUnwrap(Self.view(withAccessibilityID: "inspector.heal.arm.redeye", in: host)
+                                      as? HealToolProbe)
+
+        Self.click(heal, in: window)
+        Self.settle(host)
+        XCTAssertTrue(s.healTool, "点「修复」= 开工具")
+        XCTAssertEqual(s.healToolMode, .heal)
+        XCTAssertEqual(s.maskTool, .off, "开修复时画笔必须关掉")
+        XCTAssertTrue(heal.isArmed)
+        XCTAssertFalse(redeye.isArmed, "两个入口互斥高亮")
+
+        Self.click(redeye, in: window)
+        Self.settle(host)
+        XCTAssertTrue(s.healTool, "点「红眼」= 同一个工具切到红眼预设")
+        XCTAssertEqual(s.healToolMode, .redeye)
+        XCTAssertEqual(s.maskTool, .off)
+        XCTAssertFalse(heal.isArmed, "两个入口互斥高亮")
+        XCTAssertTrue(redeye.isArmed)
+
+        Self.click(redeye, in: window)
+        Self.settle(host)
+        XCTAssertFalse(s.healTool, "再点已激活的入口 = 关掉工具")
+        XCTAssertFalse(heal.isArmed)
+        XCTAssertFalse(redeye.isArmed)
     }
 
     // MARK: - helpers
@@ -243,6 +322,26 @@ final class HealToolTests: XCTestCase {
             if let found = view(of: className, in: child) { return found }
         }
         return nil
+    }
+
+    private static func allViews(in root: NSView) -> [NSView] {
+        var out = [root]
+        for child in root.subviews { out += allViews(in: child) }
+        return out
+    }
+
+    private static func view(withAccessibilityID id: String, in root: NSView) -> NSView? {
+        if root.accessibilityIdentifier() == id { return root }
+        for child in root.subviews {
+            if let found = view(withAccessibilityID: id, in: child) { return found }
+        }
+        return nil
+    }
+
+    private static func settle(_ host: NSView) {
+        host.layoutSubtreeIfNeeded()
+        RunLoop.current.run(until: Date().addingTimeInterval(0.1))
+        host.layoutSubtreeIfNeeded()
     }
 
     /// A real left click at the covered view's centre. The probe's `hitTest` is nil, so the event
