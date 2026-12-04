@@ -1411,7 +1411,8 @@ extension LoupeController {
     func refreshHealRing() {
         // 587 — `viewPoint → canvasPoint` is the event's `convert(_:from: nil)`, already applied when
         // `pointerMoved(to:)` stored `pointerCanvasPoint`: both sides are view points, y **down**.
-        // This call adds no second flip; the one layer-geometry flip lives in `BrushRingView`.
+        // `BrushRingView` shares that same flipped space (its own layers contribute no flip), so the
+        // stored point is used as-is — one conversion, no `height - y`.
         guard session?.healTool == true,
               let point = pointerCanvasPoint,
               let radius = healRingRadiusInPoints else {

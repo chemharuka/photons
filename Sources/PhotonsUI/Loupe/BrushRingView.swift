@@ -70,6 +70,9 @@ public final class BrushRingView: NSView {
         storedCenter = center
         storedDiameter = diameter
         isHidden = false
+        // `layout()` is not guaranteed to run when a hidden view is shown; the geometry the draw
+        // needs is therefore established here, on every move, not only in the layout pass.
+        syncLayerGeometry()
         updatePaths()
     }
 
@@ -84,21 +87,32 @@ public final class BrushRingView: NSView {
 
     public override func layout() {
         super.layout()
-        // 587 — the view is flipped, so its backing layer is a y-down container for the two shapes.
-        // A `CAShapeLayer`'s own `path` is still painted in the layer's unflipped (y-up) space,
-        // though: without the same flip on the shapes the ring is mirrored about the canvas' midline
-        // (mouse at 25 % height drew the circle at 75 %). The path below is already written in the
-        // y-down view points `ringCenter` stores, so these two flips are the **whole** conversion —
-        // no `height - y` arithmetic anywhere.
-        layer?.isGeometryFlipped = isFlipped
-        outer.isGeometryFlipped = isFlipped
-        inner.isGeometryFlipped = isFlipped
+        syncLayerGeometry()
+        updatePaths()
+    }
+
+    /// 587 — put the ring in the **canvas' own flipped space**, once.
+    ///
+    /// `brushRing` is a subview of `LoupeCanvasView` (`frame = canvasView.bounds`), and the canvas'
+    /// backing layer is geometry-flipped (`LoupeCanvasView.isFlipped`), so a canvas point with
+    /// `y = 0` at the top is already the coordinate the path below is written in. The ring must
+    /// therefore contribute **no extra flip of its own**: its backing layer and both shape layers
+    /// stay unflipped, and the canvas' flip is the whole `viewPoint → screen` conversion.
+    ///
+    /// The previous `layer.isGeometryFlipped = isFlipped` was a self-flip on top of the canvas flip.
+    /// Measured in the real window (587 round 2): with that flip the ring landed at
+    /// `screenY = canvasHeight − pointerY`, i.e. the reported mirror. A subview's backing layer is
+    /// also touched by AppKit, so the flip is now forced **false** here and in `show(...)` rather
+    /// than left to `layout()` (which does not run when a hidden view is merely made visible).
+    private func syncLayerGeometry() {
+        layer?.isGeometryFlipped = false
+        outer.isGeometryFlipped = false
+        inner.isGeometryFlipped = false
         let scale = window?.backingScaleFactor ?? 2
         outer.contentsScale = scale
         inner.contentsScale = scale
         outer.frame = bounds
         inner.frame = bounds
-        updatePaths()
     }
 
     private func updatePaths() {
