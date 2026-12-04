@@ -84,9 +84,15 @@ public final class BrushRingView: NSView {
 
     public override func layout() {
         super.layout()
-        // The canvas is flipped, so the layers' geometry is too; the path below is written in the
-        // same y-down coordinates `ringCenter` uses.
+        // 587 — the view is flipped, so its backing layer is a y-down container for the two shapes.
+        // A `CAShapeLayer`'s own `path` is still painted in the layer's unflipped (y-up) space,
+        // though: without the same flip on the shapes the ring is mirrored about the canvas' midline
+        // (mouse at 25 % height drew the circle at 75 %). The path below is already written in the
+        // y-down view points `ringCenter` stores, so these two flips are the **whole** conversion —
+        // no `height - y` arithmetic anywhere.
         layer?.isGeometryFlipped = isFlipped
+        outer.isGeometryFlipped = isFlipped
+        inner.isGeometryFlipped = isFlipped
         let scale = window?.backingScaleFactor ?? 2
         outer.contentsScale = scale
         inner.contentsScale = scale
