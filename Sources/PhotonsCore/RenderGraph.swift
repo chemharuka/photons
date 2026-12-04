@@ -3353,7 +3353,7 @@ public final class RenderGraph {
         guard let finalTexture = finish else { throw RenderError.executeFailed("no display output") }
 
         if options.wantsPixels {
-            let pixels = readback(finalTexture, primaries: options.display.primaries, bitDepth: options.display.bitDepth)
+            let pixels = try readback(finalTexture, primaries: options.display.primaries, bitDepth: options.display.bitDepth)
             // The overlay's slot texture is the graph's (see `recycle(output:)`); recycling it here
             // would hand the next frame's stages a texture the slot still points at.
             if showMaskEntry?.texture !== finalTexture { pool.recycle(finalTexture) }
@@ -4075,30 +4075,94 @@ public final class RenderGraph {
         }
     }
 
-    private func readback(_ texture: MTLTexture, primaries: OutputPrimaries, bitDepth: Int) -> DisplayImage {
+    /// Bytes one pixel occupies, for the formats a `stopBefore` probe can hand back. The row stride
+    /// below is derived from this rather than assumed: `rgba16Float` is 8 B and `rgba32Float` is 16 B,
+    /// so a hard-coded `width * 4` underruns the latter by half and `getBytes` reads past the buffer.
+    private static func readbackBytesPerPixel(_ format: MTLPixelFormat) -> Int? {
+        switch format {
+        case .rgba32Float: return 16
+        case .rgba16Float: return 8
+        default: return nil
+        }
+    }
+
+    /// 590 — read a texture the CPU can see.
+    ///
+    /// `getBytes` is only valid on a texture the device keeps CPU-visible. The probe path can end on
+    /// the source pass or S1.5's result, and both are `.private` (`rgba32Float` / `rgba16Float`), so
+    /// calling `getBytes` there is the SIGSEGV inside `AGXMetal`'s twiddle copy. Those go through a
+    /// blit into a shared staging buffer first; `.shared` textures keep the direct read.
+    ///
+    /// The staging row stride is aligned the way `MTLBlitCommandEncoder` requires on macOS (256 B),
+    /// then rows are packed tightly into the returned buffer.
+    private func readTextureBytes(_ texture: MTLTexture) throws -> [UInt8] {
+        guard let bytesPerPixel = Self.readbackBytesPerPixel(texture.pixelFormat) else {
+            throw RenderError.executeFailed(
+                "readback: unsupported pixel format \(texture.pixelFormat.rawValue)")
+        }
         let w = texture.width, h = texture.height
-        // 588 — a `stopBefore` probe can now hand back a **float32** source-sized texture (the heal
-        // output, when the input to the pass was float32). Read it in its own format instead of
-        // treating its bytes as `Float16`s.
-        if texture.pixelFormat == .rgba32Float {
-            var raw = [Float](repeating: 0, count: w * h * 4)
-            raw.withUnsafeMutableBytes { buf in
+        let tightRow = w * bytesPerPixel
+        if texture.storageMode != .private {
+            var bytes = [UInt8](repeating: 0, count: tightRow * h)
+            bytes.withUnsafeMutableBytes { buf in
                 texture.getBytes(buf.baseAddress!,
-                                 bytesPerRow: w * 4 * MemoryLayout<Float>.size,
+                                 bytesPerRow: tightRow,
                                  from: MTLRegionMake2D(0, 0, w, h),
                                  mipmapLevel: 0)
             }
-            let rgba = raw.map { Float16($0) }
-            return DisplayImage(width: w, height: h, rgba: rgba, primaries: primaries, bitDepth: bitDepth)
+            return bytes
         }
-        var raw = [UInt16](repeating: 0, count: w * h * 4)
-        raw.withUnsafeMutableBytes { buf in
-            texture.getBytes(buf.baseAddress!,
-                             bytesPerRow: w * 4 * MemoryLayout<UInt16>.size,
-                             from: MTLRegionMake2D(0, 0, w, h),
-                             mipmapLevel: 0)
+        let alignedRow = (tightRow + 255) & ~255
+        guard let staging = device.makeBuffer(length: alignedRow * h, options: .storageModeShared),
+              let cb = queue.makeCommandBuffer(),
+              let blit = cb.makeBlitCommandEncoder() else {
+            throw RenderError.commandBufferFailed
         }
-        let rgba = raw.map { Float16(bitPattern: $0) }
+        blit.copy(from: texture, sourceSlice: 0, sourceLevel: 0,
+                  sourceOrigin: MTLOrigin(x: 0, y: 0, z: 0),
+                  sourceSize: MTLSize(width: w, height: h, depth: 1),
+                  to: staging, destinationOffset: 0,
+                  destinationBytesPerRow: alignedRow,
+                  destinationBytesPerImage: alignedRow * h)
+        blit.endEncoding()
+        cb.commit()
+        cb.waitUntilCompleted()
+        if let err = cb.error { throw RenderError.executeFailed(err.localizedDescription) }
+        let source = staging.contents().assumingMemoryBound(to: UInt8.self)
+        var bytes = [UInt8](repeating: 0, count: tightRow * h)
+        bytes.withUnsafeMutableBytes { buffer in
+            let destination = buffer.baseAddress!.assumingMemoryBound(to: UInt8.self)
+            for row in 0..<h {
+                memcpy(destination + row * tightRow, source + row * alignedRow, tightRow)
+            }
+        }
+        return bytes
+    }
+
+    private func readback(_ texture: MTLTexture, primaries: OutputPrimaries, bitDepth: Int) throws
+        -> DisplayImage {
+        let w = texture.width, h = texture.height
+        let bytes = try readTextureBytes(texture)
+        let pixelCount = w * h * 4
+        var rgba = [Float16](repeating: 0, count: pixelCount)
+        switch texture.pixelFormat {
+        case .rgba32Float:
+            bytes.withUnsafeBytes { raw in
+                for i in 0..<pixelCount {
+                    rgba[i] = Float16(raw.loadUnaligned(fromByteOffset: i * 4, as: Float.self))
+                }
+            }
+        case .rgba16Float:
+            bytes.withUnsafeBytes { raw in
+                for i in 0..<pixelCount {
+                    let bits = raw.loadUnaligned(fromByteOffset: i * 2, as: UInt16.self)
+                    rgba[i] = Float16(bitPattern: bits)
+                }
+            }
+        default:
+            throw RenderError.executeFailed(
+                "readback: unsupported decode for pixel format \(texture.pixelFormat.rawValue)")
+        }
         return DisplayImage(width: w, height: h, rgba: rgba, primaries: primaries, bitDepth: bitDepth)
     }
 

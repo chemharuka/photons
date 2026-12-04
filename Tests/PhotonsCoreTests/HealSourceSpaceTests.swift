@@ -63,10 +63,33 @@ final class HealSourceSpaceTests: XCTestCase {
 
     private func display(_ graph: RenderGraph, _ edit: EditModel) throws -> DisplayImage {
         let options = RenderOptions(scale: 1, useCache: false, wantsPixels: true)
-        return try XCTUnwrap(graph.render(edit, options: options).display)
+        let image = try XCTUnwrap(graph.render(edit, options: options).display)
+        assertFinite(image, "display")
+        return image
     }
 
-    private static func code(_ v: Float16) -> Int { Int((Double(v) * 255).rounded()) }
+    /// 590 — a probe that ends on a private texture used to hand back garbage or crash in
+    /// `getBytes`; once the readback is fixed a non-finite pixel is a *measurement*, not a reason to
+    /// trap in `Int(...)`. Report its coordinate and carry on, so every assertion still runs.
+    private func assertFinite(_ image: DisplayImage, _ label: String) {
+        for y in 0..<image.height {
+            for x in 0..<image.width {
+                let o = (y * image.width + x) * 4
+                for c in 0..<4 {
+                    let v = image.rgba[o + c]
+                    if !v.isFinite {
+                        XCTFail("\(label): non-finite pixel \(v) at (\(x), \(y)) channel \(c)")
+                        return
+                    }
+                }
+            }
+        }
+    }
+
+    private static func code(_ v: Float16) -> Int {
+        guard v.isFinite else { return 0 }
+        return Int((Double(v) * 255).rounded())
+    }
 
     /// The spot in S1 source coordinates: the blemish's centre, a disk big enough to hold it, and a
     /// source one disk to the right — the same shape every rotation test uses.
@@ -123,7 +146,9 @@ final class HealSourceSpaceTests: XCTestCase {
         doc.healSpots = spot.map { [$0] } ?? []
         let options = RenderOptions(scale: 1, useCache: false, wantsPixels: true,
                                     stopBefore: .geometry)
-        return try XCTUnwrap(graph.render(doc, options: options).display)
+        let image = try XCTUnwrap(graph.render(doc, options: options).display)
+        assertFinite(image, "S1 source at \(geometry.rotationDegrees)°/q\(geometry.quarterTurns)")
+        return image
     }
 
     func testTheSameSourceRegionIsRepairedAtEveryRotation() throws {
