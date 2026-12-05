@@ -40,7 +40,9 @@ final class HistogramStoreTests: XCTestCase {
                              hdrBins: (0..<Histogram.hdrBinCount).map { ($0 &+ seed) % 13 },
                              clippedHDR: Double(seed) / 1000,
                              clippedScreen: Double(seed) / 2000,
-                             clippedBlack: Double(seed) / 5000)
+                             clippedBlack: Double(seed) / 5000,
+                             // 596: distinct per channel, so a lost field cannot look equal.
+                             belowZero: seed * 7)
         }
         return Histogram(binCount: bins, sampleCount: 12_345,
                          canvas: ImageSize(width: 1500, height: 1000),
@@ -72,6 +74,9 @@ final class HistogramStoreTests: XCTestCase {
         XCTAssertEqual(loaded.binsDigest(), value.binsDigest())
         XCTAssertEqual(loaded.red.hdrBins, value.red.hdrBins)
         XCTAssertEqual(loaded.luma.clippedScreen, value.luma.clippedScreen)
+        // 596: `belowZero` is part of the file now — the 越界 marker must survive a cache hit.
+        XCTAssertEqual(loaded.channels.map(\.belowZero), [7, 14, 21, 28])
+        XCTAssertEqual(loaded.channels.map(\.belowZero), value.channels.map(\.belowZero))
 
         let size = try FileManager.default.attributesOfItem(atPath: file.path)[.size] as? Int ?? 0
         print("428 disk: \(size) B per histogram · key \(key)")
@@ -186,6 +191,39 @@ final class HistogramStoreTests: XCTestCase {
         XCTAssertNil(store.load(key: "bins64"))
     }
 
+    /// 596 — a file written before `belowZero` existed must be a **miss** (re-measure), not a hit
+    /// whose 越界 counts silently read as zero. The schema bump is the mechanism; this pins the
+    /// bytes a pre-596 store wrote (v2 metadata, no `belowZero`) against the current decoder.
+    func testOldSchemaWithoutBelowZeroIsRefusedNotReadAsZero() throws {
+        let key = "legacy-v2"
+        let value = fixture()
+        let legacy = LegacyV2Metadata(
+            schemaVersion: 2, key: key, binCount: value.binCount,
+            sampleCount: value.sampleCount, canvas: value.canvas, roi: value.roi,
+            sampleSize: value.sampleSize, primaries: value.primaries, headroom: value.headroom,
+            clipHigh: value.channels.map(\.clippedHDR),
+            clipCeiling: value.channels.map(\.clippedScreen),
+            clipLow: value.channels.map(\.clippedBlack))
+        let encoder = PropertyListEncoder()
+        encoder.outputFormat = .binary
+        let meta = try encoder.encode(legacy)
+
+        var payload = Data()
+        withUnsafeBytes(of: UInt32(meta.count).littleEndian) { payload.append(contentsOf: $0) }
+        payload.append(meta)
+        payload.append(Data(repeating: 0, count: 8 * 256 * 4))
+
+        let file = store.url(for: key)
+        try FileManager.default.createDirectory(at: file.deletingLastPathComponent(),
+                                                withIntermediateDirectories: true)
+        try payload.write(to: file)
+
+        XCTAssertNil(store.load(key: key),
+                     "a v2 file has no belowZero: refuse it and re-measure, never read 0 % 越界")
+        XCTAssertGreaterThan(HistogramStore.schemaVersion, 2,
+                             "the format version was bumped for 596")
+    }
+
     /// What one in-memory `Histogram` costs, so 64 of them is a number and not a guess: eight `[Int]`
     /// arrays of 256 (four channels × SDR + tail) plus the 12 ratios and the labels.
     func testInMemorySizeOfOneHistogram() {
@@ -227,4 +265,22 @@ final class HistogramStoreTests: XCTestCase {
                       times.count, median, sorted.last ?? 0))
         XCTAssertLessThan(median, 5.0, "a cache hit must fit in a main-thread turn")
     }
+}
+
+/// The metadata a pre-596 `HistogramStore` wrote: the same fields as today minus `belowZero`.
+/// Kept next to the test so the old byte shape is spelled out rather than constructed by editing a
+/// live `Metadata` (which would no longer be old).
+private struct LegacyV2Metadata: Encodable {
+    var schemaVersion: Int
+    var key: String
+    var binCount: Int
+    var sampleCount: Int
+    var canvas: ImageSize
+    var roi: ImageRect
+    var sampleSize: ImageSize
+    var primaries: OutputPrimaries
+    var headroom: Double
+    var clipHigh: [Double]
+    var clipCeiling: [Double]
+    var clipLow: [Double]
 }
