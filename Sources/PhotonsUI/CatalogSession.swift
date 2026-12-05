@@ -364,6 +364,12 @@ public final class CatalogSession {
     /// prove the new behaviour is what makes the running-denoise test pass, not the other changes.
     nonisolated(unsafe) static var cancelsTheRunningDenoise = true
 
+    /// 604 reverse gate — `false` restores the pre-604 multi-paste behaviour: non-anchor targets
+    /// are written to SQLite but their in-memory `assets` row is left stale. Kept as a switch so the
+    /// acceptance can prove the row write-back is what makes every pasted target visible without a
+    /// `reload()` (the app always leaves this `true`).
+    nonisolated(unsafe) static var writesBackMultiPasteRows = true
+
     // MARK: library
 
     public private(set) var libraryURL: URL?
@@ -3829,14 +3835,32 @@ public final class CatalogSession {
     /// The bytes are `Catalog.encode`, i.e. the same canonical JSON the store just wrote, so a later
     /// decode yields the identical model (and therefore the identical `ThumbKey`).
     private func adoptCommittedDocument(_ document: EditModel, save: DevelopSaveResult) {
-        guard let index = assets.firstIndex(where: { $0.id == save.assetId }) else { return }
         guard let json = try? Catalog.encode(document) else { return }
-        guard assets[index].developJson != json
-                || assets[index].developVersion != save.developVersion else { return }
-        assets[index].developJson = json
-        assets[index].developVersion = save.developVersion
-        assets[index].editTime = save.editTime
-        assets[index].historyEnd = save.historySeq
+        adoptCommittedRow(assetID: save.assetId, developJson: json,
+                          developVersion: save.developVersion, editTime: save.editTime,
+                          historyEnd: save.historySeq)
+    }
+
+    /// 604 — the non-anchor half of ⌘V. The catalog's pasting door reports *what moved* but not the
+    /// committed row, so the exact bytes it wrote are read back once and put into `assets` by the
+    /// same field assignments `adoptCommittedDocument` uses. Without this the three browsers keep
+    /// deriving the pre-paste `ThumbKey` from the stale row (and `loadEditForAnchor` keeps decoding
+    /// the old document) even though SQLite already holds the new one.
+    private func adoptCommittedRow(_ row: Asset) {
+        adoptCommittedRow(assetID: row.id, developJson: row.developJson,
+                          developVersion: row.developVersion, editTime: row.editTime,
+                          historyEnd: row.historyEnd)
+    }
+
+    private func adoptCommittedRow(assetID: String, developJson: String,
+                                   developVersion: Int, editTime: String?, historyEnd: Int) {
+        guard let index = assets.firstIndex(where: { $0.id == assetID }) else { return }
+        guard assets[index].developJson != developJson
+                || assets[index].developVersion != developVersion else { return }
+        assets[index].developJson = developJson
+        assets[index].developVersion = developVersion
+        assets[index].editTime = editTime
+        assets[index].historyEnd = historyEnd
     }
 
     /// `force` re-reads the stored document (after an external save or a develop-json change).
@@ -4539,6 +4563,23 @@ public final class CatalogSession {
     /// The reports of the last paste, one per target photo.
     public private(set) var lastPasteReports: [SettingsPasteReport] = []
 
+    /// 604 — the one-line record of a settings failure. There is no settings status bar in this app
+    /// (and this task must not add a panel), so the session log is the existing "visible, not
+    /// swallowed" level: `NSLog` is the app-side line and this property is the read point the
+    /// acceptance can assert. `settingsNoticeCount` makes "told exactly once" testable.
+    public private(set) var lastSettingsNotice: String?
+    public private(set) var settingsNoticeCount = 0
+
+    private func recordSettingsNotice(_ message: String?) {
+        guard let message, !message.isEmpty else {
+            lastSettingsNotice = nil
+            return
+        }
+        lastSettingsNotice = message
+        settingsNoticeCount &+= 1
+        NSLog("photons: 设置命令未完成 — %@", message)
+    }
+
     // MARK: backdrop invalidation (165)
     //
     // `editRevision` says "the document moved" and the loupe answers with a new sharp frame. That is
@@ -4603,6 +4644,7 @@ public final class CatalogSession {
                 ? Loc.t("未选任何组：粘贴什么也不会发生")
                 : Loc.t("所选组里没有可粘贴的设置"))
             : nil
+        recordSettingsNotice(lastSettingsError)
         settingsRevision &+= 1
         return payload
     }
@@ -4633,17 +4675,20 @@ public final class CatalogSession {
         lastPasteReports = []
         guard let copied = copiedSettings else {
             lastSettingsError = Loc.t("剪贴板里没有设置：先按 ⌘C 复制")
+            recordSettingsNotice(lastSettingsError)
             settingsRevision &+= 1
             return []
         }
         let payload = narrowed ?? copied
         guard !payload.isEmpty else {
             lastSettingsError = Loc.t("所选组里没有可粘贴的设置")
+            recordSettingsNotice(lastSettingsError)
             settingsRevision &+= 1
             return []
         }
         guard !targets.isEmpty else {
             lastSettingsError = Loc.t("没有目标照片")
+            recordSettingsNotice(lastSettingsError)
             settingsRevision &+= 1
             return []
         }
@@ -4652,6 +4697,11 @@ public final class CatalogSession {
         var failures: [String] = []
         // 165: the photos whose document this paste actually moved, for the backdrop signal below.
         var changedTargets: Set<String> = []
+        // 604: did any non-anchor target get its row written back? If the anchor's own commit did
+        // not bump `persistCount` (it is not a target, or its paste was a no-op), this command still
+        // needs exactly one bump after all rows are in place.
+        var wroteBackNonAnchor = false
+        let persistBefore = persistCount
         for id in targets {
             if id == loadedEditAssetID {
                 if let report = pasteIntoLiveDocument(payload) {
@@ -4669,15 +4719,30 @@ public final class CatalogSession {
                                                        label: Loc.t("粘贴设置"),
                                                        destinationAspect: frameAspect(of: id))
                 reports.append(report)
-                if report.changed { changedTargets.insert(id) }
+                if report.changed {
+                    changedTargets.insert(id)
+                    // 604 — the row is what the three browsers derive the thumbnail key from and
+                    // what `loadEditForAnchor` decodes on the next selection. SQLite is already
+                    // correct; without this write-back only the anchor looked pasted.
+                    if Self.writesBackMultiPasteRows, let row = try? catalog.asset(id: id) {
+                        adoptCommittedRow(row)
+                        wroteBackNonAnchor = true
+                    }
+                }
             } catch {
                 failures.append("\(id.prefix(8))：\(error.localizedDescription)")
             }
+        }
+        // 604 — N rows moved, but one notification for the whole command: the anchor's commit may
+        // already have bumped `persistCount`; only add the batch bump when it did not.
+        if wroteBackNonAnchor && persistCount == persistBefore {
+            persistCount += 1
         }
         lastPasteReports = reports
         lastSettingsError = failures.isEmpty
             ? (reports.contains(where: \.changed) ? nil : Loc.t("目标照片已经是这些值：没有改动"))
             : failures.joined(separator: "；")
+        recordSettingsNotice(failures.isEmpty ? nil : lastSettingsError)
         // 165: a paste is a command, not a slider tick. Rebuild the open photo's bottom image now;
         // the other targets are only named, never rendered (their backdrops are made when opened).
         invalidateBackdrops(for: changedTargets)
