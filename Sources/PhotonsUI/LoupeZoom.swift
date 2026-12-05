@@ -81,6 +81,18 @@ public struct LoupeViewState: Equatable, Sendable {
 
     public var isActualSize: Bool { mode == .actual }
 
+    /// 592 — the **same stop**, possibly another centre. A pan changes `centerX/centerY` and nothing
+    /// else, so a frame that lost the race with a pan is the same picture one tick late rather than
+    /// another zoom level's crop (583).
+    ///
+    /// `1e-9`, the tolerance `stopIndex` already uses: a zoom that came back from a menu index, a
+    /// pinch or a bridge ratio is the result of a `Double` chain, and two spellings of one stop must
+    /// compare equal. `fit` is a mode, so a fit state never matches an `actual` one even if the stored
+    /// zoom happens to coincide.
+    public func sameScale(as other: LoupeViewState) -> Bool {
+        mode == other.mode && abs(zoom - other.zoom) < 1e-9
+    }
+
     /// 0.125…4, the interactive domain (fit is a separate mode, not a zoom value).
     ///
     /// The ends clamp rather than wrap, and a non-finite value goes to the end it names: `+∞` is
