@@ -1,6 +1,7 @@
 import CoreGraphics
 import Foundation
 import PhotonsCore
+import PhotonsLocalization
 
 // MARK: - the pointer, on the histogram's own axis
 //
@@ -66,15 +67,23 @@ public struct PointerPixel: Equatable, Sendable {
         case code(Int)
         /// Stops above display white (`1.0` = 2×, one decimal in the readout).
         case stops(Double)
+        /// A channel whose **scene-linear value is negative** — 越界, outside the working space's
+        /// non-negative cube (596). It has no code (the code axis cannot go below 0), so the row prints
+        /// the signed linear value instead of pretending the pixel is black.
+        case linear(Double)
 
-        /// `"128"` / `"+1.0"` — the string the card paints behind the channel letter.
+        /// `"128"` / `"+1.0"` / `"−0.0100"` — the string the card paints behind the channel letter.
         ///
         /// No `档`, no `×`, no `L` prefix: the owner's wording for this row is a *number* (「左侧：亮度
-        /// 0-255 或者 +1.0，不要写档和 x2.0」), and the two forms are distinguishable on sight.
+        /// 0-255 或者 +1.0，不要写档和 x2.0」), and the forms are distinguishable on sight. A negative
+        /// linear value keeps its sign and four decimals, with the typographic minus (`−`) the brief
+        /// uses — the code axis is still clamped to 0, but the linear reading is not.
         public var text: String {
             switch self {
             case .code(let code): return "\(code)"
             case .stops(let stops): return String(format: "%+.1f", max(stops, 0))
+            case .linear(let value):
+                return String(format: "−%.4f", abs(value))
             }
         }
 
@@ -89,6 +98,12 @@ public struct PointerPixel: Equatable, Sendable {
             return false
         }
 
+        /// Is this channel outside the non-negative cube — the 越界 reading of 596?
+        public var isBelowZero: Bool {
+            if case .linear = self { return true }
+            return false
+        }
+
         /// Is this level light the **panel** cannot show, given the ceiling it has right now?
         ///
         /// `isOverWhite` answers the picture's question (is it above 1.0 — above display white). This
@@ -100,7 +115,7 @@ public struct PointerPixel: Equatable, Sendable {
         public func exceeds(headroom: Double) -> Bool {
             let ceiling = log2(max(headroom, 1))
             switch self {
-            case .code: return false
+            case .code, .linear: return false
             case .stops(let stops): return stops > ceiling + 1e-9
             }
         }
@@ -113,8 +128,12 @@ public struct PointerPixel: Equatable, Sendable {
         /// (`R 255 G +2.3 B 120`): a picture can hold a channel over white while the others are still
         /// inside the plot, and the row must say so channel by channel rather than report one luma.
         ///
-        /// Negative light (a curve can undershoot) reads as code 0, the same clamp `srgbEncode` gets in
-        /// the measurement.
+        /// **596 — negative light is printed as light, not as black.** A wide-gamut (Rec.2020) picture
+        /// can have a channel below 0 on the sRGB-side corner (a saturated cyan's red), and 596's whole
+        /// point is that this is 越界, not a near-zero pixel. So a finite negative becomes
+        /// `.linear(value)` and the row prints e.g. `−0.0100`; `bin` still derives from the clamped
+        /// code, because a code axis cannot go below 0. The reverse gate restores the old reading
+        /// (code 0) for the acceptance.
         ///
         /// **A non-finite sample is not a level** (437). The histogram already has this rule in so many
         /// words — `binIndex` compares instead of converting, because 「a curve that produces a NaN must
@@ -125,6 +144,9 @@ public struct PointerPixel: Equatable, Sendable {
         public static func channel(linear: Float) -> Level {
             guard linear.isFinite else { return .code(0) }
             let value = Double(linear)
+            if value < 0, !HistogramBelowZero596.filesNegativesIntoBinZero {
+                return .linear(value)
+            }
             if value > 1 {
                 return .stops(log2(value))
             }
@@ -179,7 +201,15 @@ public struct PointerPixel: Equatable, Sendable {
     }
 
     /// The three channel strings, in R/G/B order — `["245", "128", "64"]`.
-    public var channelTexts: [String] { channels.map(\.text) }
+    ///
+    /// 596: a channel that is `.linear` (strictly negative) is followed by the 「越界」 marker, so the
+    /// row says *why* it is not a code (`R −0.0100 越界 G 124 B 149`). Non-negative channels are byte
+    /// for byte what they were before 596.
+    public var channelTexts: [String] {
+        channels.map { level in
+            level.isBelowZero ? "\(level.text) \(Loc.t("越界"))" : level.text
+        }
+    }
 
     /// Which of the three channels the row must paint in the clipping colour: the ones above white.
     ///

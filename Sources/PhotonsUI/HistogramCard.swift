@@ -129,6 +129,17 @@ public final class HistogramCardView: NSView {
     /// "the number followed the screen" is asserted on the paint rather than on the input.
     public private(set) var lastCeilingHeadroom: Double = 1
     public private(set) var lastCeilingText = ""
+    /// 596 — the 越界 marker left of the code axis, as painted (`nil`/zero when no sample is negative).
+    ///
+    /// Fixed width (`belowZeroMarkerWidth`) when it exists, **zero** when it does not, so an ordinary
+    /// picture's plot is pixel-identical to before 596. The rect is exposed so the acceptance can
+    /// assert `isEmpty` on a measurement whose channels have no negative samples.
+    public private(set) var belowZeroMarkerRect: NSRect = .zero
+    /// Where the `越界 R 69% · G 74% · B 2%` label was painted; `.zero` when the marker is absent.
+    public private(set) var belowZeroLabelRect: NSRect = .zero
+    /// The marker's label exactly as painted (`""` when there is nothing out of range).
+    public private(set) var belowZeroText = ""
+
     /// The clipping percentages exactly as painted, in the luma channel (what the numbers mean).
     public private(set) var clipHighText = "—"
     public private(set) var clipLowText = "—"
@@ -909,6 +920,9 @@ public final class HistogramCardView: NSView {
                      font: .systemFont(ofSize: 9), color: Self.plotLabelColor)
         }
 
+        // 596 — the out-of-range negatives as a marker, never as bin 0. Zero width when there are none.
+        drawBelowZeroMarker(axis, histogram: histogram)
+
         drawClipRows(below: plot, histogram: histogram, in: bounds)
         // One row, one slot (023). Both halves are told where it is, so neither can drift from the other:
         // the pixel's channels when the pointer is on the picture, the bin's counts when it is on the plot.
@@ -1184,6 +1198,25 @@ public final class HistogramCardView: NSView {
     static let plotLabelColor = NSColor.white.withAlphaComponent(0.55)
     static let plotChipColor = NSColor(srgbRed: 0, green: 0, blue: 0, alpha: 0.35)
 
+    // MARK: 596 — the 越界 marker
+    //
+    // A negative Rec.2020 component is not a near-black pixel; it is outside the axis entirely. The
+    // marker is a fixed-width dark-red bar **left of the first code column**, with a diagonal hatch so
+    // it reads as "out of range" rather than "bin 0 is tall". It is a pure overlay: when no channel has
+    // a negative sample the width is 0 and the plot is the same pixels as before 596, so no layout
+    // contract (plot rect, row heights, `contentHeight`) moves.
+    public static let belowZeroMarkerWidth: CGFloat = 4
+    static let belowZeroColor = NSColor(srgbRed: 0.52, green: 0.06, blue: 0.10, alpha: 0.95)
+    static let belowZeroHatchColor = NSColor.white.withAlphaComponent(0.42)
+    static let belowZeroLabelColor = NSColor(srgbRed: 1.00, green: 0.62, blue: 0.64, alpha: 1)
+
+    /// `"69%"` / `"<1%"` / `"0%"` — the three-channel breakdown beside the marker.
+    static func belowZeroPercent(_ fraction: Double) -> String {
+        guard fraction.isFinite, fraction > 0 else { return "0%" }
+        if fraction < 0.005 { return "<1%" }
+        return "\(Int((fraction * 100).rounded()))%"
+    }
+
     /// `+1 … +4` along the top of the tail: what the 30 pt steps mean. Skipped when the card is too
     /// narrow for the numbers to be legible (they would collide with each other).
     private func drawStopLabels(_ axis: HistogramAxis) {
@@ -1260,6 +1293,67 @@ public final class HistogramCardView: NSView {
             line.lineWidth = 1
             line.stroke()
         }
+    }
+
+    /// 596 — draws the 越界 marker and its `R 69% · G 74% · B 2%` label, or nothing at all.
+    ///
+    /// The marker is a fixed-width bar at `plot.minX` (left of the first code column) with a diagonal
+    /// hatch. Its label is a chip in the plot's bottom-left corner — the same dark chip the ceiling
+    /// number uses, so it stays readable over a filled curve. Both readbacks are reset first: a new
+    /// measurement with no negatives must leave `belowZeroMarkerRect == .zero`.
+    private func drawBelowZeroMarker(_ axis: HistogramAxis, histogram: Histogram?) {
+        belowZeroMarkerRect = .zero
+        belowZeroLabelRect = .zero
+        belowZeroText = ""
+        guard let histogram else { return }
+        let channels = [histogram.red, histogram.green, histogram.blue]
+        let counts = channels.map(\.belowZero)
+        guard counts.contains(where: { $0 > 0 }) else { return }
+
+        let plot = axis.plot
+        guard plot.width > 1, plot.height > 1 else { return }
+        let width = min(Self.belowZeroMarkerWidth, plot.width)
+        let rect = NSRect(x: plot.minX, y: plot.minY, width: width, height: plot.height)
+        belowZeroMarkerRect = rect
+
+        NSGraphicsContext.saveGraphicsState()
+        NSBezierPath(roundedRect: plot, xRadius: 4, yRadius: 4).addClip()
+        Self.belowZeroColor.setFill()
+        rect.fill()
+        // Diagonal hatching: a few 1 pt strokes inside the bar make it read as "outside the axis".
+        Self.belowZeroHatchColor.setStroke()
+        let hatch = NSBezierPath()
+        hatch.lineWidth = 1
+        var y = plot.minY - width
+        while y < plot.maxY {
+            hatch.move(to: CGPoint(x: plot.minX, y: y))
+            hatch.line(to: CGPoint(x: plot.minX + width, y: y + width))
+            y += 4
+        }
+        hatch.stroke()
+        NSGraphicsContext.restoreGraphicsState()
+
+        let fractions = channels.map(\.belowZeroFraction)
+        let text = "\(Loc.t("越界")) "
+            + ["R", "G", "B"].enumerated()
+                .map { "\($0.element) \(Self.belowZeroPercent(fractions[$0.offset]))" }
+                .joined(separator: " · ")
+        belowZeroText = text
+
+        let font = NSFont.monospacedDigitSystemFont(ofSize: 8, weight: .semibold)
+        let attributes: [NSAttributedString.Key: Any] = [.font: font,
+                                                         .foregroundColor: Self.belowZeroLabelColor]
+        let size = (text as NSString).size(withAttributes: attributes)
+        var labelX = rect.maxX + 3
+        if labelX + size.width > plot.maxX - 1 { labelX = plot.maxX - size.width - 1 }
+        if labelX < plot.minX + 1 { labelX = plot.minX + 1 }
+        let labelY = plot.maxY - size.height - 1
+        Self.plotChipColor.setFill()
+        NSBezierPath(roundedRect: NSRect(x: labelX - 1.5, y: labelY - 0.5,
+                                        width: size.width + 3, height: size.height + 1),
+                     xRadius: 2, yRadius: 2).fill()
+        (text as NSString).draw(at: CGPoint(x: labelX, y: labelY), withAttributes: attributes)
+        belowZeroLabelRect = NSRect(origin: CGPoint(x: labelX, y: labelY), size: size)
     }
 
     /// 过白 / 削顶 / 削底 plus the per-channel breakdown.
