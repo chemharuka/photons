@@ -423,6 +423,10 @@ public enum MissingFilesActions {
     /// not left behind by a failed recycle. Cancelling changes nothing.
     ///
     /// Returns nil when the user cancelled (the caller must not show an alert for that).
+    ///
+    /// 593 test seam — nil in the app, so `confirm:` stays nil and the real panel asks.
+    nonisolated(unsafe) static var confirmOverride: ((Int, Int) -> Bool)?
+
     @discardableResult
     public static func removeAndDelete(_ ids: [String], session: CatalogSession, window: NSWindow?,
                                        confirm: ((Int, Int) -> Bool)? = nil,
@@ -435,7 +439,7 @@ public enum MissingFilesActions {
                   FileManager.default.fileExists(atPath: url.path) else { return }
             count += 1
         }
-        let ask = confirm ?? { count, files in
+        let ask = confirm ?? MissingFilesActions.confirmOverride ?? { count, files in
             MissingFilesPanels.confirmRemoveAndDelete(count: count, files: files, in: window)
         }
         guard ask(ids.count, files) else { return nil }
