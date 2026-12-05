@@ -333,6 +333,12 @@ public final class LoupeCanvasView: NSView {
             if controller?.isEyedropperArmed == true { controller?.cancelEyedropper() }
             else if isDraggingHandle { isDraggingHandle = false; controller?.cancelMaskHandleDrag() }
             else if isShaping { isShaping = false; controller?.cancelShapeDrag() }
+            // 599 — only a *multi*-selection is "选取照片": in the single-photo loupe the selection is
+            // always exactly the anchor, and keeping Escape = fit there preserves the old meaning.
+            else if LoupeController.escapeDeselectsInLoupe,
+                    (controller?.session?.selection.count ?? 0) > 1 {
+                controller?.session?.clearSelection()
+            }
             else { controller?.zoomToFit() }
         default:
             super.keyDown(with: event)
