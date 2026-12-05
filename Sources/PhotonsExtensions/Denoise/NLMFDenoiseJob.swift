@@ -185,16 +185,30 @@ public struct NLMFDenoiseJob: Sendable {
     public func denoise(
         input: URL,
         output: URL,
-        progress: (@Sendable (String) -> Void)? = nil
+        progress: (@Sendable (String) -> Void)? = nil,
+        isCancelled: @escaping @Sendable () -> Bool = { false }
     ) throws -> NLMFDenoiseReport {
         guard let model = resolvedModel() else {
             throw NLMFDenoiseJobError.modelMissing(expected: modelPathHint())
         }
+        // 601 — a cancelled request must not start a 90 s inference, and one that is stopped while
+        // the in-process pipeline is running must not hand its temp file back as a product.
+        if isCancelled() { throw DenoiseCancelledError() }
         let service = NLMFDenoiseService()
-        return try service.denoise(input: input,
-                                   output: output,
-                                   options: options(modelURL: model),
-                                   progress: progress)
+        let report = try service.denoise(
+            input: input,
+            output: output,
+            options: options(modelURL: model),
+            progress: { line in
+                // The pipeline's tile loop is inside the linked dependency and has no throwing
+                // progress hook. Stop forwarding (the UI is already `.cancelled`) and let the
+                // executor drop the result before its rename. This is the earliest checkpoint
+                // this side owns; the alternative is to keep reporting a run the user stopped.
+                if isCancelled() { return }
+                progress?(line)
+            })
+        if isCancelled() { throw DenoiseCancelledError() }
+        return report
     }
 }
 
