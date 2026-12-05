@@ -44,13 +44,14 @@ final class HistogramBelowZero596Tests: XCTestCase {
     }
 
     func testNegativesLeaveBinZeroButAreCounted() {
+        // **The gate ships off.** This is the first red when somebody flips the shipped value: the
+        // test must not turn its own gate off and then call the new semantics accepted.
+        XCTAssertFalse(HistogramBelowZero596.filesNegativesIntoBinZero, "the gate ships off")
         defer { HistogramBelowZero596.filesNegativesIntoBinZero = false }
         let sample = mixedSample()
         let n = sample.width * sample.height
 
-        HistogramBelowZero596.filesNegativesIntoBinZero = true
-        let before = Histogram.compute(sample)
-        HistogramBelowZero596.filesNegativesIntoBinZero = false
+        // The shipped value is what the owner sees: negatives are their own counter.
         let after = Histogram.compute(sample)
 
         XCTAssertEqual(after.sampleCount, n, "every pixel is still counted")
@@ -58,11 +59,17 @@ final class HistogramBelowZero596Tests: XCTestCase {
         XCTAssertEqual(after.green.belowZero, 0)
         XCTAssertEqual(after.blue.belowZero, 0)
         XCTAssertEqual(after.red.bins[0], 10, "bin 0 only holds [0, 1/bins): the ten exact zeros")
-        XCTAssertEqual(before.red.bins[0], 40, "pre-596: the 30 negatives were filed with the zeros")
-        XCTAssertEqual(after.red.bins[0], before.red.bins[0] - after.red.belowZero,
-                       "bin 0 shrank by exactly the below-zero count")
         XCTAssertEqual(after.red.total, n, "belowZero is part of the sample total")
         XCTAssertEqual(after.blue.total, n)
+
+        // Then the reverse gate restores the pre-596 count. Flip it here, not in a separate test:
+        // a gate that only one test exercises can be closed by that test and still look green.
+        HistogramBelowZero596.filesNegativesIntoBinZero = true
+        let before = Histogram.compute(sample)
+        XCTAssertEqual(before.red.bins[0], 40, "pre-596: the 30 negatives were filed with the zeros")
+        XCTAssertEqual(before.red.belowZero, 0, "gate on: no separate counter")
+        XCTAssertEqual(after.red.bins[0], before.red.bins[0] - after.red.belowZero,
+                       "bin 0 shrank by exactly the below-zero count")
 
         // ② the threshold counter is untouched: zero and negative both read as 削底.
         XCTAssertEqual(after.red.clippedBlack, before.red.clippedBlack, accuracy: 0)
@@ -79,8 +86,13 @@ final class HistogramBelowZero596Tests: XCTestCase {
     // MARK: - ④ the reverse gate
 
     func testReverseGateFilesNegativesIntoBinZero() {
+        XCTAssertFalse(HistogramBelowZero596.filesNegativesIntoBinZero, "the gate ships off")
         defer { HistogramBelowZero596.filesNegativesIntoBinZero = false }
         let sample = mixedSample()
+
+        let fixed = Histogram.compute(sample)
+        XCTAssertEqual(fixed.red.belowZero, 30, "shipped value: the separate counter")
+        XCTAssertEqual(fixed.red.bins[0], 10, "shipped value: only the ten zeros")
 
         HistogramBelowZero596.filesNegativesIntoBinZero = true
         let legacy = Histogram.compute(sample)
@@ -89,11 +101,8 @@ final class HistogramBelowZero596Tests: XCTestCase {
         XCTAssertEqual(legacy.red.clippedBlack, 0.40, accuracy: 1e-12,
                        "the threshold counter never depended on the gate")
 
-        HistogramBelowZero596.filesNegativesIntoBinZero = false
-        let fixed = Histogram.compute(sample)
         XCTAssertNotEqual(fixed.red.bins[0], legacy.red.bins[0],
                           "the gate is load-bearing: with it on the new count is not reached")
-        XCTAssertEqual(fixed.red.belowZero, 30)
     }
 
     // MARK: - ③ the real frame
@@ -113,6 +122,7 @@ final class HistogramBelowZero596Tests: XCTestCase {
     }
 
     func testTheRealFrameKeepsItsNumbers() throws {
+        XCTAssertFalse(HistogramBelowZero596.filesNegativesIntoBinZero, "the gate ships off")
         guard MTLCreateSystemDefaultDevice() != nil else { throw XCTSkip("no Metal device") }
         let url = try fixtureURL()
         let image = try RAWDecoder().decode(url, options: DecodeOptions(decoderVersion: nil,
