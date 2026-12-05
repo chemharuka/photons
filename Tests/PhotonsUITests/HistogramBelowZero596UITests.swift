@@ -70,8 +70,9 @@ final class HistogramBelowZero596UITests: XCTestCase {
     // MARK: - ① the pointer's row says the sign
 
     func testNegativeChannelPrintsSignedLinearValueAndMarker() {
-        defer { HistogramBelowZero596.filesNegativesIntoBinZero = false }
-        HistogramBelowZero596.filesNegativesIntoBinZero = false
+        // **The gate ships off.** Do not turn it off here: flipping the shipped value must break
+        // this test, and the first break is this line.
+        XCTAssertFalse(HistogramBelowZero596.filesNegativesIntoBinZero, "the gate ships off")
 
         let pixel = PointerPixel(linearRed: -0.01, green: 0.2, blue: 0.3, histogram: nil)
         XCTAssertTrue(pixel.channels[0].isBelowZero)
@@ -97,8 +98,7 @@ final class HistogramBelowZero596UITests: XCTestCase {
 
     /// The card paints the same string the core value formats (one formatting path, no second copy).
     func testTheCardPaintsTheSignedReading() {
-        defer { HistogramBelowZero596.filesNegativesIntoBinZero = false }
-        HistogramBelowZero596.filesNegativesIntoBinZero = false
+        XCTAssertFalse(HistogramBelowZero596.filesNegativesIntoBinZero, "the gate ships off")
         let card = drawnCard(histogram: nil)
         let pixel = PointerPixel(linearRed: -0.01, green: 0.2, blue: 0.3, histogram: nil)
         card.showPointerReadout(pixel)
@@ -111,6 +111,7 @@ final class HistogramBelowZero596UITests: XCTestCase {
     // MARK: - ② the reverse gate
 
     func testReverseGateRestoresTheClampedZeroReading() {
+        XCTAssertFalse(HistogramBelowZero596.filesNegativesIntoBinZero, "the gate ships off")
         defer { HistogramBelowZero596.filesNegativesIntoBinZero = false }
         HistogramBelowZero596.filesNegativesIntoBinZero = true
         let pixel = PointerPixel(linearRed: -0.01, green: 0.2, blue: 0.3, histogram: nil)
