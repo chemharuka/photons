@@ -2417,7 +2417,11 @@ public final class ExportSheetController: NSObject {
 
     /// Re-capture what the sheet will write (a new selection, a new document).
     public func refreshItems() {
-        let assets = session.exportableSelection
+        // 602 — the sheet's items come from the same ids the top bar and menu validate: the
+        // selection, or the anchor when the loupe has none. Keeping the mapping id → asset here
+        // means one rule decides both "can export" and "what is exported".
+        let assetsByID = Dictionary(uniqueKeysWithValues: session.assets.map { ($0.id, $0) })
+        let assets = session.exportTargetIDs.compactMap { assetsByID[$0] }
         var captured = session.exportItems(for: assets)
         // The catalog already knows the camera key; the subfolder token needs it on the item.
         for index in captured.indices where index < assets.count {
