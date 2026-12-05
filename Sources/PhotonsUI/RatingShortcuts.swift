@@ -18,6 +18,8 @@ public enum RatingShortcuts {
         case flag(String?)
         /// `nil` clears the colour label.
         case colorLabel(String?)
+        /// 599 — a bare Escape clears the whole selection.
+        case deselect
     }
 
     /// The command a key event means, or nil when the event is not ours.
@@ -56,6 +58,9 @@ public enum RatingShortcuts {
         case "p": return .flag(AssetFlag.pick.rawValue)
         case "x": return .flag(AssetFlag.reject.rawValue)
         case "u": return .flag(nil)
+        // 599 — the one key the table did not name. A modified Escape (⌘/⌃/⌥) is not ours: ⌘. and
+        // the system menus keep their own meanings.
+        case "\u{1b}": return .deselect
         default: return nil
         }
     }
@@ -70,6 +75,12 @@ public enum RatingShortcuts {
         case .rating(let stars): return session.setRatingForSelection(stars)
         case .flag(let flag): return session.setFlagForSelection(flag)
         case .colorLabel(let label): return session.setColorLabelForSelection(label)
+        case .deselect:
+            // An empty selection has nothing to clear, so Escape falls through to the caller's own
+            // path (arrows, `super.keyDown`, the canvas' zoom-to-fit in the loupe).
+            guard !session.selection.isEmpty else { return false }
+            session.clearSelection()
+            return true
         }
     }
 }

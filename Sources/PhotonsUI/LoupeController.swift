@@ -707,6 +707,11 @@ public final class LoupeController: NSViewController, HeadroomSource {
     /// to show the pan test depends on this path. Read by `isStalePanOnly` and `present`'s same-scale
     /// branch, i.e. by both gates this change relaxes.
     nonisolated(unsafe) static var allowStalePanFrames = true
+    /// **599 reverse gate — never false in the app.** With it off, a bare Escape in the loupe with a
+    /// multi-selection keeps the selection and falls through to `zoomToFit()` (the pre-599 behaviour),
+    /// so the acceptance can show the new branch is load-bearing. Read only by
+    /// `LoupeCanvasView.keyDown`.
+    nonisolated(unsafe) static var escapeDeselectsInLoupe = true
     // 572: widened for AutoAdjustService (the move is mechanical; the next lane removes the host back-reference)
     weak var session: CatalogSession?
     private let bridge = ObservationBridge()
