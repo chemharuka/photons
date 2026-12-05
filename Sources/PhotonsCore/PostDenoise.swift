@@ -53,7 +53,25 @@ import Metal
 /// Chroma uses one **joint vector** weight (566-A §11): `c = |(K, M)|`, `w = c²/(c² + (kC·σc·2^(i/2))²)`
 /// applied to both components, so the K/M ratio — and therefore the hue — is preserved exactly.
 ///
-/// Data flow (`y = 0.2126R + 0.7152G + 0.0722B`, `K = R − G`, `M = B − G`):
+/// 566-A §27 — the luma definition follows the buffer's primaries. §26 moved the exit matrix
+/// (`075`, decoded linear sRGB → working Rec.2020) to *before* this operator, so the planes are
+/// Rec.2020 triples; `y` is therefore `c_working · rgb` and the recombination inverts **that** pair
+/// (`G = y − w_r·K − w_b·M`), with the three weights passed in from
+/// `ColorPrimaries.working.luminanceWeights` — never a hard-coded Rec.709 triple. The mismatch cost a
+/// saturated colour up to ~5 % of its luma weight, which showed up as "the same local contrast is
+/// denoised more on a coloured line than on a grey one"; neutral content is unchanged either way.
+///
+/// 566-A §28 — one more guard on the luma path: a **structure gate** that raises the Wiener weight
+/// to 1 wherever the pixel is a ridge (`min(pair) − centre > 2…4 σ` along one axis, ±1 and ±2 px).
+/// A thin dark line is the case the Wiener cannot see: its level-0 coefficient is far above the
+/// threshold (so `w ≈ 1` there) while its level-1/2 coefficients are not — the shrink then lifts the
+/// line toward the background, i.e. "the black line turns grey". The gate is applied at **every**
+/// level and costs one extra pass; it leaves grain alone (noise rarely beats both neighbours by 2 σ)
+/// and it is sign-invariant, unlike any mean-of-the-detail statistic: a 1-px ridge's detail
+/// coefficient changes sign across the ridge, so `|box(d)| / box(|d|)` reads ~0.1 on exactly the
+/// structure it is supposed to find (measured).
+///
+/// Data flow (`y = w·rgb`, `K = R − G`, `M = B − G`, `w` the working primaries' weights):
 ///
 ///   1. write the three signed planes, one MAD histogram per plane (plus one for `f(y)`);
 ///   2. one global σ per plane from `median(|∂|) / 0.6745 / √2`;
@@ -73,7 +91,15 @@ enum PostDenoise {
     /// 566-A — the operator generation. Any change that moves a pixel of the S1.5 result must bump
     /// this, because the graph's source-sized result cache is keyed by it: a cached texture from a
     /// previous arithmetic must never answer a request written by this one.
-    static let tuningVersion = 11
+    ///
+    /// 12 — 566-A §27: `y` is now the **working primaries'** luma (`0.2627/0.6780/0.0593` on the
+    /// Rec.2020 buffer §26 produces) instead of Rec.709's triple. Every document with a non-zero
+    /// amount moves a few pixels on saturated content.
+    ///
+    /// 13 — 566-A §28: the level-0 structure gate (see `gmw_luma_detail`). Every document with a
+    /// non-zero luma amount moves pixels; the flat-grain calibration is unchanged because grain has
+    /// no coherence.
+    static let tuningVersion = 13
 
     /// ── parameters, mirrored byte for byte by the shader below ─────────────────────────────────
     private struct Params {
@@ -83,7 +109,17 @@ enum PostDenoise {
         var f: SIMD4<Float>      // luma enabled, chroma enabled, luma amount, chroma amount
         var tex: SIMD4<Float>    // texture-protection lo/hi for the Wiener weight
         var xtra: SIMD4<Float>   // bilateral range σ multiplier, edge threshold σ multiple, band α
+        var yw: SIMD4<Float>     // §27 — working luma weights (r, g, b), w spare
+        var gate: SIMD4<Float>   // §28 — coherence knee lo/hi, magnitude knee lo/hi
     }
+
+    /// 566-A §27 — the luma weights of the buffer the operator reads. §26 puts the exit matrix in
+    /// front of S1.5, so that buffer is in `ColorPrimaries.working`; one source of truth, no literal
+    /// triple in the shader.
+    private static let lumaWeights: SIMD4<Float> = {
+        let w = ColorPrimaries.working.luminanceWeights
+        return SIMD4(Float(w.x), Float(w.y), Float(w.z), 0)
+    }()
 
     private struct Stats {
         var s: SIMD4<Float>      // σY, σK, σM, active
@@ -154,7 +190,9 @@ enum PostDenoise {
                        dim: SIMD4(1, 1, 1, 0),
                        f: SIMD4(1, 1, amount(lumaNR), amount(chromaNR)),
                        tex: SIMD4(0.55, 0.65, 0, 0),
-                       xtra: SIMD4(2.5, 5.0, 0.5, 0))
+                       xtra: SIMD4(2.5, 5.0, 0.5, 0),
+                       yw: lumaWeights,
+                       gate: SIMD4(0, 0, 0, 0))
         let pso = try pipeline("gmw_mix", device: source.device)
         guard let e = cb.makeComputeCommandEncoder() else { throw RenderError.commandBufferFailed }
         e.setComputePipelineState(pso)
@@ -225,7 +263,9 @@ enum PostDenoise {
                        dim: SIMD4(1, Int32(samples), 4, 0),
                        f: SIMD4(lumaOn, chromaOn, amountY, amountC),
                        tex: SIMD4(0.55, 0.65, 0, 0),
-                       xtra: SIMD4(2.5, 5.0, bandAlpha, 0))
+                       xtra: SIMD4(2.5, 5.0, bandAlpha, 0),
+                       yw: lumaWeights,
+                       gate: SIMD4(2.0, 4.0, 0, 0))
 
         func run(_ name: String, _ configure: (MTLComputeCommandEncoder) -> Void,
                  width: Int, height: Int) throws {
@@ -357,6 +397,9 @@ enum PostDenoise {
             (smoothA, smoothB, laccB, laccA, 2, 1, 1),
             (smoothB, smoothC, laccA, laccB, 4, 1, 2),
         ]
+        // 566-A §28 — the three smooths are the à-trous chain and do not depend on the details, so
+        // they run first; that leaves `smoothA` on the table for the **level-0 structure gate**
+        // below, which needs the finest detail `bilateral − smoothA` before any of it is shrunk.
         for level in levels {
             p.dim.z = level.step
             try run("gmw_b3_h", { e in
@@ -369,6 +412,27 @@ enum PostDenoise {
                 e.setTexture(level.smooth, index: 1)
                 e.setBytes(&p, length: MemoryLayout<Params>.stride, index: 0)
             }, width: w, height: h)
+        }
+
+        // ── 4b · the structure gate (566-A §28) ───────────────────────────────────────────────
+        // A pixel that is darker (or brighter) than BOTH of its neighbours along one axis, by more
+        // than a couple of σ, is a line — not grain. That is the one thing a Wiener weight cannot
+        // see: a 1-px dark ridge has a LARGE detail coefficient at level 0 (so `w ≈ 1` there) and
+        // small ones at levels 1/2, where the shrink eats it; its own coefficient also changes sign
+        // across the ridge, so any mean-of-the-detail statistic cancels (measured: `|box(d)| /
+        // box(|d|)` reads 0.1 on a 1-px line). The min-of-a-neighbour-pair test is sign-invariant and
+        // needs one pass. It is applied at **every** level, because the ridge's coarse coefficients
+        // are the same structure: gating only level 0 changed nothing on a 1-px line (measured:
+        // 97.0 → 97.0 %), gating all three gives 98.8 % at the same flat-grain reduction.
+        let gate = try scratch("gmw-gate", w, h, .r16Float)
+        try run("gmw_gate", { e in
+            e.setTexture(bilateral, index: 0)
+            e.setTexture(gate, index: 1)
+            e.setBytes(&p, length: MemoryLayout<Params>.stride, index: 0)
+            e.setBuffer(stats, offset: 0, index: 1)
+        }, width: w, height: h)
+
+        for level in levels {
             p.cfg.z = level.add
             p.cfg.w = level.index
             try run("gmw_luma_detail", { e in
@@ -377,6 +441,7 @@ enum PostDenoise {
                 e.setTexture(level.accIn, index: 2)
                 e.setTexture(level.accOut, index: 3)
                 e.setTexture(texture, index: 4)
+                e.setTexture(gate, index: 5)
                 e.setBytes(&p, length: MemoryLayout<Params>.stride, index: 0)
                 e.setBuffer(stats, offset: 0, index: 1)
             }, width: w, height: h)
@@ -449,7 +514,9 @@ enum PostDenoise {
         int4 dim;    // à-trous step, sample count, bilateral radius, spare
         float4 f;    // luma enabled, chroma enabled, luma amount, chroma amount
         float4 tex;  // texture-protection lo / hi for the Wiener weight
-        float4 xtra; // bilateral range σ multiplier, edge threshold σ multiple, -, -
+        float4 xtra; // bilateral range σ multiplier, edge threshold σ multiple, band α
+        float4 yw;   // §27 — working luma weights (r, g, b), w spare
+        float4 gate; // §28 — coherence knee lo/hi, magnitude knee lo/hi
     };
     struct GMWStats {
         float4 s;    // sigmaY, sigmaK, sigmaM, active
@@ -497,17 +564,20 @@ enum PostDenoise {
         return v < 0.0f ? -(v * v) : v * v;
     }
 
-    inline float3 gmw_planes(float3 rgb) {
+    // §27 — `yw` is the **working primaries'** luma (Rec.2020 here, since §26 puts the exit matrix
+    // before S1.5). `y` and its inverse must use the SAME triple, or the operator is not the identity
+    // at `amount = 0` and a saturated colour changes brightness for free.
+    inline float3 gmw_planes(float3 rgb, float3 yw) {
         // No `max(rgb, 0)`: K/M must see the true signed triple, or an out-of-gamut colour loses
         // its chroma before the Wiener weight is even computed (§25).
-        float y = 0.2126f * rgb.x + 0.7152f * rgb.y + 0.0722f * rgb.z;
+        float y = dot(rgb, yw);
         return float3(y, rgb.x - rgb.y, rgb.z - rgb.y);
     }
 
-    inline float3 gmw_recombine(float y, float k, float m) {
-        // No gamut clamp either: the Rec709 reconstruction is exact, and the signed values go back
-        // untouched. Present/plate maps the gamut at the end of the chain, not the denoiser (§25).
-        float g = y - 0.2126f * k - 0.0722f * m;
+    inline float3 gmw_recombine(float y, float k, float m, float3 yw) {
+        // No gamut clamp either: `G = y − w_r·K − w_b·M` inverts `y = w·rgb` exactly, and the signed
+        // values go back untouched. Present/plate maps the gamut at the end (§25).
+        float g = y - yw.x * k - yw.z * m;
         return float3(g + k, g, g + m);
     }
 
@@ -521,13 +591,13 @@ enum PostDenoise {
         int stride = max(1, min(8, min(w, h) / 256));
         int x = int(gid.x), y = int(gid.y);
         if (x >= w || y >= h) return;
-        float3 a = gmw_planes(src.read(uint2(x, y)).rgb);
+        float3 a = gmw_planes(src.read(uint2(x, y)).rgb, p.yw.xyz);
         planes.write(float4(a, 1.0f), uint2(x, y));
 
         // One deterministic lattice point per stride × stride cell feeds the MAD histograms.
         if ((x % stride) != stride / 2 || (y % stride) != stride / 2) return;
         int nx = min(x + 1, w - 1);
-        float3 b = gmw_planes(src.read(uint2(nx, y)).rgb);
+        float3 b = gmw_planes(src.read(uint2(nx, y)).rgb, p.yw.xyz);
         atomic_fetch_add_explicit(&hist[gmw_bin(a.x - b.x)], 1u, memory_order_relaxed);
         atomic_fetch_add_explicit(&hist[GMW_BINS + gmw_bin(a.y - b.y)], 1u,
                                   memory_order_relaxed);
@@ -777,6 +847,7 @@ enum PostDenoise {
                                 texture2d<float, access::read> accIn [[texture(2)]],
                                 texture2d<float, access::write> accOut [[texture(3)]],
                                 texture2d<float, access::sample> tex [[texture(4)]],
+                                texture2d<float, access::read> gateTex [[texture(5)]],
                                 constant GMWParams &p [[buffer(0)]],
                                 device const GMWStats *st [[buffer(1)]],
                                 uint2 gid [[thread_position_in_grid]]) {
@@ -793,8 +864,46 @@ enum PostDenoise {
         // Busy texture keeps its detail: where the quarter-resolution fraction says "this is not
         // grain", blend the shrinking weight back to 1.
         wt = wt + (1.0f - wt) * smoothstep(p.tex.x, p.tex.y, freshness);
+        // 566-A §28 — the level-0 structure gate. `C` is the coherence of the finest detail over a
+        // 5 × 5 window: a line or ridge keeps its sign across the window (`C → 1`), zero-mean grain
+        // does not (`C → 0`). The density map above answers "is this area busy"; this answers "is
+        // this detail a structure", which is the case a lone dark line falls in — one pixel of a
+        // 4 × 4 cell never trips the density map. The magnitude term (`box|d| / σ`) keeps a
+        // low-contrast frame's own noise from raising `C` by chance.
+        {
+            float structure = smoothstep(p.gate.x, p.gate.y, gateTex.read(gid).x);
+            wt = wt + (1.0f - wt) * structure;
+        }
         float prev = (p.cfg.z > 0.5f) ? accIn.read(gid).x : 0.0f;
         accOut.write(float4(prev + wt * d, 0.0f, 0.0f, 0.0f), gid);
+    }
+
+    // ── 5b · the structure gate: how much of a line is this pixel? (566-A §28) ───────────────
+    // `max over the two axes of (min(pair) − centre)`, in units of σ. A ridge — a dark line on a
+    // lighter ground, or the reverse — scores its full contrast; grain scores negative half the
+    // time and rarely above ~1 σ; the interior of a large step scores ~0 (its neighbour on the dark
+    // side equals it), which is right: a step's own coefficient is far above the shrink threshold.
+    kernel void gmw_gate(texture2d<float, access::read> bil [[texture(0)]],
+                         texture2d<float, access::write> out [[texture(1)]],
+                         constant GMWParams &p [[buffer(0)]],
+                         device const GMWStats *st [[buffer(1)]],
+                         uint2 gid [[thread_position_in_grid]]) {
+        int w = p.size.x, h = p.size.y;
+        int x = int(gid.x), y = int(gid.y);
+        if (x >= w || y >= h) return;
+        float v = bil.read(uint2(x, y)).x;
+        // Both a 1-px line and a 2-px line must register. At ±1 a 2-px line's partner equals it
+        // (`min(pair) − v = 0`), so the pairs one step further out are tested as well: for a 2-px
+        // line those land outside it and carry the full contrast.
+        float ridge = -1e9f;
+        for (int k = 1; k <= 2; ++k) {
+            float l = bil.read(uint2(max(x - k, 0), y)).x;
+            float r = bil.read(uint2(min(x + k, w - 1), y)).x;
+            float u = bil.read(uint2(x, max(y - k, 0))).x;
+            float d = bil.read(uint2(x, min(y + k, h - 1))).x;
+            ridge = max(ridge, max(min(l, r) - v, min(u, d) - v));
+        }
+        out.write(ridge / max(st->s.x, 1e-6f), gid);
     }
 
     // ── 6 · edge-band bilateral on the **raw** luma: same-side averaging, blended by the soft
@@ -962,7 +1071,7 @@ enum PostDenoise {
             out.write(src.read(gid), gid);
             return;
         }
-        float3 inP = gmw_planes(src.read(gid).rgb);
+        float3 inP = gmw_planes(src.read(gid).rgb, p.yw.xyz);
         float4 a = acc.read(gid);
         float4 c = coarse.read(gid);
         // In the strong-edge band the **bilateral** result is the luma: the three-level Wiener
@@ -986,7 +1095,7 @@ enum PostDenoise {
         float yy = inP.x + p.f.z * (yDen - inP.x);
         float k = inP.y + p.f.w * (kDen - inP.y);
         float m = inP.z + p.f.w * (mDen - inP.z);
-        out.write(float4(gmw_recombine(yy, k, m), 1.0f), gid);
+        out.write(float4(gmw_recombine(yy, k, m, p.yw.xyz), 1.0f), gid);
     }
 
     // ── 9 · the continuous strength: out = in + amount·(base − in), per axis ─────────────────
@@ -996,12 +1105,12 @@ enum PostDenoise {
                         constant GMWParams &p [[buffer(0)]],
                         uint2 gid [[thread_position_in_grid]]) {
         if (int(gid.x) >= p.size.x || int(gid.y) >= p.size.y) return;
-        float3 inP = gmw_planes(src.read(gid).rgb);
-        float3 baseP = gmw_planes(base.read(gid).rgb);
+        float3 inP = gmw_planes(src.read(gid).rgb, p.yw.xyz);
+        float3 baseP = gmw_planes(base.read(gid).rgb, p.yw.xyz);
         float y = inP.x + p.f.z * (baseP.x - inP.x);
         float k = inP.y + p.f.w * (baseP.y - inP.y);
         float m = inP.z + p.f.w * (baseP.z - inP.z);
-        out.write(float4(gmw_recombine(y, k, m), 1.0f), gid);
+        out.write(float4(gmw_recombine(y, k, m, p.yw.xyz), 1.0f), gid);
     }
     """
 }

@@ -1,7 +1,7 @@
 # ansel-denoise-swift — vendored
 
 Source copy of https://github.com/chemharuka/ansel-denoise-swift at commit
-`f0667cd` ("feat(blend): 564 — gate 0.35 / knee 1.00–1.40 / 128×2 smoothing (less visible)").
+`902d8d6` ("noise: same log-sigma robust fit as the nonlocal engine, and strength ceiling 0.95").
 
 This tool is **GPL-3.0**, so unlike the MIT denoiser next door it is *not* linked
 into Photons. It is built to its own executable and driven over a pipe
@@ -30,4 +30,4 @@ rsync -a --delete --exclude .build --exclude .git --exclude .DS_Store \
 
 then update the commit hash above and commit the diff.
 
-Last synced: 2026-11-26 (`f0667cd`).
+Last synced: 2026-12-02 (`902d8d6`).

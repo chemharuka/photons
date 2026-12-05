@@ -233,7 +233,9 @@ final class TexturePoolTests: XCTestCase {
         // …and an explicit release is what turns it around.
         let idleBefore = graph.idleTextureBytes
         let freed = graph.releaseIdleTextures()
-        XCTAssertEqual(freed, idleBefore, "the release reports exactly what it freed")
+        // 584 — "idle" now also drops the source-sized accelerators (sourcePass / gmwBase), so the
+        // release reports at least the pool's bytes; the exact split is `heldBytesBySlot`.
+        XCTAssertGreaterThanOrEqual(freed, idleBefore, "the release reports everything it freed")
         XCTAssertEqual(graph.idleTextureBytes, 0)
         XCTAssertLessThanOrEqual(deviceMetalBytes, baseline + slack)
     }

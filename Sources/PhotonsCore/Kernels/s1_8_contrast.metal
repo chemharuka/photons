@@ -53,12 +53,15 @@ struct ContrastParams {
 };
 
 /// The mask descriptor S1.6 also uses (`s1_6_local.metal#LocalAdjustDesc`), declared here because a
-/// kernel cannot include another kernel. Byte-for-byte the same three `float4`s; `.b.x` is the
-/// mask's contrast slider, `.c.y` its travel, `.a.w` its amount.
+/// kernel cannot include another kernel. Byte-for-byte the same four `float4`s; `.b.x` is the
+/// mask's contrast slider, `.c.y` its travel, `.a.w` its amount. **`.d` is 581's 中间调/shoulder
+/// slot and is unused by this pass — it stays in the declaration so `adjust[i]` strides match the
+/// Swift `LocalAdjustU` array (64 bytes, not 48).**
 struct LocalAdjustDesc {
     float4 a;
     float4 b;
     float4 c;
+    float4 d;
 };
 
 /// The global curve, one pixel: `gain = ((Y / exposure) / pivot)^(γ − 1)`.

@@ -321,7 +321,7 @@ final class SharpenScaleTests: XCTestCase {
         // registration here was left at 2 and the assertion has been red on `main` since — this is
         // that stale number being brought up to date, not a behaviour change.
         let unchanged: [(RenderStage, Int)] = [
-            (.geometry, 5), (.sceneLinear, 10), (.maskAtlas, 6), (.localApply, 6),
+            (.geometry, 5), (.sceneLinear, 10), (.maskAtlas, 6), (.localApply, 7),
             (.curve, 3), (.contrast, 3), (.toneMap, 7), (.color, 1), (.bw, 1), (.localColor, 1),
             (.hsl, 1), (.pointColour, 3), (.grade, 1), (.detailFX, 4),
             (.vignette, 3), (.grain, 1), (.display, 1),

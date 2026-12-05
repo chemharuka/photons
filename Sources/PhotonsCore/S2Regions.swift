@@ -36,22 +36,19 @@ import Foundation
 ///
 /// **Travel recalibration.** The Gaussian peak is 0.726, so the old full travels (0.90 / 0.70 / 0.60)
 /// were multiplied by 1/0.726 to keep the displacement at each band's **centre** unchanged:
-/// 1.24 / 0.96 / 0.83 EV. The mask path (`s1_6_local`) still uses 074's two windows and therefore
-/// keeps the old 0.90 / 0.70 / 0.60 (`maskTravelEV`); the two paths are deliberately unsynchronised
-/// until a later task unifies them (§4 of 306).
+/// 1.24 / 0.96 / 0.83 EV.
+///
+/// **581 unified the mask path onto this chain.** `s1_6_local` now reads `travelEV` and `highSlope`
+/// and evaluates the same `band_weights` + `high_shoulder_ev` expression S2 does, so 074's two windows,
+/// their old travels and the old `deficit` gate are gone. One slider number is one operation whether
+/// it is dragged in a mask or on the 调整 card.
 public enum S2Regions {
 
-    /// Full travel at |slider| = 100, in EV, for the **global** normalized-Gaussian bands.
+    /// Full travel at |slider| = 100, in EV, for the normalized-Gaussian bands.
     public static let shadowTravel: Double = 1.24
     public static let midTravel: Double = 0.96
     /// The global 高光 displacement is the gate's third band; the visible HDR tail is the shoulder.
-    /// The mask path reads `maskHighTravel` instead.
     public static let highTravel: Double = 0.83
-
-    /// 074's travels, kept **verbatim** for `s1_6_local` (`region_weights3` + `region_gain3`).
-    public static let maskShadowTravel: Double = 0.90
-    public static let maskMidTravel: Double = 0.70
-    public static let maskHighTravel: Double = 0.60
 
     /// The three Gaussian centres and their width, in EV relative to display white.
     public static let bandCentres: (shadow: Double, mid: Double, high: Double) = (-6.8, -3.6, 0.2)
@@ -191,7 +188,11 @@ public enum S2Regions {
         return worst
     }
 
-    /// The three global displacements, in EV, after the monotonicity gate.
+    /// The three displacements, in EV, after the monotonicity gate.
+    ///
+    /// 581 — this is **the** chain now: S2 and `s1_6_local` both call it, so a slider number has one
+    /// meaning. 074's `maskTravelEV` (0.90 / 0.70 / 0.60 and the old `deficit` gate) was deleted with
+    /// the unification; nothing reads it.
     public static func travelEV(shadows: Double, midtones: Double, highlights: Double)
         -> (shadow: Double, mid: Double, high: Double) {
         var ds = shadows / 100 * shadowTravel
@@ -204,32 +205,6 @@ public enum S2Regions {
                 // `1 − worst` is the amount the raw bands ate from the identity slope; scale the
                 // displacements so the minimum lands exactly on `minSlope`.
                 let scale = (1 - minSlope) / (1 - worst)
-                ds *= scale
-                dm *= scale
-                dh *= scale
-            }
-        }
-        return (ds, dm, dh)
-    }
-
-    /// The mask path's travels: 074's two windows and 074's gate, **unchanged by 306**.
-    ///
-    /// `s1_6_local` reads `region_weights3` / `region_gain3` and the third EV displacement, so this
-    /// deliberately keeps 0.90 / 0.70 / 0.60 and the old `deficit` approximation. §4 of 306: the
-    /// global and masked meanings of the same slider stay different until a later task unifies them.
-    public static func maskTravelEV(shadows: Double, midtones: Double, highlights: Double)
-        -> (shadow: Double, mid: Double, high: Double) {
-        var ds = shadows / 100 * maskShadowTravel
-        var dm = midtones / 100 * maskMidTravel
-        var dh = highlights / 100 * maskHighTravel
-
-        if !limiterDisabled {
-            let deficit = max(
-                (1.5 / 1.5) * abs(dm - ds),      // shadow↔mid seam is 1.5 EV wide
-                (1.5 / 1.5) * abs(dh - dm),      // mid↔high seam is 1.5 EV wide
-                (1.5 / 2.0) * abs(dh))           // 124: the high release is +4…+6 EV (2 EV wide)
-            if deficit > 1 - minSlope {
-                let scale = minSlope / deficit
                 ds *= scale
                 dm *= scale
                 dh *= scale

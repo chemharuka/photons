@@ -160,7 +160,7 @@ public struct AnselDenoiseOptions: Sendable, Equatable {
     /// CLI parsing are untouched, so a caller that passes `strength:` explicitly still gets it.
     ///
     /// 口径修正（覆盖 §396 ①）：这条只在 `look == .classic` 时被发出去。默认的 `.nlmf` 由工具按
-    /// 本帧测得的 σ 自己定力度（0.70–0.85），所以 app 的默认路径不再发 `--strength 0.50`。
+    /// 本帧测得的 σ 自己定力度（0.70–0.95，上限随 2026-12-02 的 σ 拟合修正一起抬），所以 app 的默认路径不再发 `--strength 0.50`。
     public var strength: Double = 0.50
 
     /// 564 — coherence-gated fine-band blend. Defaults are the engine's §9 measured look

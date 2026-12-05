@@ -560,6 +560,37 @@ extension LoupeController {
         }
     }
 
+    /// 583 — a frame for the camera on screen arrived while the bridge was still moving. The real
+    /// pixels are better than the picture the animation is carrying, so the bridge ends here: no stop
+    /// present (the caller's frame is about to become the canvas), no waiting frame left behind.
+    ///
+    /// This is deliberately not `finishZoomBridge()`: that function's job is to *draw* the stop when
+    /// nothing is waiting, which would put the old texture up one more time immediately before the
+    /// new one replaces it.
+    func endZoomBridgeForIncomingFrame() {
+        guard zoomBridge != nil else { return }
+        zoomBridgeSerial += 1                 // any timer still in flight is stale now
+        stopZoomBridgeTicker()
+        zoomBridge = nil
+        zoomBridgeAllowsFreshPresentation = false
+        zoomBridgeCompletedCount += 1
+        if let pending = pendingFrame {
+            pendingFrame = nil
+            pending.canvas.recycle(on: queue)
+            // The incoming frame is newer than anything held, so the held one is superseded either
+            // way — but only a camera change is a "drop" in the counter's sense.
+            if pending.state != currentCamera { zoomBridgePendingDrops += 1 }
+            // 535 — it never reached the layer: its cache write is lost with it.
+            if let attempt = pending.attempt, attempt.reason == nil {
+                recordCanvasCacheStoreSkip(.heldByZoomBridge, attempt)
+            }
+        }
+        // The picture that just landed is at the current camera, so the chrome goes back to that
+        // projection in this same turn rather than waiting for the next event.
+        syncCropOverlay()
+        syncMaskOverlays()
+    }
+
     /// The geometry has arrived (or the clock has run out): stop driving the window and hand the
     /// waiting frame over.
     ///
@@ -576,6 +607,7 @@ extension LoupeController {
         let reached = zoomBridgeFrames.last(where: { $0.serial == serial }).map { $0.progress >= 0.999 }
             ?? false
         zoomBridge = nil
+        zoomBridgeAllowsFreshPresentation = false
         guard wasBridging else { return }
         zoomBridgeCompletedCount += 1
         // ② (2026-10-27) — the picture on the canvas is the stop's own geometry now, so the overlay
@@ -588,6 +620,20 @@ extension LoupeController {
         }
         if let pending = pendingFrame {
             pendingFrame = nil
+            // 583 — the held frame is only the bridge's ending if it is still the camera's frame. A
+            // pan or a stop change that arrived during the 180 ms leaves it rendered for a camera
+            // nobody is looking at; handing it over here is the user's second symptom (the mask area
+            // of another zoom level). Recycle it, and ask for the camera that is on screen now.
+            guard pending.state == currentCamera else {
+                pending.canvas.recycle(on: queue)
+                zoomBridgePendingDrops += 1
+                // 535 — it never reached the layer, so its cache write is genuinely lost.
+                if let attempt = pending.attempt, attempt.reason == nil {
+                    recordCanvasCacheStoreSkip(.heldByZoomBridge, attempt)
+                }
+                requestViewportRender()
+                return
+            }
             // 535 — the held frame is reaching the layer now, so this is where its cache write
             // belongs. `pending.attempt` is not passed: it was already counted when the frame was
             // first offered to `present`.
@@ -1363,6 +1409,10 @@ extension LoupeController {
     /// Redraw the ring from the current radius and pointer. Pure overlay work: no render request,
     /// no decode, no history.
     func refreshHealRing() {
+        // 587 — `viewPoint → canvasPoint` is the event's `convert(_:from: nil)`, already applied when
+        // `pointerMoved(to:)` stored `pointerCanvasPoint`: both sides are view points, y **down**.
+        // `BrushRingView` shares that same flipped space (its own layers contribute no flip), so the
+        // stored point is used as-is — one conversion, no `height - y`.
         guard session?.healTool == true,
               let point = pointerCanvasPoint,
               let radius = healRingRadiusInPoints else {
@@ -4171,6 +4221,11 @@ extension LoupeController {
             let histogram = try graph.measureHistogram(request.edit, bins: 256,
                                                        headroom: request.ceiling,
                                                        ceiling: HighlightCeiling.current)
+            // 584 — this graph measured a **whole-picture** render, and nothing will ask it for those
+            // source-sized memos again until the next measurement: the frame path is a different
+            // graph on another queue. Hand its caches and idle pool back now instead of keeping a
+            // second 60 MP working set alive beside the frame graph.
+            graph.releaseAllTextures()
             histogramLock.lock()
             pictureRenderUses += 1
             histogramLock.unlock()

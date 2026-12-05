@@ -90,67 +90,43 @@ public struct HealCardPanel: View {
 
     private var content: some View {
         VStack(alignment: .leading, spacing: 6) {
+            // 586 — the first row is **status only**: the count and the preset's name. It is not a
+            // button and does not take clicks; both entries are the labelled buttons below.
             HStack(spacing: 6) {
-                Button {
-                    session.healTool.toggle()
-                    // One canvas gesture at a time: arming the spot tool disarms the brush.
-                    if session.healTool { session.maskTool = .off }
-                } label: {
-                    Label(Loc.t("修复"), systemImage: "bandage")
-                        .font(.system(size: 10, weight: .medium))
-                        // 276 — under `.plain` the hit area is the label's **content** (icon and the
-                        // text block), not its bounds: a click in the gap between them (the button's
-                        // geometric centre) fell through. This explicit rectangle makes the
-                        // whole label clickable without changing what `.plain` draws.
-                        .contentShape(Rectangle())
-                }
-                // 276 — `.borderless` made the test pass but shifted the glyph by ~1 px (706–720 of
-                // 3672 pixels differ against `.plain`, max channel delta 183), and 253's contract is
-                // that the fill carries the state, not the button style. `.plain` plus the label's
-                // explicit `contentShape` above is clickable *and* pixel-identical to 253.
-                .buttonStyle(.plain)
-                .controlSize(.mini)
-                // 253 — the visible blue is the fill, not `.tint` (a bordered button's tint never
-                // paints its bezel). One style for every tool button: `ToolActiveStyle`.
-                .toolActive(session.healTool)
-                .accessibilityIdentifier("inspector.heal.tool")
-                .help(Loc.t("点画布 = 在点击处加一个修复点；源点自动搜索，关掉自动取源则取右边一个半径。⌥+滚轮 或 [ / ] 调大小"))
-                // Its frame is the button's, so a hosted test can click the real SwiftUI button
-                // (AX is empty under `swift test`). `hitTest` is nil: the probe never eats a click.
-                .background(HealToolProbeHost(isArmed: session.healTool))
-
+                Text(Loc.t("修复"))
+                    .font(.system(size: 10, weight: .medium))
+                    .foregroundStyle(.secondary)
                 Text("\(session.edit.healSpots.count)/\(HealSpot.maxCount)")
                     .font(.system(size: 9, design: .monospaced))
                     .foregroundStyle(.tertiary)
                 Spacer(minLength: 4)
-                if session.healToolMode == .heal {
-                    Picker("", selection: healModeBinding) {
-                        ForEach(HealMode.allCases, id: \.rawValue) { mode in
-                            Text(mode.label).tag(mode)
-                        }
-                    }
-                    .pickerStyle(.segmented)
-                    .controlSize(.mini)
-                    .labelsHidden()
-                    .frame(width: 86)
-                    .accessibilityIdentifier("inspector.heal.mode")
-                }
             }
-            // 229 — 修复 / 红眼. One card, two presets of the same spot tool.
-            //
-            // 253 — built from `ToolSegmentButton` instead of the native segmented Picker so the
-            // selected preset is the same accent fill + white text as every other armed tool.
+            .allowsHitTesting(false)
+            .accessibilityIdentifier("inspector.heal.status")
+
+            // 586 — 修复 / 红眼 are two **entries**, not a mode strip: either one arms the spot tool,
+            // and clicking the already-active one disarms it. The bandage and eye glyphs stay.
             HStack(spacing: 2) {
                 ForEach(HealToolMode.allCases, id: \.rawValue) { mode in
-                    ToolSegmentButton(title: mode.label,
-                                      active: session.healTool && session.healToolMode == mode) {
-                        healToolModeBinding.wrappedValue = mode
-                    }
-                    .accessibilityIdentifier("inspector.redeye.mode.\(mode.rawValue)")
+                    healArmButton(mode)
                 }
             }
             .accessibilityIdentifier("inspector.redeye.mode")
-            .help(Loc.t("红眼是 修复 的一个预设：点一次找红瞳并修正，拖动连续修补"))
+
+            // 229 — 修复 / 克隆 is a property of the spot, not of the card's chosen tool; it stays a
+            // picker, just on its own row so the first row remains pure status.
+            if session.healToolMode == .heal {
+                Picker("", selection: healModeBinding) {
+                    ForEach(HealMode.allCases, id: \.rawValue) { mode in
+                        Text(mode.label).tag(mode)
+                    }
+                }
+                .pickerStyle(.segmented)
+                .controlSize(.mini)
+                .labelsHidden()
+                .frame(width: 86)
+                .accessibilityIdentifier("inspector.heal.mode")
+            }
             if session.healToolMode == .redeye {
                 redEyeControls
             }
@@ -177,6 +153,63 @@ public struct HealCardPanel: View {
                     healRow(spot)
                 }
             }
+        }
+    }
+
+    /// One of the card's two tool entries. Both are icon + label and use the same active fill, so
+    /// only the armed preset is blue; the other stays secondary.
+    private func healArmButton(_ mode: HealToolMode) -> some View {
+        let active = session.healTool && session.healToolMode == mode
+        return Button {
+            if active {
+                session.healTool = false
+            } else {
+                session.healTool = true
+                session.healToolMode = mode
+                // One canvas gesture at a time: arming the spot tool disarms the brush.
+                session.maskTool = .off
+            }
+        } label: {
+            Label(mode.label, systemImage: Self.armIcon(mode))
+                .font(.system(size: 10, weight: .medium))
+                .frame(maxWidth: .infinity)
+                // 276/586 — under `.plain` the hit area is the label's **content**, not its bounds:
+                // a click in the gap between the glyph and the text fell through. The entry is the
+                // whole label, so make the full-width frame clickable.
+                .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .controlSize(.mini)
+        .toolActive(active)
+        .accessibilityAddTraits(active ? [.isSelected] : [])
+        .accessibilityIdentifier(Self.armIdentifier(mode))
+        .help(Self.armHelp(mode))
+        // Its frame is the button's, so a hosted test can click the real SwiftUI button
+        // (AX is empty under `swift test`). `hitTest` is nil: the probe never eats a click.
+        .background(HealToolProbeHost(mode: mode, isArmed: active,
+                                      identifier: Self.armIdentifier(mode)))
+    }
+
+    private static func armIcon(_ mode: HealToolMode) -> String {
+        switch mode {
+        case .heal: return "bandage"
+        case .redeye: return "eye"
+        }
+    }
+
+    private static func armIdentifier(_ mode: HealToolMode) -> String {
+        switch mode {
+        case .heal: return "inspector.heal.arm.heal"
+        case .redeye: return "inspector.heal.arm.redeye"
+        }
+    }
+
+    private static func armHelp(_ mode: HealToolMode) -> String {
+        switch mode {
+        case .heal:
+            return Loc.t("点画布 = 在点击处加一个修复点；源点自动搜索，关掉自动取源则取右边一个半径。⌥+滚轮 或 [ / ] 调大小")
+        case .redeye:
+            return Loc.t("红眼是 修复 的一个预设：点一次找红瞳并修正，拖动连续修补")
         }
     }
 
@@ -257,10 +290,6 @@ public struct HealCardPanel: View {
         }
     }
 
-    private var healToolModeBinding: Binding<HealToolMode> {
-        Binding(get: { session.healToolMode }, set: { session.healToolMode = $0 })
-    }
-
     private var redEyeRadiusBinding: Binding<Double> {
         Binding(get: { session.redEyeRadiusPoints },
                 set: { session.redEyeRadiusPoints = min(max($0,
@@ -321,27 +350,35 @@ struct HealCardProbeHost: NSViewRepresentable {
     }
 }
 
-/// The 修复 tool button's own frame. Full-size on purpose (a 1 × 1 probe would give a test no target
-/// to click), never a hit target, never drawn.
+/// One 修复/红眼 entry's own frame. Full-size on purpose (a 1 × 1 probe would give a test no target
+/// to click), never a hit target, never drawn. `mode` tells the two entries apart; the accessibility
+/// identifier is published here too because the AX tree is unavailable under `swift test`.
 public final class HealToolProbe: NSView {
+    public private(set) var mode: HealToolMode = .heal
     public private(set) var isArmed: Bool = false
 
     public override func hitTest(_ point: NSPoint) -> NSView? { nil }
     public override var isOpaque: Bool { false }
 
-    public func publish(isArmed: Bool) { self.isArmed = isArmed }
+    public func publish(mode: HealToolMode, isArmed: Bool, identifier: String) {
+        self.mode = mode
+        self.isArmed = isArmed
+        setAccessibilityIdentifier(identifier)
+    }
 }
 
 struct HealToolProbeHost: NSViewRepresentable {
+    var mode: HealToolMode
     var isArmed: Bool
+    var identifier: String
 
     func makeNSView(context: Context) -> HealToolProbe {
         let probe = HealToolProbe()
-        probe.publish(isArmed: isArmed)
+        probe.publish(mode: mode, isArmed: isArmed, identifier: identifier)
         return probe
     }
 
     func updateNSView(_ probe: HealToolProbe, context: Context) {
-        probe.publish(isArmed: isArmed)
+        probe.publish(mode: mode, isArmed: isArmed, identifier: identifier)
     }
 }

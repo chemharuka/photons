@@ -508,11 +508,17 @@ public struct InspectorView: View {
             // 087/334: 第三张卡 —— 变换：左转 / 右转 90° + 水平 / 垂直镜像。
             angleTransformCard
         case .masks:
-            // 221: two cards, one under the other — 蒙版 (what exists / what is selected) and 修复
-            // (the spot tool and its rows). Both are always mounted, empty or not.
+            // 221: two cards, one under the other — 修复 (the spot tool and its rows) and 蒙版
+            // (what exists / what is selected). Both are always mounted, empty or not.
+            //
+            // 580 — **the tool goes above the list.** A selected mask expands its shape controls
+            // and thirteen local sliders (≈380 pt), so with the 修复 card underneath it, a
+            // document with one or two masks pushed the tool below the fold: the card was still
+            // mounted, just not reachable without scrolling, which reads as "the brush is gone".
+            // The tool is the thing you reach for; the list is what you scroll.
             VStack(spacing: 8) {
-                MaskListPanel(session: session, loupe: loupe)
                 HealCardPanel(session: session, loupe: loupe)
+                MaskListPanel(session: session, loupe: loupe)
             }
         case .history:
             // 077: the timeline draws its own header and card chrome (the mask list does the same):

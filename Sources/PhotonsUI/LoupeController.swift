@@ -293,6 +293,10 @@ public final class LoupeController: NSViewController, HeadroomSource {
     /// re-rendered while the slider is held (571-A: no half-resolution canvas frame exists to draw).
     public var frameSource: FrameSource? {
         didSet {
+            // 583 — a harness that spells a pan as "the same file at another camera" moves the camera
+            // just as `setViewState` does. Not moving the counter here would leave frames for the
+            // previous camera looking current (the harness is the only writer of `source.state`).
+            if frameSource?.state != oldValue?.state { cameraGeneration &+= 1 }
             // 039 / 065: a different **photo** is a different picture, so the low-resolution backdrop is
             // released here (and, since 065b, the new photo's is asked for at once). An edit keeps the
             // identity (`contentHash|assetID`), so a slider never reaches this line — the digest half of
@@ -363,6 +367,12 @@ public final class LoupeController: NSViewController, HeadroomSource {
         /// The caller's frame generation. `var` because `scheduleRender` bumps the counter *after* it
         /// has decided there is something to draw, and the job it just built has to carry the new one.
         var generation: Int
+        /// 583 — the camera this job was built for, as a monotone counter. `generation` moves for a
+        /// document/photo/resize intent; a **camera** change (pan, pinch, stop) deliberately does not
+        /// move it, so without this a frame rendered for the previous camera reached the layer. A
+        /// frame whose camera generation is no longer the controller's is the same kind of stale
+        /// frame as a `generation` mismatch and is dropped at the same place.
+        var cameraGeneration: Int
         /// Only edit frames carry a slider timestamp.
         let changedAt: CFAbsoluteTime
         /// 080: what the frame is of, snapshotted with the document and the camera. A `\` or a
@@ -574,6 +584,8 @@ public final class LoupeController: NSViewController, HeadroomSource {
         case heldByFrozenCanvas
         /// The frame was rendered for another canvas and drawn frozen/stretched.
         case staleCanvas
+        /// 583 — the frame was rendered for another camera and never reached the layer.
+        case staleCamera
         /// The GPU copy failed (no device/queue/buffer or a refused blit).
         case copyFailed
     }
@@ -685,6 +697,11 @@ public final class LoupeController: NSViewController, HeadroomSource {
     public internal(set) var framingCalls = 0
     private var decodeMilliseconds: Double = 0
     var generation = 0
+    /// 583 — every camera write (`setViewState`'s one line) moves this. It answers "is this frame's
+    /// camera still the one on screen?" without overloading `generation`, whose moves are document,
+    /// photo and canvas intents (the crop overlay and the canvas cache both key on those). A pan must
+    /// not invalidate a document intent, and a document intent must not make a stale camera current.
+    public private(set) var cameraGeneration = 0
     // 572: widened for AutoAdjustService (the move is mechanical; the next lane removes the host back-reference)
     weak var session: CatalogSession?
     private let bridge = ObservationBridge()
@@ -943,6 +960,11 @@ public final class LoupeController: NSViewController, HeadroomSource {
 
     /// Where the loupe is looking, in source pixels. The only view-state this type keeps.
     public private(set) var viewState = LoupeViewState.fit
+    /// 583 — the camera the loupe is asking the renderer for. In the app that is `viewState`
+    /// (`setViewState` writes it, and nothing else does). The `frameSource` harness names a camera of
+    /// its own (`FrameSource.state`, written by `setViewState` in the app-shaped tests and directly by
+    /// the queue/bench harnesses), so the invariant must read the same value `makeJob` puts on a job.
+    var currentCamera: LoupeViewState { frameSource?.state ?? viewState }
     /// The camera the 裁切 tool borrowed: restored on 应用/取消, so a precision tool never leaves the
     /// user at a zoom they did not choose (`WINDOW_INTEGRATION.md:14` — 临时fit，退出恢复会话视口).
     var cropEntryState: LoupeViewState?
@@ -1051,6 +1073,9 @@ public final class LoupeController: NSViewController, HeadroomSource {
     /// Frames that were rendered but thrown away because the generation moved on (a newer request
     /// superseded them) — a normal outcome during a gesture, a *bug signal* when nothing moved.
     public private(set) var staleFrameDrops = 0
+    /// 583 — frames that reached `present` for a camera other than the one on screen and were
+    /// recycled before the layer (the present-side half of the camera invariant).
+    public private(set) var staleCameraDrops = 0
     /// Frames that had nothing to draw: no decoded rung was resident when they ran.
     public private(set) var emptyFrameDrops = 0
 
@@ -1058,6 +1083,10 @@ public final class LoupeController: NSViewController, HeadroomSource {
     public private(set) var firstFrameMilliseconds: Double = 0
     public private(set) var secondFrameMilliseconds: Double = 0
     public private(set) var lastFrame: FrameResult?
+    /// 583 — the camera the frame on the layer was rendered for. The read-only companion to
+    /// `lastFrame`: a settle test asks "is the picture on screen the current camera's?" without
+    /// re-deriving it from a `FrameResult` that carries no camera.
+    public private(set) var lastPresentedState: LoupeViewState?
     public private(set) var lastTimings: FrameTimings?
     public internal(set) var lastPresentError: String?
 
@@ -1997,6 +2026,11 @@ public final class LoupeController: NSViewController, HeadroomSource {
         guard next != viewState else { return }
         let previous = viewState
         viewState = next
+        // 583 — the camera is a new intent of its own. `generation` is deliberately not moved here:
+        // it belongs to document/photo/canvas intents (the crop overlay and the canvas cache read its
+        // moves). This counter is what makes a frame rendered for the previous camera unable to land
+        // on this one (`present` and `renderFrame` both compare it).
+        cameraGeneration &+= 1
         // One camera, one place it is stored: a `FrameSource` names a file *and* the camera to render
         // it from, so a zoom that did not travel into it would leave `viewState` and the rendered
         // frames disagreeing (the trap for every "zoom, then look at the frame" test).
@@ -2091,7 +2125,18 @@ public final class LoupeController: NSViewController, HeadroomSource {
     /// Bridges that reached their target geometry (and presented whatever frame was waiting).
     public internal(set) var zoomBridgeCompletedCount = 0
     /// Held frames thrown away because the camera moved on before they could be shown.
-    public private(set) var zoomBridgePendingDrops = 0
+    public internal(set) var zoomBridgePendingDrops = 0
+    /// 583 — stop changes that refused to animate because the frame on the canvas belonged to another
+    /// document (typically the pre-显示蒙版 picture). The new document's frame is the change.
+    public private(set) var zoomBridgeStaleDocumentRefusals = 0
+    /// 583 — may a frame of the current camera cut a running bridge short?
+    ///
+    /// Only a **continuous** gesture gets this: a bridge that replaced a running one (each magnify
+    /// event retargets it) is one of a rapid series, and holding every new frame until the 180 ms
+    /// timer would leave the whole gesture on one texture. A discrete stop change keeps its old
+    /// behaviour — the target's frame is held and handed over by `finishZoomBridge`, so the slide is
+    /// still 180 ms and ends at `.whole` (370 ③).
+    var zoomBridgeAllowsFreshPresentation = false
 
     /// One presented frame of a stop change: the progress it was drawn at, the sampling window it
     /// was drawn with, and the drawable it went into (025 — the evidence lives here).
@@ -2164,6 +2209,14 @@ public final class LoupeController: NSViewController, HeadroomSource {
         public let kind: String
         public let decodeScale: Float
         public let fromCanvasCache: Bool
+        /// 583 — the frame's own camera and the camera that was on screen at the instant it reached
+        /// the layer. They are equal for every frame except the explicitly-marked frozen/bridge ones;
+        /// the acceptance reads the pair, not a reconstruction from later state.
+        public let camera: LoupeViewState
+        public let liveCamera: LoupeViewState
+        /// The document the pixels carry, so "an unmasked frame during 显示蒙版" is a recorded fact.
+        public let showMaskID: String?
+        public let staleCameraAllowed: Bool
     }
     public private(set) var framePresentLog: [FramePresentRecord] = []
 
@@ -2249,10 +2302,32 @@ public final class LoupeController: NSViewController, HeadroomSource {
     ///
     /// Returns whether a bridge is **running** after the call — that is what tells `setViewState`
     /// whether the crop overlay must follow an animation or may cut straight to the target geometry.
+    /// 583 — the document the canvas is supposed to render right now, from the same two inputs
+    /// `makeJob` uses (a harness `frameSource`, or the session through the crop workspace's canvas
+    /// edit). The bridge's animation source must be a frame of **this** document.
+    private var currentCanvasDocumentEdit: EditModel? {
+        if let source = frameSource { return source.edit }
+        guard let session, session.mode == .loupe else { return nil }
+        return cropTool.canvasEdit(from: session.edit)
+    }
+
     @discardableResult
     private func armZoomBridge(from old: LoupeViewState, to new: LoupeViewState,
                                framing: LoupeFraming, anchor: LoupeZoomAnchor) -> Bool {
         guard lastFrame != nil, let onCanvas = canvasTexture else { return false }  // nothing to carry
+        // 583 — the picture on the canvas is the animation's only source, so if its document is not
+        // the one on screen (the typical case: 显示蒙版 was just enabled and its frame has not landed
+        // yet) animating it would slide the **un-overlaid** picture through the new camera and hold
+        // it there for 180 ms. There is nothing honest to carry: refuse the bridge, and let the new
+        // document's frame arrive and cut straight to the new camera. The comparison is the pixel
+        // digest on purpose — a crop/straighten change inside the same document must still animate,
+        // and `editRevision` would also refuse a slider drag that changes a pixel the bridge can show.
+        if let onScreen = lastFrame, let document = currentCanvasDocumentEdit,
+           CanvasFrameCache.pixelEditDigest(onScreen.edit)
+               != CanvasFrameCache.pixelEditDigest(document) {
+            zoomBridgeStaleDocumentRefusals += 1
+            return false
+        }
         let canvas = viewportPixels
         let texture = ImageSize(width: onCanvas.texture.width, height: onCanvas.texture.height)
         let fromMapping = canvasContent?.mapping ?? framing.mapping(of: old)
@@ -2286,10 +2361,17 @@ public final class LoupeController: NSViewController, HeadroomSource {
             // clamped to the same rect): the arriving frame *is* the whole change.
             zoomBridgeSerial += 1
             zoomBridge = nil
+            zoomBridgeAllowsFreshPresentation = false
             stopZoomBridgeTicker()
             return false
         }
         if wasBridging { zoomBridgeRetargets += 1 }
+        // 583 — see the flag: only a replacement bridge that arrives within a few display frames of
+        // the previous one is a touchpad/pinch series and may be cut short by the current camera's
+        // frame. ⌘= pressed 70 ms apart is a series of **stop changes** and keeps the 180 ms slide
+        // and its retarget-from-the-running-map arithmetic (370's monotone run).
+        let sincePreviousArm = CACurrentMediaTime() - zoomBridgeStart
+        zoomBridgeAllowsFreshPresentation = wasBridging && sincePreviousArm < 0.024
         // A held frame for a camera we are no longer going to belongs nowhere: recycle it and let the
         // render that this stop change asks for take its place.
         if let pending = pendingFrame, pending.state != new {
@@ -2471,6 +2553,7 @@ public final class LoupeController: NSViewController, HeadroomSource {
         stopZoomBridgeTicker()
         let wasBridging = zoomBridge != nil
         zoomBridge = nil
+        zoomBridgeAllowsFreshPresentation = false
         zoomBridgeCanvas = nil
         // ② (2026-10-27) — a torn-down bridge (resize, photo switch, leaving the tool) leaves the
         // overlay at a mid-transition rect nobody is going to animate away. Put it back on the current
@@ -3293,7 +3376,8 @@ public final class LoupeController: NSViewController, HeadroomSource {
             canvasSizeBox.store(source.viewport)
             var job = RenderJob(kind: kind, url: source.url, baseIdentity: source.identity,
                                 viewport: source.viewport, edit: source.edit, state: source.state,
-                                target: target, generation: gen, changedAt: changedAt)
+                                target: target, generation: gen,
+                                cameraGeneration: cameraGeneration, changedAt: changedAt)
             job.mode = frameMode
             job.fitScale = currentCropWorkspaceFitScale
             job.canvasRole = role
@@ -3321,7 +3405,7 @@ public final class LoupeController: NSViewController, HeadroomSource {
         let edit = cropTool.canvasEdit(from: session.edit)
         var job = RenderJob(kind: kind, url: url, baseIdentity: ladderIdentity(asset), viewport: viewport,
                             edit: edit, state: viewState, target: target, generation: gen,
-                            changedAt: changedAt)
+                            cameraGeneration: cameraGeneration, changedAt: changedAt)
         // 080: the mode is snapshotted with the camera and the document, so the frame the queue
         // renders is the frame the user asked for even if `\` is pressed again while it is in flight.
         job.mode = frameMode
@@ -3362,9 +3446,13 @@ public final class LoupeController: NSViewController, HeadroomSource {
 
         DispatchQueue.main.async { [weak self] in
             guard let self else { return }
-            // A frame whose generation moved on is not presented: the camera (or the photo) is not
-            // the one this frame was rendered for. The single-flight flag is released either way.
-            if self.generation == job.generation, let frame {
+            // A frame whose generation moved on is not presented: the document (or the photo, or the
+            // canvas) is not the one this frame was rendered for. 583 adds the camera's own counter:
+            // a pan/pinch/stop change does not move `generation` by design, so without this check a
+            // frame rendered for the previous camera still reached the layer. The single-flight flag
+            // is released either way.
+            if self.generation == job.generation,
+               self.cameraGeneration == job.cameraGeneration, let frame {
                 self.lastPresentedScale = frame.decodeScale
                 // 434 — a settled frame for the whole document goes into the window canvas cache.
                 // A pan (`.view` without `cacheable`), a slider drag (`.edit`) and a preview rung
@@ -3626,6 +3714,16 @@ public final class LoupeController: NSViewController, HeadroomSource {
             }
         }
     }
+
+    /// 584 — the diagnostics the bench and the lifecycle acceptance read.
+    ///
+    /// `heldGraphBytesBySlot` is the current frame graph's own accounting (source pass, GMW memos,
+    /// stage cache, atlas, pool, scratch); `liveRenderGraphCount` is the process-wide count. Both are
+    /// read-only and cheap; neither allocates or renders.
+    public var heldGraphBytesBySlot: [String: Int] { frameState.graph?.heldBytesBySlot ?? [:] }
+    public var liveRenderGraphCount: Int { RenderGraph.liveGraphCount }
+    public var peakLiveRenderGraphCount: Int { RenderGraph.peakLiveGraphCount }
+    public var textureAllocatedBytes: Int { frameState.graph?.textureAllocatedBytes ?? 0 }
 
     /// P1b — give this graph's **idle** textures back to the device.
     ///
@@ -4649,7 +4747,7 @@ public final class LoupeController: NSViewController, HeadroomSource {
     }
 
     /// 535 — one refusal, counted and named. Called once per attempt, on the main thread.
-    private func recordCanvasCacheStoreSkip(_ reason: CanvasCacheStoreSkipReason,
+    func recordCanvasCacheStoreSkip(_ reason: CanvasCacheStoreSkipReason,
                                             _ attempt: CanvasCacheStoreAttempt) {
         canvasCacheStoreSkips[reason, default: 0] += 1
         canvasCacheLastSkip = CanvasCacheStoreSkip(reason: reason, kind: attempt.kind,
@@ -5097,9 +5195,13 @@ public final class LoupeController: NSViewController, HeadroomSource {
             // P1b: a different rung of this picture (or another picture) means the graph's idle
             // textures are for a canvas nobody will ask for again. Hand them back *before* the new
             // source is built, not at the same moment as its 483 MB source texture.
-            previous.graph?.releaseIdleTextures()
-            // A new source needs a new graph, so the graph group is deliberately **not** carried
-            // forward here: the `identity` check below then always builds one.
+            //
+            // 584 — and "idle" is not enough for the old graph: the canvas texture the layer is
+            // still showing holds it alive through `canvasTexture`/`lastFrame`, so its stage cache
+            // (≤1.5 GB), atlas and GMW result would ride along beside the new graph. `releaseAll`
+            // drops every cache slot and every *idle* pool texture; the pixels on screen are not in
+            // either (the S4 output is a live frame, not an idle entry), so the present still works.
+            previous.graph?.releaseAllTextures()
         }
         let capabilities = outcome.rung.capabilities
         let usedCache = outcome.cached
@@ -5793,7 +5895,8 @@ public final class LoupeController: NSViewController, HeadroomSource {
                          storeAttempt: CanvasCacheStoreAttempt? = nil,
                          fromCanvasCache: Bool = false,
                          cachePhoto: String? = nil,
-                         origin: String = "render") {
+                         origin: String = "render",
+                         allowStaleCamera: Bool = false) {
         guard let presenter else {
             lastPresentError = "no Metal presenter"
             return
@@ -5810,6 +5913,27 @@ public final class LoupeController: NSViewController, HeadroomSource {
         // 440 — the ownership travels **with** the texture. `makeFrame` stamped `.graph(the graph)`;
         // a canvas-cache hit's `frameResult()` carries `.cacheCopy`. Nothing below decides it again.
         let frameCanvas = OwnedCanvasTexture(texture: frame.texture, owner: frame.owner)
+        // 583 — **the canvas is the camera, not just the document.** A frame rendered for another
+        // camera is another zoom level's pixels: presenting it would put an old crop up while the
+        // percentage, the mask chrome and the projection are already the new camera's (the user's
+        // 「显示的是另一个缩放级别下的蒙版区域」). This is the one gate every present path goes
+        // through, so an in-flight frame that lost the race with a pan, a pinch or a stop change is
+        // recycled here instead of reaching the layer.
+        //
+        // `allowStaleCamera` is the explicit marker for the two frames that are *meant* to be old
+        // (the frozen/stale-canvas replay, and the bridge's held frame when it is legitimate). The
+        // counter-proof switch `forceStaleCanvasPresent` keeps its old meaning for 066's test.
+        if !allowStaleCamera, !forceStaleCanvasPresent, state != currentCamera {
+            staleCameraDrops += 1
+            if let storeAttempt, storeAttempt.reason == nil {
+                recordCanvasCacheStoreSkip(.staleCamera, storeAttempt)
+            }
+            frameCanvas.recycle(on: queue)
+            // The camera on screen still needs its own frame: one request, coalesced with whatever
+            // is already in flight by the viewport renderer.
+            requestViewportRender()
+            return
+        }
         // 340 — **one** snapshot for the whole present. The graph this frame's texture belongs to and
         // the photo it is of are two facts of the same frame: reading them separately let a frame land
         // in between and pair this texture with the next picture's graph.
@@ -5828,26 +5952,38 @@ public final class LoupeController: NSViewController, HeadroomSource {
             photoSwitchTime = nil
             lastPhotoSwitchFirstFrameMilliseconds = (CACurrentMediaTime() - at) * 1000
         }
-        // A frame that lands while the bridge is still moving is the right picture at the wrong
-        // time. Presenting it now would cut the motion off at whatever scale the composite happens
-        // to be at — from a resident rung that is ~10 ms into a 180 ms slide, i.e. 1 % of the way —
-        // which is exactly the cut this whole mechanism exists to remove, only at a random scale.
+        // 583 — a frame for **the camera on screen** is better than the picture the bridge is
+        // carrying: the old frame was rendered before the document (a just-enabled 显示蒙版) or the
+        // camera moved on, and holding it until the animation's end is how a continuous gesture spent
+        // its whole length on one stale texture. End the bridge without drawing its stop, then let
+        // the frame below take the layer through the normal path.
         //
-        // So it is **held**: the canvas keeps the picture the eye is following, the frame waits, and
-        // `finishZoomBridge` hands it to this same function when the geometry arrives. Holding is not
-        // discarding — the generation gate upstream has already decided this frame is the current
-        // one — and nothing renders twice: `present` remains the single path to the layer.
-        if zoomBridge != nil {
-            if let old = pendingFrame {
-                // Superseded either way: a frame for the same camera that arrived later is the
-                // better one, and a frame for a camera we are no longer going to is not ours.
-                if old.state != state { zoomBridgePendingDrops += 1 }
-                old.canvas.recycle(on: queue)
+        // Anything else (a frame for a camera we have already left) was dropped by the gate above;
+        // the only frames that can still arrive here with the bridge up are the explicit frozen ones,
+        // and those go straight to the layer as before.
+        if zoomBridge != nil, !allowStaleCamera {
+            if zoomBridgeAllowsFreshPresentation {
+                endZoomBridgeForIncomingFrame()
+            } else {
+                // A click's stop change is still the old 180 ms slide: the target's frame is held and
+                // handed over by `finishZoomBridge` at `.whole` (the 370 ③ bit-exact end). Only a
+                // bridge that replaced another one — a continuous gesture — lets it cut in early.
+                if let old = pendingFrame {
+                    // Superseded either way: a frame for the same camera that arrived later is the
+                    // better one, and a frame for a camera we are no longer going to is not ours.
+                    if old.state != state {
+                        zoomBridgePendingDrops += 1
+                        if let attempt = old.attempt, attempt.reason == nil {
+                            recordCanvasCacheStoreSkip(.heldByZoomBridge, attempt)
+                        }
+                    }
+                    old.canvas.recycle(on: queue)
+                }
+                pendingFrame = (frame, frameCanvas, renderMilliseconds, state, storeKey: storeKey,
+                                attempt: storeAttempt)
+                zoomBridgeCoveredPresents += 1
+                return
             }
-            pendingFrame = (frame, frameCanvas, renderMilliseconds, state, storeKey: storeKey,
-                            attempt: storeAttempt)
-            zoomBridgeCoveredPresents += 1
-            return
         }
         // 438 — **a canvas-cache copy is not a render-graph texture.** On a cache hit there is no graph
         // that produced this frame; `presented.graph` is whatever picture was on the canvas before (the
@@ -6092,9 +6228,14 @@ public final class LoupeController: NSViewController, HeadroomSource {
         // observation surface the present-order suites read; it is written here, on the one path
         // every present goes through.
         lastPresentedScale = frame.decodeScale
+        lastPresentedState = state
         framePresentLog.append(FramePresentRecord(photo: frame.photo, kind: origin,
                                                   decodeScale: frame.decodeScale,
-                                                  fromCanvasCache: fromCanvasCache))
+                                                  fromCanvasCache: fromCanvasCache,
+                                                  camera: state, liveCamera: currentCamera,
+                                                  showMaskID: frame.edit.showMaskID,
+                                                  staleCameraAllowed: allowStaleCamera
+                                                      || forceStaleCanvasPresent))
         if framePresentLog.count > 512 {
             framePresentLog.removeFirst(framePresentLog.count - 512)
         }

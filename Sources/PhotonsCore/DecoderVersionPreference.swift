@@ -178,8 +178,11 @@ public enum DecoderVersionPreference {
         return !base.isEmpty && base.lowercased().contains("denoise")
     }
 
-    /// 559 — the one note appended when an already-denoised source skips v9.
-    static let denoisedSkipNote = "文件名带 denoise：已降噪源跳过 v9（除非手动覆盖）"
+    /// 559/585 — the one note appended when an already-denoised source is resolved.
+    ///
+    /// 585: the file name is only the **default**. A `.v9` document or a hand-picked v9 spelling wins,
+    /// so the note no longer claims the source is always pulled back.
+    static let denoisedSkipNote = "文件名带 denoise：自动时跳过 v9（手动选择优先）"
 
     /// 555 — the full-frame ISO at or above which `.auto` / `.preferV9` may choose v9.
     ///
@@ -339,10 +342,25 @@ public enum DecoderVersionPreference {
             }
         }
 
-        // 559 — the denoise filter runs **after** the policy, so a `.v9` document and an old
-        // hand-picked `stored == "9"` are pulled back to the classic family as well: 「无论是自动
-        // 还是 v9」. With no classic spelling left, ask for nothing (Apple's default).
-        return skippingV9(ordered, usable: usable, denoised: denoised)
+        // 559/585 — the denoise filter is the **default**, not an override of the user's hand pick.
+        //
+        // The file name only says 「这是别人降过噪的产物」; it does not forbid the user from choosing a
+        // decoder. So the v9 spellings are dropped only when the policy/stored pair is automatic:
+        // a `.v9` document and a legacy hand-picked `stored` of the v9 family keep v9. With no
+        // classic spelling left on the automatic path, ask for nothing (Apple's default).
+        let handPickedV9: Bool
+        switch policy {
+        case .v9:
+            handPickedV9 = true
+        case .v8:
+            handPickedV9 = false
+        case .auto:
+            // A stored spelling is always the user's hand pick (§555 above); only a v9 one is
+            // relevant here, since a stored v8/non-numeric spelling has no v9 candidate to drop.
+            handPickedV9 = stored.map { rank($0).major == 9 } ?? false
+        }
+        guard denoised && !handPickedV9 else { return ordered }
+        return skippingV9(ordered, usable: usable, denoised: true)
     }
 
     /// Apply the §555 table and **verify every assignment by reading it back**.
@@ -487,9 +505,10 @@ public enum DecoderVersionPreference {
         return ordered
     }
 
-    /// 559 — drop every v9 spelling from an already-ordered list. If the policy was pinned to v9
-    /// (a `.v9` document or a legacy `stored == "9"`), the list becomes empty; the classic order is
-    /// then the fallback the ticket asks for. A file offering only v9 stays empty = Apple's default.
+    /// 559 — drop every v9 spelling from an already-ordered list. The caller only reaches this for an
+    /// **automatic** decision (585: a hand-picked v9 bypasses it); with no classic spelling left the
+    /// classic order is the fallback the ticket asks for. A file offering only v9 stays empty = Apple's
+    /// default.
     private static func skippingV9(_ ordered: [String], usable: [String],
                                    denoised: Bool) -> [String] {
         guard denoised else { return ordered }

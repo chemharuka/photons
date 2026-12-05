@@ -1369,6 +1369,9 @@ private struct LocalAdjustU {
     // blacks, contrast travel (079 §2.1.2: the EV of bend at |contrast| = 100, `S2Contrast.travel`'s
     // derivation — was a pad until the masked contrast became 0107's bounded bend), pad, enabled.
     var c: SIMD4<Float>
+    // 581 — midEV, highSlopeK, pad, pad. 中间调 has its own slot (never `b.x`: that is contrast's),
+    // and `highSlopeK` is `S2Regions.highSlope(highlights:)` — the same number S2 receives in `d.x`.
+    var d: SIMD4<Float>
 }
 
 /// 056 — the mirror of `LocalColorDesc` in `s3_5_local_color.metal`. Its own buffer rather than a
@@ -1526,6 +1529,44 @@ extension ColorGroup {
 /// (`S1Entry`, §073) because the linear pass must be decided by *its own* inputs and its cost is
 /// what a red-vs-blue slider step is measured in.
 public final class RenderGraph {
+    /// 584 — how many graphs are **alive** right now, and the high-water mark.
+    ///
+    /// The user's arithmetic is `per-graph bytes × graphs alive`: a 60 MP graph is ≈4 GB once its
+    /// source, memos, stage cache and pool are counted, so three live graphs is the 12 GB+ he saw.
+    /// Counting is the only way to answer "is the lifecycle holding the previous picture?" without
+    /// guessing from a footprint. Tests read it; `photonsctl bench` and `ui-smoke` print it.
+    private static let liveLock = NSLock()
+    private static var _liveGraphCount = 0
+    private static var _peakLiveGraphCount = 0
+    public static var liveGraphCount: Int {
+        liveLock.lock(); defer { liveLock.unlock() }
+        return _liveGraphCount
+    }
+    public static var peakLiveGraphCount: Int {
+        liveLock.lock(); defer { liveLock.unlock() }
+        return _peakLiveGraphCount
+    }
+    private static func noteGraphBorn() {
+        liveLock.lock()
+        _liveGraphCount += 1
+        _peakLiveGraphCount = max(_peakLiveGraphCount, _liveGraphCount)
+        liveLock.unlock()
+    }
+    private static func noteGraphDied() {
+        liveLock.lock()
+        _liveGraphCount = max(0, _liveGraphCount - 1)
+        liveLock.unlock()
+    }
+    /// Tests only — reset the high-water mark so a suite can measure one scenario.
+    public static func resetPeakLiveGraphCount() {
+        liveLock.lock(); defer { liveLock.unlock() }
+        _peakLiveGraphCount = _liveGraphCount
+    }
+
+    /// **Tests only** — keep S1.5's work planes between frames, i.e. the pre-584 behaviour. It is the
+    /// reverse gate for the scratch release: with this on a 60 MP graph holds ≈5.5 GB more than the
+    /// shipped path, and the slot table shows it under `scratch`.
+    public nonisolated(unsafe) static var retainsDenoiseScratchForTesting = false
     public let deviceName: String
     /// Upright source dimensions.
     ///
@@ -1555,6 +1596,15 @@ public final class RenderGraph {
     private let uprightImage: LinearImage
     private let pool: TexturePool
     private let cacheBudgetBytes: Int
+    /// 584 — the hard cap on the **source-sized memos** this graph may keep between frames:
+    /// `sourcePass` + `gmwCache.base` + `gmwCache.result`. The stage cache has its own budget;
+    /// scratch/probe textures are never counted because they are released when the work ends.
+    ///
+    /// Default 1.2 GB, the number the ticket names. At 60 MP one source pass is 965 MB and one GMW
+    /// texture 483 MB, so the default admits `result + base` (966 MB) and drops `sourcePass`; a graph
+    /// that wants the source pass too can be built with a larger budget, and a test can set it to 0
+    /// (always drop) or `Int.max` (never drop) to prove the memo is only an accelerator.
+    private let memoBudgetBytes: Int
 
     private struct CacheEntry {
         let key: String
@@ -1753,9 +1803,19 @@ public final class RenderGraph {
         let width: Int
         let height: Int
         /// The source-sized denoised picture at both strengths (the fixed operator output).
-        let base: MTLTexture
+        ///
+        /// 584 — `nil` after the base was evicted (an idle graph, a photo/rung switch, or the memo
+        /// budget). `result` still carries the picture S0 consumes, so a frame whose amounts did not
+        /// move is a hit; only a *new* amount has to recompute the operator. The recompute is
+        /// deterministic, so a dropped base is an accelerator, never a pixel.
+        let base: MTLTexture?
         /// `in + amount·(base − in)` for `(luma, chroma)`; the picture S0 consumes.
         let result: MTLTexture
+
+        func discardingBase() -> GMWCache {
+            GMWCache(key: key, luma: luma, chroma: chroma,
+                     width: width, height: height, base: nil, result: result)
+        }
     }
     private var gmwCache: GMWCache?
     /// 566-A §26 — the **decoded source converted to the working primaries and lifted by the black
@@ -1803,6 +1863,7 @@ public final class RenderGraph {
     private var maskTables: [String: MaskTable] = [:]
 
     public init(input: RenderInput, cacheBudgetBytes: Int = 1_500_000_000,
+                memoBudgetBytes: Int = 1_200_000_000,
                 semanticMatte: SemanticMatteProvider = SystemSemanticMatteProvider(),
                 textureRetention: TextureRetention = .oneFrame,
                 s1KeyIncludesRedGroup: Bool = true,
@@ -1815,6 +1876,7 @@ public final class RenderGraph {
         self.kernels = KernelLibrary(device: device)
         self.input = input
         self.cacheBudgetBytes = cacheBudgetBytes
+        self.memoBudgetBytes = memoBudgetBytes
         self.s1KeyIncludesRedGroup = s1KeyIncludesRedGroup
         self.bwStageAlwaysRuns = bwStageAlwaysRuns
         self.pool = TexturePool(device: device, retention: textureRetention)
@@ -1844,10 +1906,12 @@ public final class RenderGraph {
                         bytesPerRow: upright.width * 8)
         }
         self.sourceTexture = tex
+        RenderGraph.noteGraphBorn()
     }
 
     deinit {
         // Nothing to tear down explicitly: Metal objects are ARC-managed.
+        RenderGraph.noteGraphDied()
     }
 
     // MARK: - 143 white balance (our own estimate, not the decoder's)
@@ -2552,9 +2616,32 @@ public final class RenderGraph {
             // 566-A: a one-shot (export) frame must not leave the GMW working set behind. The
             // command buffer holds its own references to anything it still reads, so dropping the
             // graph's dictionary here releases the bytes without invalidating the frame.
+            //
+            // 584 — a one-shot graph has no next frame, so its source-sized memos are pure
+            // footprint too: the §26 source pass and the GMW base/result are never read again.
+            sourcePassCache = nil
+            gmwCache = nil
             pool.releaseIdle()
             scratchTextures.removeAll()
         } }
+        // 584 — S1.5's ≈20 source-sized work planes are **not** a memo: `gmwCache` already stores the
+        // operator's output, so the next frame's amount mix needs none of them, and the next base
+        // rebuild allocates them again. Dropped after the frame's command buffer has completed (this
+        // defer runs after `waitUntilCompleted`), which is what turns a 60 MP graph from ≈5.5 GB of
+        // scratch into 0 between frames. A `stopBefore` probe whose *result is* one of these textures
+        // (`wantsPixels == false`) keeps it until the caller is done; `releaseIdleTextures()` is the
+        // explicit release for that caller.
+        defer {
+            if !RenderGraph.retainsDenoiseScratchForTesting {
+                if options.stopBefore != nil && !options.wantsPixels {
+                    // A probe whose result *is* one of the transient textures hands it to the caller;
+                    // everything else S1.5 allocated is dropped now.
+                    releaseDenoiseScratch(keepingProbeOutput: true)
+                } else {
+                    releaseDenoiseScratch()
+                }
+            }
+        }
         // P1b — whether a stage's input may go back to the pool as soon as the next stage has been
         // encoded. Two cases want it, for the same reason: nothing else is holding the texture, so
         // leaving it in the frame's `transient` list until the commit is what makes a frame hold
@@ -2721,20 +2808,23 @@ public final class RenderGraph {
         // 修复, so the denoiser, S0 and S1 all see working-primaries, lifted values. At offset 0
         // only the additive tail is skipped; the pass still runs, so the 0/0 byte identity of the
         // pre-§26 pipeline is intentionally gone (the matrix changed buffer and rounding).
+        //
+        // 584 — when S1.5's memo already holds **this exact amount pair**, the source pass is not on
+        // the path at all: `result` is what S0 consumes. That is what lets the 965 MB source pass be
+        // dropped after the base is built without paying it again on every pan frame; only a new
+        // `(nr, cnr)` (whose mix needs the source) or a new base recomputes it.
         if firstStage == 0 {
-            current = try sourcePass(cb: cb, from: current,
-                                     identity: input.identity, offset: sourcePassOffset,
-                                     transientOnly: options.stopBefore != nil)
-        }
-        // 566-A §12 — S1.5 runs on the **decoded buffer**, before S0 and before 修复. Nothing below
-        // changes: S0 samples this texture exactly as it sampled the decode, so any canvas, window or
-        // export is a different projection of one denoised source picture. At 0/0 no texture is
-        // allocated and `current` stays the untouched decode (the pre-566 byte-for-byte frame).
-        if firstStage == 0, gmwActive {
-            current = try denoisedSource(cb: cb, from: current,
-                                         identity: input.identity, blackOffset: blackOffset,
-                                         luma: gmwLuma, chroma: gmwChroma,
+            if gmwActive {
+                current = try denoisedSourceResolved(
+                    cb: cb, from: current, identity: input.identity,
+                    sourceOffset: sourcePassOffset, blackOffset: blackOffset,
+                    luma: gmwLuma, chroma: gmwChroma,
+                    transientOnly: options.stopBefore != nil)
+            } else {
+                current = try sourcePass(cb: cb, from: current,
+                                         identity: input.identity, offset: sourcePassOffset,
                                          transientOnly: options.stopBefore != nil)
+            }
         }
         for stage in stages[firstStage...] {
             // 256 — the point-colour dropper asks for the bytes S3.6b reads. The cutoff is a
@@ -2772,7 +2862,11 @@ public final class RenderGraph {
                     currentIsTransient = false
                     continue
                 }
-                let out = try pool.obtain(sourceSize)
+                // 588 — heal's output keeps the input's pixel format. The bbox path seeds it with a
+                // blit, which is only legal between matching formats; and preserving the format also
+                // keeps every pixel outside a spot bit-identical to the no-heal frame instead of
+                // rounding it through half precision.
+                let out = try pool.obtain(sourceSize, format: current.pixelFormat)
                 let consumed = current
                 let consumedIsTransient = currentIsTransient
                 try encodeHeal(cb: cb, into: out, from: current, edit: edit, options: options)
@@ -3259,7 +3353,7 @@ public final class RenderGraph {
         guard let finalTexture = finish else { throw RenderError.executeFailed("no display output") }
 
         if options.wantsPixels {
-            let pixels = readback(finalTexture, primaries: options.display.primaries, bitDepth: options.display.bitDepth)
+            let pixels = try readback(finalTexture, primaries: options.display.primaries, bitDepth: options.display.bitDepth)
             // The overlay's slot texture is the graph's (see `recycle(output:)`); recycling it here
             // would hand the next frame's stages a texture the slot still points at.
             if showMaskEntry?.texture !== finalTexture { pool.recycle(finalTexture) }
@@ -3738,6 +3832,112 @@ public final class RenderGraph {
         return bandIsMatte ? ImageRect(x: x, y: y, width: w, height: h) : whole
     }
 
+    /// 584 — the bytes one texture costs: its format's bytes per pixel times its array length.
+    ///
+    /// The old `heldTextureBytes` used a flat ×8 for every slot, which is right for `rgba16Float`
+    /// but overstates an `r16Float` plane by 4× and understates the §26 source pass by 2×. The
+    /// diagnostics have to be comparable with `vmmap`, so this reads the real format.
+    private func textureBytes(_ t: MTLTexture) -> Int {
+        t.width * t.height * bytesPerPixel(t.pixelFormat) * max(1, t.arrayLength)
+    }
+
+    private func bytesPerPixel(_ format: MTLPixelFormat) -> Int {
+        switch format {
+        case .r8Unorm, .r8Snorm, .r8Uint, .r8Sint: return 1
+        case .r16Float, .r16Unorm, .r16Snorm, .r16Uint, .r16Sint,
+             .rg8Unorm, .rg8Snorm, .rg8Uint, .rg8Sint, .b5g6r5Unorm: return 2
+        case .r32Float, .r32Uint, .r32Sint,
+             .rg16Float, .rg16Unorm, .rg16Snorm, .rg16Uint, .rg16Sint,
+             .rgba8Unorm, .rgba8Unorm_srgb, .rgba8Snorm, .rgba8Uint, .rgba8Sint,
+             .bgra8Unorm, .bgra8Unorm_srgb, .rgb10a2Unorm, .rgb10a2Uint,
+             .rg11b10Float, .rgb9e5Float: return 4
+        case .rgba16Float, .rgba16Unorm, .rgba16Snorm, .rgba16Uint, .rgba16Sint,
+             .rg32Float, .rg32Uint, .rg32Sint: return 8
+        case .rgba32Float, .rgba32Uint, .rgba32Sint: return 16
+        default: return 8
+        }
+    }
+
+    /// 584 — **what this graph is holding, per slot**, in bytes.
+    ///
+    /// The ticket's first requirement: turn the footprint into named facts. Every source-sized memo
+    /// (`sourcePass` 965 MB, `gmwBase`/`gmwResult` 483 MB each at 60 MP) and every canvas-sized
+    /// slot (stage cache, atlas, overlay, pool) is named here, so a bench line or a test can say
+    /// *which* slot the memory is in instead of inferring it from RSS. Zero slots are omitted.
+    public var heldBytesBySlot: [String: Int] {
+        var out: [String: Int] = [:]
+        func put(_ name: String, _ bytes: Int) { if bytes > 0 { out[name] = bytes } }
+        put("sourceTexture", textureBytes(sourceTexture))
+        if let e = sourcePassCache { put("sourcePass", textureBytes(e.texture)) }
+        if let g = gmwCache {
+            if let b = g.base { put("gmwBase", textureBytes(b)) }
+            put("gmwResult", textureBytes(g.result))
+        }
+        put("stageCache", cacheBytes)
+        if let e = s1Entry { put("s1", textureBytes(e.texture)) }
+        if let e = localEntry { put("local", textureBytes(e.texture)) }
+        if let e = atlasCache { put("atlasCache", textureBytes(e.texture)) }
+        if let a = atlasPool { put("atlas", textureBytes(a.texture)) }
+        if let e = showMaskEntry { put("showMask", textureBytes(e.texture)) }
+        var scratchBytes = 0
+        for t in scratchTextures.values { scratchBytes += textureBytes(t) }
+        put("scratch", scratchBytes)
+        put("poolIdle", pool.idleBytes)
+        return out
+    }
+
+    /// The scratch working set by label (e.g. `sharpen-luma`, `gmw-planes`), so a 640 MB scratch
+    /// number can be attributed to the pass that asked for it instead of staying an aggregate.
+    public var scratchBytesByLabel: [String: Int] {
+        var out: [String: Int] = [:]
+        for (key, t) in scratchTextures {
+            let label = key.split(separator: ":").first.map(String.init) ?? key
+            out[label, default: 0] += textureBytes(t)
+        }
+        return out
+    }
+
+    /// The memo half of `heldBytesBySlot` — the number the budget is stated in.
+    public var heldMemoBytes: Int {
+        var bytes = 0
+        if let e = sourcePassCache { bytes += textureBytes(e.texture) }
+        if let g = gmwCache {
+            if let b = g.base { bytes += textureBytes(b) }
+            bytes += textureBytes(g.result)
+        }
+        return bytes
+    }
+    public var memoBudget: Int { memoBudgetBytes }
+
+    /// 584 — the hard cap: `scratch → sourcePass → gmwBase`, in that order.
+    ///
+    /// Scratch is work space, not a cache, so it always goes first (the render's own `defer` also
+    /// drops it once the GPU has finished). The source pass is a pointwise recompute; the base is
+    /// the operator. Dropping either changes **what a future frame pays**, never what it shows.
+    private func enforceMemoBudget() {
+        guard memoBudgetBytes < Int.max else { return }
+        guard heldMemoBytes > memoBudgetBytes else { return }
+        // The scratch planes are work space and are released by the frame's own `defer` once the
+        // command buffer has completed; they are never part of this budget.
+        sourcePassCache = nil
+        guard heldMemoBytes > memoBudgetBytes else { return }
+        if let g = gmwCache, g.base != nil { gmwCache = g.discardingBase() }
+    }
+
+    /// 584 — S1.5's work space is not a memo. Every one of these planes is recomputed by
+    /// `PostDenoise.encodeBase` when the next base is built, so keeping them between frames buys
+    /// nothing and at 60 MP costs ≈5.5 GB (≈20 source-sized planes).
+    private func releaseDenoiseScratch(keepingProbeOutput: Bool = false) {
+        // The three textures a `stopBefore` probe can hand back (one of them is its result).
+        let probeOutput: Set<String> = ["gmw-transient-base", "gmw-transient-result",
+                                        "source-pass-transient"]
+        scratchTextures = scratchTextures.filter { key, _ in
+            let label = key.split(separator: ":").first.map(String.init) ?? key
+            if keepingProbeOutput, probeOutput.contains(label) { return true }
+            return !key.hasPrefix("gmw-") && !key.hasPrefix("source-pass-transient")
+        }
+    }
+
     public func invalidateCache() {
         cache.removeAll()
         cacheOrder.removeAll()
@@ -3764,18 +3964,14 @@ public final class RenderGraph {
     /// slots and the mask atlas. A document that is open but idle costs this.
     public var heldTextureBytes: Int {
         var bytes = cacheBytes + s1CacheBytes
-        if let e = localEntry { bytes += e.texture.width * e.texture.height * 8 }
-        if let e = showMaskEntry { bytes += e.texture.width * e.texture.height * 8 }
+        if let e = localEntry { bytes += textureBytes(e.texture) }
+        if let e = showMaskEntry { bytes += textureBytes(e.texture) }
         if let g = gmwCache {
-            bytes += g.base.width * g.base.height * 8
-            bytes += g.result.width * g.result.height * 8
+            if let b = g.base { bytes += textureBytes(b) }
+            bytes += textureBytes(g.result)
         }
-        if let o = sourcePassCache {
-            bytes += o.texture.width * o.texture.height * 16    // 566-A §26: rgba32Float
-        }
-        if let a = atlasPool {
-            bytes += a.texture.width * a.texture.height * 2 * a.texture.arrayLength
-        }
+        if let o = sourcePassCache { bytes += textureBytes(o.texture) }
+        if let a = atlasPool { bytes += textureBytes(a.texture) }
         return bytes
     }
 
@@ -3788,6 +3984,10 @@ public final class RenderGraph {
     /// Every `makeTexture` this graph has paid for, and how many `obtain`s the idle list served. The
     /// ratio is what a retention allowance buys, and it is what `TexturePoolTests` asserts on.
     public var textureAllocations: Int { pool.allocations }
+    /// 584 — bytes the pool has allocated over this graph's life. The pan acceptance reads the delta:
+    /// a frame served from the idle list adds zero, so "no >100 MB allocation during a pan" is a
+    /// count, not a feeling.
+    public var textureAllocatedBytes: Int { pool.allocatedBytes }
     public var textureReuses: Int { pool.reuses }
     /// Bytes the pool has released instead of keeping (budget overflow, or `none` retention).
     public var textureBytesDropped: Int { pool.droppedBytes }
@@ -3811,8 +4011,16 @@ public final class RenderGraph {
         // 566-A: S1.5's working set is source-sized and lives outside the pool, so "no frame is
         // coming" has to drop it as well. Nothing here is a *cache* the next frame would hit —
         // every scratch entry is recomputed by the chain that asks for it.
+        let before = heldBytesBySlot.values.reduce(0, +)
         scratchTextures.removeAll()
-        return pool.releaseIdle()
+        // 584 — an idle graph keeps the one picture S0 consumes (`gmwResult`) but not the two
+        // accelerators: the source pass (recomputed pointwise) and the base (the operator's own
+        // fixed-strength output, recomputed from the source pass the next time an amount moves).
+        sourcePassCache = nil
+        if let g = gmwCache, g.base != nil { gmwCache = g.discardingBase() }
+        pool.releaseIdle()
+        let after = heldBytesBySlot.values.reduce(0, +)
+        return max(0, before - after)
     }
 
     /// Give **everything** back: the stage cache, the S1/S1.6 slots, the atlas and the idle list. The
@@ -3822,14 +4030,16 @@ public final class RenderGraph {
     /// 60 Mpx export's eleven intermediates are 5.3 GB and nothing will ever ask for them again.
     @discardableResult
     public func releaseAllTextures() -> Int {
-        let held = heldTextureBytes
+        let before = heldBytesBySlot.values.reduce(0, +)
         invalidateCache()
         atlasPool = nil
         // 566-A: S1.5's scratch and its source-sized memo are not pool textures, so "give everything
         // back" has to drop them here or an export leaves the whole GMW working set (and its result)
         // alive behind a released graph.
         scratchTextures.removeAll()
-        return held + pool.releaseIdle()
+        pool.releaseIdle()
+        let after = heldBytesBySlot.values.reduce(0, +)
+        return max(0, before - after)
     }
 
     /// Least-recently-**used**, not least-recently-inserted.
@@ -3865,16 +4075,94 @@ public final class RenderGraph {
         }
     }
 
-    private func readback(_ texture: MTLTexture, primaries: OutputPrimaries, bitDepth: Int) -> DisplayImage {
-        let w = texture.width, h = texture.height
-        var raw = [UInt16](repeating: 0, count: w * h * 4)
-        raw.withUnsafeMutableBytes { buf in
-            texture.getBytes(buf.baseAddress!,
-                             bytesPerRow: w * 4 * MemoryLayout<UInt16>.size,
-                             from: MTLRegionMake2D(0, 0, w, h),
-                             mipmapLevel: 0)
+    /// Bytes one pixel occupies, for the formats a `stopBefore` probe can hand back. The row stride
+    /// below is derived from this rather than assumed: `rgba16Float` is 8 B and `rgba32Float` is 16 B,
+    /// so a hard-coded `width * 4` underruns the latter by half and `getBytes` reads past the buffer.
+    private static func readbackBytesPerPixel(_ format: MTLPixelFormat) -> Int? {
+        switch format {
+        case .rgba32Float: return 16
+        case .rgba16Float: return 8
+        default: return nil
         }
-        let rgba = raw.map { Float16(bitPattern: $0) }
+    }
+
+    /// 590 — read a texture the CPU can see.
+    ///
+    /// `getBytes` is only valid on a texture the device keeps CPU-visible. The probe path can end on
+    /// the source pass or S1.5's result, and both are `.private` (`rgba32Float` / `rgba16Float`), so
+    /// calling `getBytes` there is the SIGSEGV inside `AGXMetal`'s twiddle copy. Those go through a
+    /// blit into a shared staging buffer first; `.shared` textures keep the direct read.
+    ///
+    /// The staging row stride is aligned the way `MTLBlitCommandEncoder` requires on macOS (256 B),
+    /// then rows are packed tightly into the returned buffer.
+    private func readTextureBytes(_ texture: MTLTexture) throws -> [UInt8] {
+        guard let bytesPerPixel = Self.readbackBytesPerPixel(texture.pixelFormat) else {
+            throw RenderError.executeFailed(
+                "readback: unsupported pixel format \(texture.pixelFormat.rawValue)")
+        }
+        let w = texture.width, h = texture.height
+        let tightRow = w * bytesPerPixel
+        if texture.storageMode != .private {
+            var bytes = [UInt8](repeating: 0, count: tightRow * h)
+            bytes.withUnsafeMutableBytes { buf in
+                texture.getBytes(buf.baseAddress!,
+                                 bytesPerRow: tightRow,
+                                 from: MTLRegionMake2D(0, 0, w, h),
+                                 mipmapLevel: 0)
+            }
+            return bytes
+        }
+        let alignedRow = (tightRow + 255) & ~255
+        guard let staging = device.makeBuffer(length: alignedRow * h, options: .storageModeShared),
+              let cb = queue.makeCommandBuffer(),
+              let blit = cb.makeBlitCommandEncoder() else {
+            throw RenderError.commandBufferFailed
+        }
+        blit.copy(from: texture, sourceSlice: 0, sourceLevel: 0,
+                  sourceOrigin: MTLOrigin(x: 0, y: 0, z: 0),
+                  sourceSize: MTLSize(width: w, height: h, depth: 1),
+                  to: staging, destinationOffset: 0,
+                  destinationBytesPerRow: alignedRow,
+                  destinationBytesPerImage: alignedRow * h)
+        blit.endEncoding()
+        cb.commit()
+        cb.waitUntilCompleted()
+        if let err = cb.error { throw RenderError.executeFailed(err.localizedDescription) }
+        let source = staging.contents().assumingMemoryBound(to: UInt8.self)
+        var bytes = [UInt8](repeating: 0, count: tightRow * h)
+        bytes.withUnsafeMutableBytes { buffer in
+            let destination = buffer.baseAddress!.assumingMemoryBound(to: UInt8.self)
+            for row in 0..<h {
+                memcpy(destination + row * tightRow, source + row * alignedRow, tightRow)
+            }
+        }
+        return bytes
+    }
+
+    private func readback(_ texture: MTLTexture, primaries: OutputPrimaries, bitDepth: Int) throws
+        -> DisplayImage {
+        let w = texture.width, h = texture.height
+        let bytes = try readTextureBytes(texture)
+        let pixelCount = w * h * 4
+        var rgba = [Float16](repeating: 0, count: pixelCount)
+        switch texture.pixelFormat {
+        case .rgba32Float:
+            bytes.withUnsafeBytes { raw in
+                for i in 0..<pixelCount {
+                    rgba[i] = Float16(raw.loadUnaligned(fromByteOffset: i * 4, as: Float.self))
+                }
+            }
+        case .rgba16Float:
+            bytes.withUnsafeBytes { raw in
+                for i in 0..<pixelCount {
+                    let bits = raw.loadUnaligned(fromByteOffset: i * 2, as: UInt16.self)
+                    rgba[i] = Float16(bitPattern: bits)
+                }
+            }
+        default:
+            throw RenderError.executeFailed(
+                "readback: unsupported decode for pixel format \(texture.pixelFormat.rawValue)")
+        }
         return DisplayImage(width: w, height: h, rgba: rgba, primaries: primaries, bitDepth: bitDepth)
     }
 
@@ -4060,7 +4348,11 @@ public final class RenderGraph {
             return
         }
 
-        // Everything outside the spots is the input verbatim.
+        // Everything outside the spots is the input verbatim. 588 — `out` must have `src`'s pixel
+        // format for this blit: a texture blit does not convert formats, and S1's source pass hands
+        // heal an `rgba32Float` texture. When the pool handed back `rgba16Float` the copy was
+        // invalid and left the whole frame outside the bboxes as uninitialised memory — the
+        // user-visible 「只有修复所在的正方形是对的」 corruption.
         try blit(cb, from: src, to: out, x: 0, y: 0,
                  width: canvas.width, height: canvas.height)
 
@@ -4094,7 +4386,9 @@ public final class RenderGraph {
         //
         // Ported from LightCraft (MIT) — crates/pipeline/src/spots.rs, heal branch. σ = max(r·0.6, 1)
         // is the one Swift constant; the two Gaussians and the division live in `s1_9_heal.metal`.
-        let scratchTexture = try pool.obtain(canvas)
+        // 588 — the scratch receives the apply pass's output and is blitted back into `out`, so it
+        // must share `out`'s format for the same reason the frame seed does.
+        let scratchTexture = try pool.obtain(canvas, format: out.pixelFormat)
         let lowpass = try kernels.pipeline(file: "s1_9_heal", function: "s1_9_heal_lowpass")
         for (i, spot) in spots.enumerated() {
             guard let box = healBBox(spot, canvas: canvas) else { continue }
@@ -6149,7 +6443,9 @@ private func dispatchSharpenTile(_ enc: MTLComputeCommandEncoder, _ size: ImageS
         // binding valid without inventing a mask.
         if masks.isEmpty { masks.append(MaskDescU(meta: .zero, misc: .zero, rect: .zero)) }
         if shapes.isEmpty { shapes.append(MaskShapeDescU(meta: .zero, p0: .zero, p1: .zero)) }
-        if adjust.isEmpty { adjust.append(LocalAdjustU(a: SIMD4(1, 1, 1, 0), b: .zero, c: SIMD4(0, 0, 0, 0))) }
+        if adjust.isEmpty {
+            adjust.append(LocalAdjustU(a: SIMD4(1, 1, 1, 0), b: .zero, c: SIMD4(0, 0, 0, 0), d: .zero))
+        }
         if colorAdjust.isEmpty { colorAdjust.append(LocalColorU(a: .zero)) }
         if detailAdjust.isEmpty { detailAdjust.append(MaskDetailU(a: .zero, b: .zero)) }
         if strokes.isEmpty {
@@ -6281,14 +6577,16 @@ private func dispatchSharpenTile(_ enc: MTLComputeCommandEncoder, _ size: ImageS
         // neutral settings instead of copying them. 159 adds contrast to that list: it is S2.5's
         // slider now, so a contrast-only mask must leave S1.6's identity branch alone.
         let sceneLinearWork = a.amount > 0 && (a.exposure != 0 || a.temperature != 0 || a.tint != 0
-            || a.highlights != 0 || a.shadows != 0 || a.whites != 0 || a.blacks != 0)
+            || a.highlights != 0 || a.midtones != 0 || a.shadows != 0
+            || a.whites != 0 || a.blacks != 0)
         let active = enabled && sceneLinearWork
-        // 085/306 — the local lifts keep 074's two windows and their own travels. 306 changed the
-        // **global** chain to normalized Gaussians but deliberately left the mask path alone (§4):
-        // `maskTravelEV` carries the old 0.90 / 0.70 / 0.60 and the old gate, so `s1_6_local`'s
-        // pixels do not move. The same slider therefore still means different things inside and
-        // outside a mask until the two paths are unified.
-        let d = S2Regions.maskTravelEV(shadows: a.shadows, midtones: 0, highlights: a.highlights)
+        // 581 — the local lifts now run **the global chain**: 306's normalized Gaussians, 299/306b's
+        // difference shoulder and the same `travelEV` gate. `s1_6_local` evaluates the identical
+        // `band_weights` + `high_shoulder_ev` expression S2 does, so one slider number is one
+        // operation whether a mask or the 调整 card names it. (Before this, `maskTravelEV` carried
+        // 074's 0.90 / 0.70 / 0.60 and pinned 中间调 to 0.)
+        let d = S2Regions.travelEV(shadows: a.shadows, midtones: a.midtones, highlights: a.highlights)
+        let k = S2Regions.highSlope(highlights: a.highlights)
         return LocalAdjustU(
             a: SIMD4(gain.r, gain.g, gain.b, Float(min(max(a.amount, 0), 100) / 100)),
             b: SIMD4(Float(a.contrast), Float(d.high), Float(d.shadow), Float(a.whites)),
@@ -6302,7 +6600,8 @@ private func dispatchSharpenTile(_ enc: MTLComputeCommandEncoder, _ size: ImageS
             // `+0.5 EV` read the windows on different luminances (measured: 4 codes apart, the pin at
             // `LocalColorStageTests:577`).
             c: SIMD4(Float(LightGroup.blacksKernelValue(a.blacks)), Float(Self.localContrastTravelEV),
-                     globalGain * Float(pow(2.0, a.exposure)), active ? 1 : 0))
+                     globalGain * Float(pow(2.0, a.exposure)), active ? 1 : 0),
+            d: SIMD4(Float(d.mid), Float(k), 0, 0))
     }
 
     /// 079 §2.1.2 — `S2Contrast.travel`'s derivation (`8/(whiteEV − blackEV)`, feat/contrast-0107
@@ -6704,6 +7003,28 @@ private func dispatchSharpenTile(_ enc: MTLComputeCommandEncoder, _ size: ImageS
         denoiseBaseKey(identity: identity, blackOffset: blackOffset) + ":\(luma):\(chroma)"
     }
 
+    /// 584 — S1.5's fast path: answer a frame from `gmwCache.result` **before** paying the source
+    /// pass. The source pass is the 965 MB float32 memo; it is only needed when the operator's base
+    /// has to be (re)built or when a new amount pair has to be mixed from it. Both are "the document
+    /// moved", not "the canvas moved", so a pan/zoom frame costs neither.
+    private func denoisedSourceResolved(cb: MTLCommandBuffer, from source: MTLTexture,
+                                        identity: String, sourceOffset: Double, blackOffset: Double,
+                                        luma: Double, chroma: Double,
+                                        transientOnly: Bool) throws -> MTLTexture {
+        let w = source.width, h = source.height
+        let key = RenderGraph.denoiseBaseKey(identity: identity, blackOffset: blackOffset)
+        if !transientOnly, let cache = gmwCache, cache.key == key,
+           cache.width == w, cache.height == h,
+           cache.luma == luma, cache.chroma == chroma {
+            return cache.result
+        }
+        let passed = try sourcePass(cb: cb, from: source, identity: identity,
+                                    offset: sourceOffset, transientOnly: transientOnly)
+        return try denoisedSource(cb: cb, from: passed, identity: identity,
+                                  blackOffset: blackOffset, luma: luma, chroma: chroma,
+                                  transientOnly: transientOnly)
+    }
+
     /// 566-A — the graph-owned, **source-sized** S1.5 result. It is not a pool texture: the memo, not
     /// the frame, owns it, so every zoom/window/exporter can sample the same denoised buffer.
     /// `rgba16Float` matches the decode format and `.private` is enough — nothing reads it on the CPU
@@ -6723,12 +7044,17 @@ private func dispatchSharpenTile(_ enc: MTLComputeCommandEncoder, _ size: ImageS
         if !transientOnly, let cache = gmwCache, cache.key == key,
            cache.width == w, cache.height == h {
             if cache.luma == luma && cache.chroma == chroma { return cache.result }
-            try PostDenoise.mix(cb: cb, source: source, base: cache.base,
-                                destination: cache.result, lumaNR: luma, chromaNR: chroma)
-            gmwCache = GMWCache(key: key, luma: luma, chroma: chroma,
-                                width: w, height: h,
-                                base: cache.base, result: cache.result)
-            return cache.result
+            // 584 — the base is optional. With it, a slider tick is one pointwise mix; without it the
+            // operator runs once more (same key, same picture) instead of serving a stale result.
+            if let base = cache.base {
+                try PostDenoise.mix(cb: cb, source: source, base: base,
+                                    destination: cache.result, lumaNR: luma, chromaNR: chroma)
+                gmwCache = GMWCache(key: key, luma: luma, chroma: chroma,
+                                    width: w, height: h,
+                                    base: base, result: cache.result)
+                enforceMemoBudget()
+                return cache.result
+            }
         }
 
         let base: MTLTexture
@@ -6750,6 +7076,7 @@ private func dispatchSharpenTile(_ enc: MTLComputeCommandEncoder, _ size: ImageS
         if !transientOnly {
             gmwCache = GMWCache(key: key, luma: luma, chroma: chroma,
                                 width: w, height: h, base: base, result: result)
+            enforceMemoBudget()
         }
         return result
     }
@@ -7345,6 +7672,9 @@ final class TexturePool {
     private(set) var frameBytes = 0
     /// `makeTexture` calls, `obtain`s served from the idle list, and bytes released instead of kept.
     private(set) var allocations = 0
+    /// 584 — every byte this pool has ever allocated. A pan must not grow this: a frame that fits in
+    /// the idle list allocates nothing, and a >100 MB delta is a fresh canvas-sized allocation.
+    private(set) var allocatedBytes = 0
     private(set) var reuses = 0
     private(set) var droppedBytes = 0
 
@@ -7368,9 +7698,36 @@ final class TexturePool {
 
     var idleCount: Int { free.values.reduce(0) { $0 + $1.count } }
 
+    /// 588 — the idle list is keyed by size **and** pixel format. Before this the key was only the
+    /// size, so a stage that needs a float32 source-sized buffer could not use the pool at all: the
+    /// next `obtain` of the same size would hand that float32 texture to an `rgba16Float` stage and
+    /// vice versa. `rgba16Float` keeps the historical key so its behaviour and counters are unchanged.
+    private func idleKey(_ size: ImageSize, _ format: MTLPixelFormat) -> String {
+        format == .rgba16Float ? size.keyString : "\(size.keyString):\(format.rawValue)"
+    }
+
+    private func idleKey(_ texture: MTLTexture) -> String {
+        idleKey(ImageSize(width: texture.width, height: texture.height), texture.pixelFormat)
+    }
+
+    private static func bytesPerPixel(_ format: MTLPixelFormat) -> Int {
+        switch format {
+        case .rgba32Float, .rgba32Uint, .rgba32Sint: return 16
+        default: return 8
+        }
+    }
+
+    private func bytes(_ size: ImageSize, _ format: MTLPixelFormat) -> Int {
+        size.width * size.height * Self.bytesPerPixel(format)
+    }
+
     func obtain(_ size: ImageSize) throws -> MTLTexture {
-        let key = size.keyString
-        let bytes = size.width * size.height * 8
+        try obtain(size, format: .rgba16Float)
+    }
+
+    func obtain(_ size: ImageSize, format: MTLPixelFormat) throws -> MTLTexture {
+        let key = idleKey(size, format)
+        let bytes = bytes(size, format)
         if bytes > frameBytes { frameBytes = bytes }
         if var list = free[key], let t = list.popLast() {
             if list.isEmpty { free[key] = nil } else { free[key] = list }
@@ -7382,7 +7739,7 @@ final class TexturePool {
             reuses += 1
             return t
         }
-        let desc = MTLTextureDescriptor.texture2DDescriptor(pixelFormat: .rgba16Float,
+        let desc = MTLTextureDescriptor.texture2DDescriptor(pixelFormat: format,
                                                            width: size.width,
                                                            height: size.height,
                                                            mipmapped: false)
@@ -7393,6 +7750,7 @@ final class TexturePool {
         }
         issued.insert(ObjectIdentifier(t))
         allocations += 1
+        allocatedBytes += bytes
         return t
     }
 
@@ -7404,12 +7762,13 @@ final class TexturePool {
     func own(_ texture: MTLTexture) {
         let id = ObjectIdentifier(texture)
         if idle.contains(id) {
-            let key = "\(texture.width)x\(texture.height)"
+            let key = idleKey(texture)
             if let list = free[key], let i = list.firstIndex(where: { $0 === texture }) {
                 var rest = list
                 rest.remove(at: i)
                 if rest.isEmpty { free[key] = nil } else { free[key] = rest }
-                idleBytes -= texture.width * texture.height * 8
+                idleBytes -= bytes(ImageSize(width: texture.width, height: texture.height),
+                                   texture.pixelFormat)
                 if let f = freeOrder.lastIndex(of: key) { freeOrder.remove(at: f) }
             }
             idle.remove(id)
@@ -7428,7 +7787,7 @@ final class TexturePool {
     }
 
     func recycle(_ texture: MTLTexture) {
-        let key = "\(texture.width)x\(texture.height)"
+        let key = idleKey(texture)
         let id = ObjectIdentifier(texture)
         // 438 — a texture this pool never issued is **not** the pool's to circulate. The window canvas
         // cache owns its copies, the backdrop cache owns its low-resolution picture, the decoder owns
@@ -7443,7 +7802,8 @@ final class TexturePool {
         // A texture the graph owns is not the pool's to hand out (P1e), and one that is already idle
         // must not enter the list twice — both would end with two live stages sharing one texture.
         guard owned[id] == nil, !idle.contains(id) else { return }
-        let bytes = texture.width * texture.height * 8
+        let bytes = bytes(ImageSize(width: texture.width, height: texture.height),
+                          texture.pixelFormat)
         idleBytes += bytes
         idle.insert(id)
         free[key, default: []].append(texture)
@@ -7459,7 +7819,8 @@ final class TexturePool {
             guard var list = free[key], !list.isEmpty else { continue }
             let dropped = list.removeFirst()
             if list.isEmpty { free[key] = nil } else { free[key] = list }
-            let bytes = dropped.width * dropped.height * 8
+            let bytes = bytes(ImageSize(width: dropped.width, height: dropped.height),
+                              dropped.pixelFormat)
             idle.remove(ObjectIdentifier(dropped))
             // 438: the identity leaves the pool with the texture. A released `MTLTexture` can be
             // deallocated and its address reused by the next `makeTexture`, so a stale entry here

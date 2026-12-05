@@ -1,7 +1,7 @@
 # nonlocal-matchfilter-swift - vendored
 
 Source copy of https://github.com/chemharuka/nonlocal-matchfilter-swift at commit
-`28c956c` ("blend: 564 — gate 0.35 / knee 1.00–1.40 / 128×2 smoothing (less visible)").
+`2ce3989` ("strength: ceiling 0.85 -> 0.95, to pay back what the honest sigma took away").
 
 Photons builds it as a **local SwiftPM package** (`Package.swift` ->
 `.package(path: "Vendor/nonlocal-matchfilter-swift")`) so a checkout needs no
