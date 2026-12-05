@@ -5,7 +5,7 @@ import PhotonsCore
 // MARK: - 534 · the histogram's catalog half
 //
 // A histogram is a measurement of **the picture** (see `Histogram`), and until 534 the only durable
-// copy was `HistogramStore`'s file cache under `~/Library/Caches/Photons/<library>/histograms-v2`.
+// copy was `HistogramStore`'s file cache under `~/Library/Caches/Photons/<library>/histograms-v3`.
 // That cache is keyed by `Histogram.cacheKey`, which contains the **rung identity** (a content hash
 // plus the decode recipe) — enough for a warm process, but not a row a library can own, inspect or
 // migrate. The user's report is 「V9 解码器的直方图首次加载特别慢」: the first measurement after a
@@ -60,7 +60,7 @@ public struct CatalogHistogramStore: @unchecked Sendable {
 
     /// Bumped when the blob's bytes change shape. A row with another version is a miss (the table is
     /// versioned, the `settings` / `PRAGMA user_version` story is `Schema`'s).
-    public static let storageVersion = 1
+    public static let storageVersion = 2
 
     public let catalog: Catalog
 
@@ -160,6 +160,10 @@ public struct CatalogHistogramStore: @unchecked Sendable {
         var clipHigh: [Double]
         var clipCeiling: [Double]
         var clipLow: [Double]
+        /// Per-channel `belowZero` (596), same order as `clipHigh`. A v1 payload has no such field,
+        /// so it would decode to zeros and hide the 越界 marker; `storageVersion` 2 refuses those
+        /// rows as misses instead.
+        var belowZero: [Int]
     }
 
     static func encode(_ histogram: Histogram) -> Data? {
@@ -178,7 +182,8 @@ public struct CatalogHistogramStore: @unchecked Sendable {
                             headroom: histogram.headroom,
                             clipHigh: histogram.channels.map(\.clippedHDR),
                             clipCeiling: histogram.channels.map(\.clippedScreen),
-                            clipLow: histogram.channels.map(\.clippedBlack))
+                            clipLow: histogram.channels.map(\.clippedBlack),
+                            belowZero: histogram.channels.map(\.belowZero))
         let encoder = PropertyListEncoder()
         encoder.outputFormat = .binary
         guard let metaData = try? encoder.encode(meta), !metaData.isEmpty,
@@ -209,7 +214,8 @@ public struct CatalogHistogramStore: @unchecked Sendable {
         let metaData = data.subdata(in: 4..<(4 + Int(metaLength)))
         guard let meta = try? PropertyListDecoder().decode(Metadata.self, from: metaData),
               meta.binCount > 0,
-              meta.clipHigh.count == 4, meta.clipCeiling.count == 4, meta.clipLow.count == 4
+              meta.clipHigh.count == 4, meta.clipCeiling.count == 4, meta.clipLow.count == 4,
+              meta.belowZero.count == 4
         else { return nil }
 
         let base = 4 + Int(metaLength)
@@ -228,7 +234,8 @@ public struct CatalogHistogramStore: @unchecked Sendable {
             return HistogramChannel(bins: sdr, hdrBins: tail,
                                     clippedHDR: meta.clipHigh[index],
                                     clippedScreen: meta.clipCeiling[index],
-                                    clippedBlack: meta.clipLow[index])
+                                    clippedBlack: meta.clipLow[index],
+                                    belowZero: meta.belowZero[index])
         }
         return Histogram(binCount: meta.binCount, sampleCount: meta.sampleCount,
                          canvas: meta.canvas, roi: meta.roi, sampleSize: meta.sampleSize,
