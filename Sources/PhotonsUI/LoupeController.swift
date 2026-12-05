@@ -702,6 +702,11 @@ public final class LoupeController: NSViewController, HeadroomSource {
     /// photo and canvas intents (the crop overlay and the canvas cache both key on those). A pan must
     /// not invalidate a document intent, and a document intent must not make a stale camera current.
     public private(set) var cameraGeneration = 0
+    /// **592 reverse gate — never false in the app.** With it off, a frame whose only difference from
+    /// the live camera is its pan centre is dropped exactly as before 592; the acceptance turns it off
+    /// to show the pan test depends on this path. Read by `isStalePanOnly` and `present`'s same-scale
+    /// branch, i.e. by both gates this change relaxes.
+    nonisolated(unsafe) static var allowStalePanFrames = true
     // 572: widened for AutoAdjustService (the move is mechanical; the next lane removes the host back-reference)
     weak var session: CatalogSession?
     private let bridge = ObservationBridge()
@@ -1076,6 +1081,10 @@ public final class LoupeController: NSViewController, HeadroomSource {
     /// 583 — frames that reached `present` for a camera other than the one on screen and were
     /// recycled before the layer (the present-side half of the camera invariant).
     public private(set) var staleCameraDrops = 0
+    /// 592 — frames that reached `present` one pan tick behind (same mode and zoom, older centre) and
+    /// were presented instead of dropped. `staleCameraDrops` keeps its 583 meaning: frames refused
+    /// because they belong to another **scale**, mode or document.
+    public internal(set) var stalePanPresents = 0
     /// Frames that had nothing to draw: no decoded rung was resident when they ran.
     public private(set) var emptyFrameDrops = 0
 
@@ -3428,6 +3437,22 @@ public final class LoupeController: NSViewController, HeadroomSource {
         return job
     }
 
+    /// 592 — may a frame that lost the race with a **pan** still be presented?
+    ///
+    /// A pan does not move the scale: `LoupeViewState` is `(mode, zoom, centerX, centerY)`, and a
+    /// drag/scroll only moves the centre. The texture is a canvas-sized picture whose own centre was
+    /// baked in when it was rendered, and `present` lays it out from the frame's own `state`, so a
+    /// frame one tick behind draws the picture one tick behind — it is not another zoom level's crop
+    /// (the 583 report). Anything that moves `mode`/`zoom` (a pinch or a stop change), plus every
+    /// document/canvas job (`.edit` / `.resize` / `.scheduled`), still drops at the same gates.
+    ///
+    /// `allowStalePanFrames` is the reverse gate: **never false in the app**, only a test sets it so
+    /// the acceptance can show it depends on this path.
+    private func isStalePanOnly(_ job: RenderJob) -> Bool {
+        guard Self.allowStalePanFrames, job.kind == .view else { return false }
+        return job.state.sameScale(as: currentCamera)
+    }
+
     /// One frame, on the render queue. It **never develops**: it renders from the rung the ladder
     /// already has and asks the decode queue for the one the camera wants. That is the difference
     /// between a pan that costs 5 ms while a 60 MP development runs and a pan that costs 800 ms
@@ -3460,8 +3485,16 @@ public final class LoupeController: NSViewController, HeadroomSource {
             // a pan/pinch/stop change does not move `generation` by design, so without this check a
             // frame rendered for the previous camera still reached the layer. The single-flight flag
             // is released either way.
+            //
+            // 592 — a `.view` frame whose only difference is the pan centre is not stale in the 583
+            // sense: it is the same mode and stop one tick behind, so it is presented (explicitly
+            // marked) instead of being thrown away. A zoom/document/canvas change still fails here.
+            // Only a frame that actually lost the camera race may use the pan allowance: a **fresh**
+            // frame at the same scale must keep its normal present path (the bridge hold, the gate),
+            // or every zoom frame would be marked as an allowed stale one.
+            let stalePan = self.cameraGeneration != job.cameraGeneration && self.isStalePanOnly(job)
             if self.generation == job.generation,
-               self.cameraGeneration == job.cameraGeneration, let frame {
+               (self.cameraGeneration == job.cameraGeneration || stalePan), let frame {
                 self.lastPresentedScale = frame.decodeScale
                 // 434 — a settled frame for the whole document goes into the window canvas cache.
                 // A pan (`.view` without `cacheable`), a slider drag (`.edit`) and a preview rung
@@ -3473,7 +3506,8 @@ public final class LoupeController: NSViewController, HeadroomSource {
                 let attempt = self.canvasCacheStoreAttempt(for: job, frame: frame)
                 self.present(frame: frame, renderMilliseconds: ms, state: job.state,
                              storeKey: attempt.key, storeAttempt: attempt,
-                             origin: job.kind.label)
+                             origin: job.kind.label,
+                             allowStaleCamera: stalePan)
                 switch job.kind {
                 case .edit:
                     self.editRenderCount += 1
@@ -6073,16 +6107,32 @@ public final class LoupeController: NSViewController, HeadroomSource {
         // `allowStaleCamera` is the explicit marker for the two frames that are *meant* to be old
         // (the frozen/stale-canvas replay, and the bridge's held frame when it is legitimate). The
         // counter-proof switch `forceStaleCanvasPresent` keeps its old meaning for 066's test.
+        //
+        // 592 — one more legitimate late frame: a frame from the same mode and stop whose only
+        // difference is the pan centre. It is the picture one tick behind, not another zoom level's
+        // crop; it is presented and counted in `stalePanPresents`. `staleCameraDrops` keeps its 583
+        // meaning (another scale/mode/document), so its observation surface is unchanged.
+        //
+        // 592b — the count belongs here, *before* the gate: a pan frame comes in marked
+        // `allowStaleCamera == true`, so the gate below is skipped entirely. Counting inside it made
+        // `stalePanPresents` stay at 0 on the shipped path.
+        if allowStaleCamera, state != currentCamera, state.sameScale(as: currentCamera) {
+            stalePanPresents += 1
+        }
         if !allowStaleCamera, !forceStaleCanvasPresent, state != currentCamera {
-            staleCameraDrops += 1
-            if let storeAttempt, storeAttempt.reason == nil {
-                recordCanvasCacheStoreSkip(.staleCamera, storeAttempt)
+            if !(Self.allowStalePanFrames && state.sameScale(as: currentCamera)) {
+                // Same-scale late frames are presented by the 592 allowance; their count is taken
+                // above, where the marked (`allowStaleCamera`) pan frames are counted.
+                staleCameraDrops += 1
+                if let storeAttempt, storeAttempt.reason == nil {
+                    recordCanvasCacheStoreSkip(.staleCamera, storeAttempt)
+                }
+                frameCanvas.recycle(on: queue)
+                // The camera on screen still needs its own frame: one request, coalesced with whatever
+                // is already in flight by the viewport renderer.
+                requestViewportRender()
+                return
             }
-            frameCanvas.recycle(on: queue)
-            // The camera on screen still needs its own frame: one request, coalesced with whatever
-            // is already in flight by the viewport renderer.
-            requestViewportRender()
-            return
         }
         // 340 — **one** snapshot for the whole present. The graph this frame's texture belongs to and
         // the photo it is of are two facts of the same frame: reading them separately let a frame land

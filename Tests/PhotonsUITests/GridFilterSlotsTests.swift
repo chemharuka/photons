@@ -9,7 +9,7 @@ import PhotonsCatalog
 /// * **one** small icon button (24 × 24 SF Symbol) opens a transient-popover checklist of 15
 ///   dimensions; ticking one appends a slot in click order, at most five, and **the popover stays
 ///   open** for the next tick (036: an `NSMenu` closed on every selection). Unticking removes a slot
-///   and the rest close the gap; 「回到默认五槽」 restores the factory five without closing; a 6th
+///   and the rest close the gap; 「恢复默认」 restores the factory five without closing; a 6th
 ///   dimension while full does nothing **and is greyed**;
 /// * each slot's value control multi-selects (`1★、2★、5★`) in the same kind of checklist, also
 ///   staying open; values inside a slot OR, slots AND;
@@ -139,13 +139,13 @@ final class GridFilterSlotsTests: XCTestCase {
 
     func testMenuListsFifteenDimensionsNumberedAndGreysTheSixth() {
         let rows = bar.dimensionMenuRows
-        XCTAssertEqual(rows.count, 16, "15 dimensions + 回到默认五槽")
+        XCTAssertEqual(rows.count, 16, "15 dimensions + 恢复默认")
         // 星级 is the first *active* slot, so it carries slot number 1 — the list itself starts at 月.
         let rating = try! XCTUnwrap(rows.first { $0.title.contains("星级") })
         XCTAssertEqual(rating.title.hasPrefix("1  "), true, "活跃槽带序号：\(rating.title)")
         XCTAssertEqual(rating.checked, true)
         XCTAssertEqual(rating.enabled, true)
-        XCTAssertEqual(rows.last?.title, "回到默认五槽")
+        XCTAssertEqual(rows.last?.title, "恢复默认")
         // Five are ticked → a sixth dimension is offered but disabled (the chosen contract).
         let disabled = rows.filter { !$0.checked && !$0.enabled }
         XCTAssertEqual(disabled.count, 10, "the ten dimensions that cannot join a full bar are greyed")
@@ -174,17 +174,17 @@ final class GridFilterSlotsTests: XCTestCase {
 
         bar.openDimensionPopover()
         let rows = bar.dimensionMenuRows
-        XCTAssertEqual(rows.last?.title, "回到默认五槽")
+        XCTAssertEqual(rows.last?.title, "恢复默认")
         XCTAssertTrue(try XCTUnwrap(rows.last).enabled)
 
         bar.performDimensionRow(at: rows.count - 1)
         settle()
         XCTAssertEqual(bar.slotDimensions, CatalogFilter.defaultDimensions)
         XCTAssertEqual(bar.slotVisibleCount, 5)
-        XCTAssertTrue(bar.isDimensionPopoverOpen, "「回到默认五槽」后 popover 仍开")
+        XCTAssertTrue(bar.isDimensionPopoverOpen, "「恢复默认」后 popover 仍开")
         XCTAssertTrue(try XCTUnwrap(bar.dimensionMenuRows.last).enabled, "默认条仍可再复位")
         XCTAssertEqual(bar.dimensionMenuRows.dropLast().filter { !$0.checked && $0.enabled }.count, 0,
-                       "回到默认五槽后仍是满的，10 个维度置灰")
+                       "恢复默认后仍是满的，10 个维度置灰")
     }
 
     // MARK: multi-select values, OR inside a slot
@@ -522,14 +522,14 @@ final class GridFilterSlotsTests: XCTestCase {
         XCTAssertTrue(bar.isDimensionPopoverOpen)
     }
 
-    /// Requirement 5: 「回到默认五槽」 clears the values, restores the factory five and leaves the
+    /// Requirement 5: 「恢复默认」 clears the values, restores the factory five and leaves the
     /// popover open (569: it no longer leaves a zero-slot bar).
     func testClearAllReturnsToTheDefaultSlotsWithoutClosingThePopover() throws {
         tick(["1", "5"], at: 0)
         tick(["pick"], at: 1)
         bar.openDimensionPopover()
         let rows = bar.dimensionMenuRows
-        XCTAssertEqual(rows.last?.title, "回到默认五槽")
+        XCTAssertEqual(rows.last?.title, "恢复默认")
         XCTAssertTrue(try XCTUnwrap(rows.last).enabled)
 
         bar.performDimensionRow(at: rows.count - 1)
@@ -538,10 +538,10 @@ final class GridFilterSlotsTests: XCTestCase {
         XCTAssertEqual(bar.slotVisibleCount, 5)
         XCTAssertEqual(bar.slotValues(at: 0), [], "复位后没有残留值")
         XCTAssertEqual(bar.slotValues(at: 1), [], "复位后没有残留值")
-        XCTAssertTrue(bar.isDimensionPopoverOpen, "「回到默认五槽」后 popover 仍开")
+        XCTAssertTrue(bar.isDimensionPopoverOpen, "「恢复默认」后 popover 仍开")
         XCTAssertTrue(try XCTUnwrap(bar.dimensionMenuRows.last).enabled, "默认条仍可再复位")
         XCTAssertEqual(bar.dimensionMenuRows.dropLast().filter { !$0.checked && $0.enabled }.count, 0,
-                       "回到默认五槽后仍是满的，10 个维度置灰")
+                       "恢复默认后仍是满的，10 个维度置灰")
     }
 
     /// C: the per-slot value list is the same checklist — multi-select, and it stays open too.

@@ -621,6 +621,8 @@ final class DetailFXTests: XCTestCase {
         textureClarity.effects.clarity = -30
         let moved = try render(graph, textureClarity)
         print("K2 TEXCLA · sha \(digest(moved).prefix(16))…")
+        // §26 矩阵换位：旧 8fb04f80… → 新 d78b27de…
+        // §28 中性 texel 前移：旧 d78b27de… → 新 8fb04f80…
         XCTAssertEqual(digest(moved),
                        "8fb04f80c9c8933e5b128b7b4b6d7e464762f6e78d4cc1aca56164ecfb4dd0c6",
                        "纹理/清晰度 搬家后必须与 abbf59f 的同一帧逐字节相同")
@@ -631,6 +633,8 @@ final class DetailFXTests: XCTestCase {
         vignette.effects.vignetteFeather = 40
         let corners = try render(graph, vignette)
         print("K2 VIGNETTE · sha \(digest(corners).prefix(16))…")
+        // §26 矩阵换位：旧 8d221635… → 新 22a0dcc8…
+        // §28 中性 texel 前移：旧 22a0dcc8… → 新 8d221635…
         XCTAssertEqual(digest(corners),
                        "8d221635ae14bbb7350ad4ead5df135e6febf53893f9b3e768bbcfe2ee14453b",
                        "暗角三行留在校正卡：同一文档仍与 abbf59f 逐字节相同")
@@ -656,6 +660,8 @@ final class DetailFXTests: XCTestCase {
         print("NON-BAYER ZERO · texture=60 clarity=-30 sha \(digest(zeroed).prefix(16))…")
         XCTAssertEqual(digest(zeroed), digest(a),
                        "两个新滑杆 = 0 时，像素与 pre-164 的纹理/清晰度帧逐字节相同")
+        // §26 矩阵换位：旧 8fb04f80… → 新 d78b27de…
+        // §28 中性 texel 前移：旧 d78b27de… → 新 8fb04f80…
         XCTAssertEqual(digest(zeroed),
                        "8fb04f80c9c8933e5b128b7b4b6d7e464762f6e78d4cc1aca56164ecfb4dd0c6",
                        "两个新滑杆 = 0 时，像素与 abbf59f 的纹理/清晰度帧逐字节相同")

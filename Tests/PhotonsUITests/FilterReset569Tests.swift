@@ -54,7 +54,7 @@ final class Filter569ResetTests: XCTestCase {
         let cleared = CatalogFilter.none.clearingSlots()
 
         XCTAssertEqual(cleared.slots.count, CatalogFilter.slotCapacity,
-                       "「回到默认五槽」 must leave five slots, not []")
+                       "「恢复默认」 must leave five slots, not []")
         XCTAssertEqual(cleared.slots.map(\.dimension), CatalogFilter.defaultDimensions)
         XCTAssertTrue(cleared.slots.allSatisfy(\.isEmpty), "the five slots are empty (「全部…」)")
     }
@@ -155,9 +155,9 @@ final class Filter569ResetTests: XCTestCase {
         bar.openDimensionPopover()
 
         let reset = try XCTUnwrap(bar.dimensionChecklistForLayoutTests.rows.last)
-        XCTAssertEqual(reset.title, "回到默认五槽")
+        XCTAssertEqual(reset.title, "恢复默认")
         XCTAssertEqual(reset.toolTip, "清掉所有筛选值，并把筛选条恢复成默认五个维度")
         XCTAssertTrue(reset.enabled, "the default bar can still be reset")
-        XCTAssertEqual(bar.dimensionMenuRows.last?.title, "回到默认五槽")
+        XCTAssertEqual(bar.dimensionMenuRows.last?.title, "恢复默认")
     }
 }

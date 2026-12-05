@@ -138,9 +138,11 @@ final class CanvasRoleGeometryTests: XCTestCase {
             // (`render-edit-crop-rot-s0.25` = `ed99453e…`, `render-edit-push-s0.25` = `ee726906…`,
             // both re-measured after the change and equal to the pre-change values); this pin is what
             // catches a leak from the `.document` branch into the default one, at unit-test speed.
+            // §26 矩阵换位：0° 旧 0d8c84d7… → 新 539164e1…；15° 旧 ef985bad… → 新 895c867c…
+            // §28 中性 texel 前移：0° 旧 539164e1… → 新 6616dbf2…；15° 旧 895c867c… → 新 a3c8f9b2…
             let pinned = degrees == 0
-                ? "0d8c84d768302ab9547ea400f889c3679f16b4b134dc121f1c2c15ba72f97ef1"
-                : "ef985bad61f35807b7dcda4c4be39e03f62c07c4ec54f9d1347c96523f9e6715"
+                ? "6616dbf2e69e0f40b48daf38ae757c083e3566bf39767e85af9c3a1a03199456"
+                : "a3c8f9b2e486d15b99589732d0eb8c827293826e746c65ccd4b0fd153b800c2f"
             XCTAssertEqual(hash, pinned, "\(degrees)°: the export moved — `.export` must stay 301")
         }
     }
