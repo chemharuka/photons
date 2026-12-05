@@ -600,16 +600,19 @@ final class ExposureEquivarianceTests: XCTestCase {
     // ·50 df77d410…→0f0d9563…，·100 171d3efc…→0620a8b5…；
     // contrast·-100 942e973a…→4390578e…，·-50 987bdb88…→4c55ffd3…，·50 c671cb27…→e2e8908e…，
     // ·100 39979df2…→0ee29ed6…；atlas 2b0a593e…→ed43f14d…
+    // §28 中性 texel 前移：whites·-100 230407fa…→f0aab69d…，·-50 fffde2bc…→00d775c5…，·0 2a553bad…→ca29dd99…，
+    // ·50 0f0d9563…→df77d410…，·100 0620a8b5…→171d3efc…；contrast·-100 4390578e…→942e973a…，
+    // ·-50 4c55ffd3…→987bdb88…，·50 e2e8908e…→c671cb27…，·100 0ee29ed6…→f6562387…；atlas ed43f14d…→2b0a593e…
     private static let e0SHASHA: [String: String] = [
-        "whites·-100": "230407fa90ce7ee9f9041893ded71c54c0d22edd3b92f2043764a53de6955e07",
-        "whites·-50": "fffde2bc43a38fbffc108e338de9bec247cc9af2a4d231a702538fa26860da88",
-        "whites·0": "2a553bad26d51bb69ba52a7cab0135dd0e3775dd879040112241b26ef4aa0e4e",
-        "whites·50": "0f0d95638447438e423d6afa128782fbb7a3dedb7eaa25a528712ad5e490ae75",
-        "whites·100": "0620a8b54c739c6e707317eb323fc74b5fda80c5210582ed657c0d5c574cca86",
-        "contrast·-100": "4390578e0d9efbbedc26a54666eb3f9e6871b6987b9b27e709e3ee683db8dc87",
-        "contrast·-50": "4c55ffd3410d9e2cf780ee4c5c8302c54ec6415b0a81e3014d787e412f4e1bca",
-        "contrast·50": "e2e8908eb821694082cfe3ec2911244e58c96a091b3cef2b5c756b8b818d8db8",
-        "contrast·100": "0ee29ed61755ab2eb93139faf2f9a6ace121c88e046000176f34fa2cf4473b26",
+        "whites·-100": "f0aab69d7053530ade24137072c6020932ae4699a1e5afc9ec7a038531b008e0",
+        "whites·-50": "00d775c5e4e1460958891d4cf061c7bd1fbbb893630dd9690fcb901f15796579",
+        "whites·0": "ca29dd99716d62f978a01f429fac8bc8f6b2637752dc688d70a82684efed8f80",
+        "whites·50": "df77d410c7c3fcdc4b78054d46c13ba7dda559ccc0f30ca96639ba13582669eb",
+        "whites·100": "171d3efc32fed68f151157287de9d053e1c6c8221b5625c0671f1631e092f755",
+        "contrast·-100": "942e973a97e9bf115a37cb440807faeade533fb3d0d5cee0d47dbab30c466269",
+        "contrast·-50": "987bdb88fe0a2fe0c3a59df005d750987a7aafcf40be6ea3f5b4100054bbbf89",
+        "contrast·50": "c671cb270d37f00a1eac6ecc65bade0dc59d5e3725bf7e8e53262313e011d53d",
+        "contrast·100": "f65623878b6d7741f5f0d8d33177c997d65777680fdb638c495e6c868ba65863",
         // **265（2026-11-03）重钉这四个 contrast 档。** 228 把 159 的多尺度局部算子换成显示域的全局
         // 幂曲线，`contrast` 段必然整段变；265 又修了这条曲线的锚点：它读的是 **16F** 缓冲，文档里的
         // 0.18 平场实际存成 `half(0.18)` = 0.1800537，而 Double 锚点留下 4.3e-4 的偏移，曲线在枢轴上
@@ -627,7 +630,7 @@ final class ExposureEquivarianceTests: XCTestCase {
         // check of 147's "unexposed tick" invariant for the same document. Old → new:
         // 37b8deb9…b0eae → 2b0a593e…9eee (introduced by b6166e4, 147).
         // §26 矩阵换位：旧 2b0a593e… → 新 ed43f14d…
-        "atlas": "ed43f14d03f2884e1acce1221c5530b175a8d66f9ff4e6003aa20624b4cd604d",
+        "atlas": "2b0a593e14b510ca2580e50d4b0ad144d12b77b1d000c9ddbbf04b34134d9eee",
     ]
 
     private static let leftColourSRGB: [Double] = {

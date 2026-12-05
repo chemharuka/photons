@@ -178,14 +178,16 @@ final class RotCropFrameTests: XCTestCase {
             // 1/full 5aa171ef…→ba0cc6e1…，1/inset 4c2d0f38…→e750e579…，
             // 2/full 21c1d39c…→57068c51…，2/inset 38867f24…→b6056c4c…，
             // 3/full f99822fb…→ea092f16…，3/inset 417d5702…→613f4b71…
-            "turns=0/full": "b9ae61861682fe6b7e701d078d45d2cd31204af526e3a403396f7fb0206cb365",
-            "turns=0/inset": "376125fae0afaad7c6adaa5ccd626a7a4158ddd780235231a354a7b38a2828b6",
-            "turns=1/full": "ba0cc6e167c395098a3d4bedb631c418038193a1f8edaaac06c52c7275ecb756",
-            "turns=1/inset": "e750e57915512e9badb932c8e71de40fee08950ac84cabcafb404252b958c98b",
-            "turns=2/full": "57068c5101810449cf8f3773169b727449355746bc7517878461ed6f3585c4af",
-            "turns=2/inset": "b6056c4c99a6eb39f4d9f06344015181485ff588b1024229bc6a58cb9f7cd339",
-            "turns=3/full": "ea092f162af3cd4b408e3576cf8171c82c45aeeadedd04f8b669a3398c9c56b1",
-            "turns=3/inset": "613f4b71b4f911d1b97653eedb6ae5754afa94fdf8d847584ed2ce85eb7cdad1",
+            // §28 中性 texel 前移：0/full b9ae6186…→670bbfa5…，0/inset 376125fa…→555b09f4…，1/full ba0cc6e1…→cca8552e…，1/inset e750e579…→4feed7a9…，
+            // 2/full 57068c51…→3807bd33…，2/inset b6056c4c…→62386696…，3/full ea092f16…→1c93547e…，3/inset 613f4b71…→07df4532…
+            "turns=0/full": "670bbfa5ed0ba81da542ac174065851a1dd04b8470acd12519800441a6e5b064",
+            "turns=0/inset": "555b09f4eeef0b68b1bc1c13c63abcfdf34006bdb760074be4d40ffb734b8579",
+            "turns=1/full": "cca8552e2856160fd324c0b7f166edf0a318123d7c73a9d3d62a30dd6e2742bf",
+            "turns=1/inset": "4feed7a9c630fd2c14b7bf658f03e4d7bc31186bd382ec8e72ead5fff86e386b",
+            "turns=2/full": "3807bd3348ce9e6261c4b48c8da76c26957068d7b124042067dbceed5344d6bd",
+            "turns=2/inset": "62386696e50842828e30c5da0ea29716b702b1470716b0ca8b8b232c60ddba3a",
+            "turns=3/full": "1c93547ecbc75cb549a4484a382c48799383976b6ca2f81b009e7533cec2d17f",
+            "turns=3/inset": "07df4532f5557b9271084527c47d7e4410f4d1ab1d3493808285f16e1fc7f91c",
         ]
         let crops: [(String, CropRect)] = [
             ("full", .full),

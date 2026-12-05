@@ -409,9 +409,11 @@ final class CurveMatteTests: XCTestCase {
 
     // §26 矩阵换位：canvas 旧 dba62bde… → 新 3b058ae0…；pillarbox 旧 3d444bea… → 新 9ce4632d…；
     // letterbox 旧 abae91ed… → 新 99c1434f…；curve content（两种画幅）旧 11578fbd… → 新 8e1278e1…
-    private static let neutralCanvasHash = "3b058ae0a09973cad507e7a65924c21f246b6f7a06ea5d55352845c61539ebaa"   // was dba62bde… before §26; 0487f109… before 075
-    private static let neutralPillarboxHash = "9ce4632d157fd9494fd35f9c313b4dc33aba1a230600aa32753698d58454822f" // was 3d444bea… before §26; eab59159… before 075
-    private static let neutralLetterboxHash = "99c1434f348bc87f844372679b84fddae8dc56ac7b6a3e4c4cefb0e6e9ddd869" // was abae91ed… before §26; d39f90c6… before 075
-    private static let curveContentPillarboxHash = "8e1278e131c23040b72cb4807e708019ea5a7cc3b1852abd90907e795e083174"
-    private static let curveContentLetterboxHash = "8e1278e131c23040b72cb4807e708019ea5a7cc3b1852abd90907e795e083174"
+    // §28 中性 texel 前移：canvas 旧 3b058ae0… → 新 0487f109…；pillarbox 旧 9ce4632d… → 新 eab59159…；
+    // letterbox 旧 99c1434f… → 新 d39f90c6…；curve content（两种画幅）旧 8e1278e1… → 新 11578fbd…
+    private static let neutralCanvasHash = "0487f109112b48233dce485d843610dd1dfae7884e307533bb7baa0bf18437bb"   // was dba62bde… before §26; 0487f109… before 075
+    private static let neutralPillarboxHash = "eab59159b31e72b4fc223fce364c44e67c025db96e09015c739780371d52795a" // was 3d444bea… before §26; eab59159… before 075
+    private static let neutralLetterboxHash = "d39f90c648b367c2042b882e84733a56a3db65d7f364e1e04d92b668efc1e3a5" // was abae91ed… before §26; d39f90c6… before 075
+    private static let curveContentPillarboxHash = "11578fbde7911dea8aa6807241329531941c626284c1e06cd091c8c0111d8e68"
+    private static let curveContentLetterboxHash = "11578fbde7911dea8aa6807241329531941c626284c1e06cd091c8c0111d8e68"
 }

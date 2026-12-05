@@ -300,17 +300,20 @@ final class DehazeExposureTests: XCTestCase {
     // §26 矩阵换位：foggy·-100 9fe53cdc…→e79a1315…，·-60 90fe67a2…→8a0498e3…，·20 0c18d854…→9a30af9e…，
     // ·60 605b361a…→5fd36f21…，·100 896219f9…→f7db59df…；chroma·-100 d214aa71…→207d6979…，
     // ·-60 6015c989…→b1fe5818…，·20 3f149ef1…→79806462…，·60 45c4f04a…→ba005fce…，·100 d43a1e83…→ebb122db…
+    // §28 中性 texel 前移：foggy·-100 e79a1315…→d8024575…，·-60 8a0498e3…→7b2525ae…，·20 9a30af9e…→b4262e6f…，
+    // ·60 5fd36f21…→1644dcfe…，·100 f7db59df…→9c69e12f…；chroma·-100 207d6979…→d214aa71…，
+    // ·-60 b1fe5818…→6015c989…，·20 79806462…→3f149ef1…，·60 ba005fce…→45c4f04a…，·100 ebb122db…→d43a1e83…
     private static let e0SHA: [String: String] = [
-        "foggy·-100": "e79a1315ac6cd3a81d3ee56faf9b39ac3d52d15457e478beebe04710c35f4d57",
-        "foggy·-60": "8a0498e399de7a640acbd22152ea71336f15fddd03bda6dd0060a7de61d9d50b",
-        "foggy·20": "9a30af9e23398919d0bb51d101e4bdd3476d56295595a223dc61454ba46138a7",
-        "foggy·60": "5fd36f2118031c8cf906f23ffe15484433aec73be82d7b5935e7ade7874d6f0b",
-        "foggy·100": "f7db59df62e1571a64ddcc083b5079cbc3fd1d933435eb26650feedc1049c890",
-        "chroma·-100": "207d6979687423a21f1efdf4cb90f8d72719afdb17395c9dd7bf9d7d651ce4b5",
-        "chroma·-60": "b1fe58180bef023606fee7e1c45b8c96108e788232e825e0da50d3f3b7955b33",
-        "chroma·20": "7980646292c10f42bc2a7aeff57ec314bdc64f8cabd348e366d174d7c31e7ffd",
-        "chroma·60": "ba005fce8d15b59678be460d2d67a56f513cd1b65d36acaa26b197ee81094d9d",
-        "chroma·100": "ebb122db68a00c27f6eab289f07017fb5695d33a3ab6745b0ba226fdfd881e93",
+        "foggy·-100": "d8024575ebc5056eeaf1f0bff54e8a789166fc32a25d5f23f8e6dd8b1e962782",
+        "foggy·-60": "7b2525ae2ca96242c58bc33e0218164781a388f00fe3c8468659e59b807a0bcd",
+        "foggy·20": "b4262e6f14bb23fb01fbbca988134fb40fe073ee187668794cd670c3b4e3389c",
+        "foggy·60": "1644dcfe8b282e148250aa7a4291a5fb4c5d3e346488272059a4c72ab404945d",
+        "foggy·100": "9c69e12fd0ad998d0233c3b83a3221e864f394baa7904e766fcc9965bd6f6042",
+        "chroma·-100": "d214aa71558eeffbffaacbdcf11f3a0da44bb08fdd96b234796458c23d559272",
+        "chroma·-60": "6015c989af2f6f905e0dd3db3068e770b0ef0de5a3fc78e8b2a302632da071c4",
+        "chroma·20": "3f149ef1abf257f960f21017aed6398e37ab31cff8485133d4cfa4d0439c43e3",
+        "chroma·60": "45c4f04a3344108e5286c59dbfc4119d4e0de2d34f395d536a03040d7282e2db",
+        "chroma·100": "d43a1e836c49180d4ea0ecab7a441bae75fed7d8d04a4f4ffaae2de60bed32f0",
     ]
 
     func testZeroExposureKeepsTheStageByteIdentical() throws {

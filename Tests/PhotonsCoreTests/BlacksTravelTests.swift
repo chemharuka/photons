@@ -143,11 +143,13 @@ final class BlacksTravelTests: XCTestCase {
     // §26 矩阵换位（sRGB→Rec2020 搬到解码之后）导致 fp16 量化点前移：
     // −30: 9f46cda2… → 4406dba3…；−100: 336f60c3… → cd4dbe6a…；
     // +30: 4c1bacf6… → 2f6754ea…；+100: 8a221f49… → 0144d4a9…
+    // §28 中性 texel 前移：−30 4406dba3…→e1169408…；−100 cd4dbe6a…→60b51369…；
+    // +30 2f6754ea…→fe0b02e1…；+100 0144d4a9…→32807e3f…
     private static let preEquivalences: [(slider: Double, oldKernel: Double, hash: String)] = [
-        (-30, -50, "4406dba3a3f1c7bd20697c916350ae798b2bbcd67a869b3b7f49934f23d2c85e"),
-        (-100, -100, "cd4dbe6ae9eac64141aa2eda490c45078f66ea878913c734e94581b3255f4573"),
-        (30, 50, "2f6754ea845f71d6d07addc1c7f79e0f48d6fa5c1d0882754617877018800005"),
-        (100, 100, "0144d4a915646bfe7c43b3d0dbb926145b87270945a7d930ab6e18c4119c02c5"),
+        (-30, -50, "e116940880ee991bc854d38eb0947ccbf2fca97f298fe054890d753fc0e60582"),
+        (-100, -100, "60b51369427be6b3c0a49eb59008bb452de97718ecc6c4881127c681af02a029"),
+        (30, 50, "fe0b02e1baa8eea497e4a52796b6ae35f070c4ca7885b4ee0ef47aef53ce04a0"),
+        (100, 100, "32807e3fd90b131365667a7c51ae7f35db55b672483930dba0b589e1edfad4ed"),
     ]
 
     func testTheNamedEquivalencesAreByteIdentical() throws {
