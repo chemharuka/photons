@@ -3,13 +3,13 @@ import AppKit
 import PhotonsCore
 import PhotonsUI
 
-/// 446 — the three curves share **one** height ceiling.
+/// 446 — the three curves share **one** height rule.
 ///
-/// Before this the card passed each channel its own `scalePeak`, so every colour was normalised to
-/// 100 % on its own and a tall red bin flattened green and blue. The owner's rule:
-/// 「直方图现在 RGB 分别取最高的为 100% 高度，要求共用同一个上限」. These tests pin the arithmetic
-/// that makes the three heights comparable: one peak for R/G/B, only the tallest channel reaching the
-/// top, and equal counts landing at equal y on every colour.
+/// 446 introduced a shared ceiling so the three colours could be compared; **598 changed the rule
+/// from a shared peak to an absolute share of the sample**. These tests keep the 446 claim that the
+/// three channels are drawn on one yardstick, and now pin the new yardstick: the same count is the
+/// same height on every colour, and the height comes from `HistogramPlot.absoluteHeight`, not from
+/// any channel's peak. `scalePeak` remains as the legacy (and reverse-gate) definition.
 final class HistogramSharedPeak446Tests: XCTestCase {
 
     private let binCount = 256
@@ -22,8 +22,10 @@ final class HistogramSharedPeak446Tests: XCTestCase {
                          clippedHDR: 0, clippedScreen: 0, clippedBlack: 0)
     }
 
-    private func points(_ channel: HistogramChannel, peak: Int, axis: HistogramAxis) -> [CGPoint] {
-        HistogramCardFormat.points(channel, binCount: binCount, axis: axis, peak: peak)
+    private func points(_ channel: HistogramChannel, totalSamples: Int,
+                        axis: HistogramAxis) -> [CGPoint] {
+        HistogramCardFormat.points(channel, binCount: binCount, axis: axis,
+                                   totalSamples: totalSamples)
     }
 
     /// The y of a code bin in the returned path: point 0 is the baseline corner.
@@ -33,69 +35,69 @@ final class HistogramSharedPeak446Tests: XCTestCase {
 
     // MARK: - the shared peak
 
-    /// The fixture from the dispatch: R peaks at 100, G at 50, B at 25 — the shared ceiling is 100,
-    /// while the old single-channel entry points keep their per-channel answers.
+    /// The legacy shared-peak arithmetic is still available (it is what `relativeToPeak` switches
+    /// back to), so its answers stay pinned even though the card no longer draws with them.
     func testTheSharedPeakIsTheTallestInteriorBinAcrossChannels() {
         let red = channel([10: 100])
         let green = channel([20: 50])
         let blue = channel([30: 25])
 
         XCTAssertEqual(HistogramCardFormat.scalePeak([red, green, blue]), 100)
-        // The old entry's semantics are unchanged: 5 existing call sites keep their answers.
         XCTAssertEqual(HistogramCardFormat.scalePeak(red), 100)
         XCTAssertEqual(HistogramCardFormat.scalePeak(green), 50)
         XCTAssertEqual(HistogramCardFormat.scalePeak(blue), 25)
     }
 
-    /// Only the channel that owns the shared peak reaches 100 %; the others sit at the fractions of
-    /// that same ceiling (50/100 and 25/100).
-    func testOnlyTheTallestChannelReachesTheTop() {
+    /// **598 contract change.** The three channels of one measurement share `totalSamples`; a bin's
+    /// height is its own share of that sample. 50 / 25 / 12.5 % land at 0.90 / 0.80 / 0.70 — not at
+    /// 1.00 / 0.50 / 0.25 of the tallest count.
+    func testTheSameSampleShareMapsToTheSameHeightOnEveryChannel() {
         let red = channel([10: 100])
         let green = channel([20: 50])
         let blue = channel([30: 25])
         let axis = HistogramAxis(plot: plot)
-        let peak = HistogramCardFormat.scalePeak([red, green, blue])
+        let totalSamples = 200
 
-        let redPoints = points(red, peak: peak, axis: axis)
-        let greenPoints = points(green, peak: peak, axis: axis)
-        let bluePoints = points(blue, peak: peak, axis: axis)
+        let redPoints = points(red, totalSamples: totalSamples, axis: axis)
+        let greenPoints = points(green, totalSamples: totalSamples, axis: axis)
+        let bluePoints = points(blue, totalSamples: totalSamples, axis: axis)
 
         let bottom = axis.plot.maxY
         let height = axis.plot.height
-        XCTAssertEqual(redPoints.map(\.y).min()!, bottom - height, accuracy: 1e-9)
-        XCTAssertEqual(greenPoints.map(\.y).min()!, bottom - height * 0.5, accuracy: 1e-9)
-        XCTAssertEqual(bluePoints.map(\.y).min()!, bottom - height * 0.25, accuracy: 1e-9)
+        XCTAssertEqual(redPoints.map(\.y).min()!, bottom - height * 0.90, accuracy: 1e-9)
+        XCTAssertEqual(greenPoints.map(\.y).min()!, bottom - height * 0.80, accuracy: 1e-9)
+        XCTAssertEqual(bluePoints.map(\.y).min()!, bottom - height * 0.70, accuracy: 1e-9)
     }
 
-    /// The machine-checkable form of "shared ceiling": the same count lands at the same y on all
-    /// three curves, whatever colour owns the peak.
+    /// The machine-checkable form of "one yardstick": the same count lands at the same y on all
+    /// three curves, whatever colour owns the tallest bin.
     func testTheSameCountMapsToTheSameHeightOnEveryChannel() {
-        let red = channel([10: 50, 15: 100])   // owns the shared peak
+        let red = channel([10: 50, 15: 100])   // owns the tallest bin
         let green = channel([20: 50])
         let blue = channel([30: 50])
         let axis = HistogramAxis(plot: plot)
-        let peak = HistogramCardFormat.scalePeak([red, green, blue])
-        XCTAssertEqual(peak, 100)
+        let totalSamples = 200
 
-        let redY = y(ofBin: 10, in: points(red, peak: peak, axis: axis))
-        let greenY = y(ofBin: 20, in: points(green, peak: peak, axis: axis))
-        let blueY = y(ofBin: 30, in: points(blue, peak: peak, axis: axis))
+        let redY = y(ofBin: 10, in: points(red, totalSamples: totalSamples, axis: axis))
+        let greenY = y(ofBin: 20, in: points(green, totalSamples: totalSamples, axis: axis))
+        let blueY = y(ofBin: 30, in: points(blue, totalSamples: totalSamples, axis: axis))
 
         XCTAssertEqual(redY, greenY, accuracy: 1e-9)
         XCTAssertEqual(greenY, blueY, accuracy: 1e-9)
-        XCTAssertEqual(redY, axis.plot.maxY - axis.plot.height * 0.5, accuracy: 1e-9)
+        // 50 / 200 = 25 % → h = 1 + 0.10·log2(0.25) = 0.80.
+        XCTAssertEqual(redY, axis.plot.maxY - axis.plot.height * 0.80, accuracy: 1e-9)
     }
 
-    /// Reverse control, same file, no product change: scale green by its *own* peak and it reaches
-    /// 100 % too. This is what the card used to do for every colour — and why the claim above is not
-    /// vacuous.
-    func testPerChannelPeakWouldPutGreenAtTheTopAsWell() {
+    /// Reverse control: `scalePeak` still answers 50 for this channel, but drawing no longer uses it.
+    /// The height is the share (50 / 200 = 25 % → 0.80), not "the only bin reaches the top".
+    func testTheLegacyPeakNoLongerSetsTheHeight() {
         let green = channel([20: 50])
         let axis = HistogramAxis(plot: plot)
         let ownPeak = HistogramCardFormat.scalePeak(green)
         XCTAssertEqual(ownPeak, 50)
 
-        let greenPoints = points(green, peak: ownPeak, axis: axis)
-        XCTAssertEqual(greenPoints.map(\.y).min()!, axis.plot.maxY - axis.plot.height, accuracy: 1e-9)
+        let greenPoints = points(green, totalSamples: 200, axis: axis)
+        XCTAssertEqual(greenPoints.map(\.y).min()!, axis.plot.maxY - axis.plot.height * 0.80,
+                       accuracy: 1e-9)
     }
 }

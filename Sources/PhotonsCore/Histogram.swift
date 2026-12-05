@@ -390,6 +390,15 @@ public struct Histogram: Sendable, Equatable {
 
     public var channels: [HistogramChannel] { [red, green, blue, luma] }
 
+    /// The sample count the **three colour series** share: the denominator of 598's absolute height.
+    ///
+    /// A real measurement counts the same grid on all three channels, so any of them is the whole
+    /// picture's sample count (bins + tail + the out-of-range negatives 596 keeps out of bin 0). The
+    /// `max` matters only for hand-built fixtures that fill one channel and leave another empty: the
+    /// card must still draw the channel that has samples, so the denominator is the largest of the
+    /// three rather than "red's total, or nothing".
+    public var totalSamples: Int { max(red.total, max(green.total, blue.total)) }
+
     /// The channel with a name, for the CLI and for tests that want to iterate.
     public subscript(channel: Channel) -> HistogramChannel {
         switch channel {

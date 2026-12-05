@@ -3079,6 +3079,17 @@ public final class CatalogSession {
         loadEditForAnchor()
     }
 
+    /// 599 — Escape in the browser clears the whole selection.
+    ///
+    /// Only `selection` moves: the anchor stays (it is the photo the loupe shows, and
+    /// `metadataTargetIDs` falls back to it), and so do `selectionBase` / the document and history.
+    /// `@Observable` publishes the write, so the grid, filmstrip and inspector follow through the
+    /// existing observation bridge.
+    public func clearSelection() {
+        guard !selection.isEmpty else { return }
+        selection = []
+    }
+
     /// Grid/filmstrip click with modifiers already resolved by the control.
     ///
     /// ⌘ adds/removes one photo. Adding makes it the anchor and the new range base (the next ⇧

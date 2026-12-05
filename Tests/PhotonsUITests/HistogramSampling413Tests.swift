@@ -64,7 +64,7 @@ final class HistogramSampling413Tests: XCTestCase {
     private func points(_ channel: HistogramChannel, phase: CGFloat = 0) -> [CGPoint] {
         let axis = HistogramAxis(plot: plot)
         let raw = HistogramCardFormat.points(channel, binCount: binCount, axis: axis,
-                                             peak: HistogramCardFormat.scalePeak(channel))
+                                             totalSamples: channel.total)
         guard phase != 0 else { return raw }
         return raw.map { CGPoint(x: $0.x + phase, y: $0.y) }
     }
@@ -160,16 +160,20 @@ final class HistogramSampling413Tests: XCTestCase {
     func testTwoAdjacentBinsAreNotSwallowedByTheirNeighbour() {
         let two = channel(code: [200: 500, 201: 500])
         let heights = columnHeights(points(two), sampler: .maxPool)
+        // 598: each of the two bins is 50 % of this channel's sample, so absolute height is 0.90,
+        // not the old "the tallest bin fills the plot". The claim here is about *sampling*, so the
+        // expected ceiling comes from the height rule, not from the tallest bin.
         let full = plotHeight * scale
-        let fullColumns = heights.filter { $0 >= full - 1 }.count
-        let run = longestRun(heights) { $0 >= full - 1 }
-        print("413 双相邻 bin：满高 \(fullColumns) 列（连续 \(run) 列），列高 "
-              + "\(heights.enumerated().filter { $0.element >= full - 1 }.prefix(6).map { "列\($0.offset)" })")
+        let expected = full * CGFloat(HistogramPlot.absoluteHeight(0.5))
+        let fullColumns = heights.filter { $0 >= expected - 1 }.count
+        let run = longestRun(heights) { $0 >= expected - 1 }
+        print("413 双相邻 bin：\(String(format: "%.1f", expected)) px 高 \(fullColumns) 列（连续 \(run) 列），列高 "
+              + "\(heights.enumerated().filter { $0.element >= expected - 1 }.prefix(6).map { "列\($0.offset)" })")
         // Two bins at 2× are ~1.9 device px wide, so both of them must be visible: at least two
-        // columns at full height, and they must be a *run*, not two spikes separated by a dip.
+        // columns at the absolute height, and they must be a *run*, not two spikes separated by a dip.
         XCTAssertGreaterThanOrEqual(fullColumns, 2,
-                                    "两个相邻尖峰都得画出来，实测满高列 \(fullColumns)：\(heights)")
-        XCTAssertGreaterThanOrEqual(run, 2, "满高应当连续成一段，实测最长 \(run) 列")
+                                    "两个相邻尖峰都得画出来，实测达到期望高度的列 \(fullColumns)：\(heights)")
+        XCTAssertGreaterThanOrEqual(run, 2, "等高的列应当连续成一段，实测最长 \(run) 列")
     }
 
     // MARK: - ③ a plain plateau is unchanged (max must not make everything taller)
@@ -207,8 +211,8 @@ final class HistogramSampling413Tests: XCTestCase {
             top = pooled
             worst = max(worst, abs(pooled - sampled))
         }
-        let expected = plot.maxY - plotHeight * CGFloat(300) / CGFloat(HistogramCardFormat
-            .scalePeak(plateau))
+        let expected = plot.maxY - plotHeight * CGFloat(HistogramPlot.absoluteHeight(
+            Double(300) / Double(plateau.total)))
         print("413 平台：平顶内 \(compared) 列，max 与点采样最大差 \(String(format: "%.9f", worst)) pt，"
               + "平顶高度 \(String(format: "%.2f", plot.maxY - top)) pt（应为 "
               + "\(String(format: "%.2f", plot.maxY - expected)) pt）")

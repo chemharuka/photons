@@ -160,10 +160,10 @@ final class HistogramCeilingIsLive464Tests: XCTestCase {
             render(card)
 
             let axis = try XCTUnwrap(card.lastAxis)
-            let peak = HistogramCardFormat.scalePeak([histogram[.red], histogram[.green], histogram[.blue]])
+            let totalSamples = histogram.totalSamples
             let points = [Histogram.Channel.red, .green, .blue].map {
                 HistogramCardFormat.points(histogram[$0], binCount: histogram.binCount,
-                                           axis: axis, peak: peak)
+                                           axis: axis, totalSamples: totalSamples)
             }
 
             if let previousPoints {
