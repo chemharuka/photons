@@ -92,8 +92,13 @@ final class DeleteShortcuts593Tests: XCTestCase {
     }
 
     private func item(_ action: Selector) -> NSMenuItem {
-        NSMenuItem(title: "", action: action, keyEquivalent: "\u{8}")
+        NSMenuItem(title: "", action: action, keyEquivalent: Self.deleteKey)
     }
+
+    /// The key the ⌫ key actually produces: `NSDeleteCharacter` (0x7F), **not** `NSBackspaceCharacter`
+    /// (0x08). Written as a value here as well, because the two spellings look identical in a menu and
+    /// have been confused twice (593 shipped `\u{8}` and the shortcut never fired).
+    private static let deleteKey = String(UnicodeScalar(NSDeleteCharacter)!)
 
     // MARK: - 1. menu
 
@@ -112,8 +117,11 @@ final class DeleteShortcuts593Tests: XCTestCase {
 
         XCTAssertEqual(deleteItem.title, MissingFileText.removeAndDeleteMenuTitle)
         XCTAssertEqual(removeItem.title, MissingFileText.removeMenuTitle)
-        XCTAssertEqual(deleteItem.keyEquivalent, "\u{8}")
-        XCTAssertEqual(removeItem.keyEquivalent, "\u{8}")
+        XCTAssertEqual(deleteItem.keyEquivalent, Self.deleteKey)
+        XCTAssertEqual(removeItem.keyEquivalent, Self.deleteKey)
+        XCTAssertNotEqual(deleteItem.keyEquivalent, String(UnicodeScalar(NSBackspaceCharacter)!),
+                          "⌫ 不是 Backspace：菜单写 \\u{8} 的时候快捷键一次都不会触发")
+        XCTAssertEqual(Self.deleteKey.unicodeScalars.first?.value, 0x7F, "NSDeleteCharacter 就是 0x7F")
         XCTAssertTrue(deleteItem.keyEquivalentModifierMask.isEmpty, "⌫ 必须没有修饰键")
         XCTAssertEqual(removeItem.keyEquivalentModifierMask, [.command], "⌘⌫ 必须带 command")
 

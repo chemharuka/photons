@@ -43,11 +43,16 @@ import CryptoKit
 // key is not the key asked for is a miss. That is the proof that the disk hit and the memory hit are
 // the same entry, not two number sets.
 //
-// **Versioning.** `schemaVersion` 2, in its own directory (`histograms-v2`). The 629 orphaned
+// **Versioning.** `schemaVersion` 3, in its own directory (`histograms-v3`). The 629 orphaned
 // `histograms-v1` files were written by a retired build (`HistogramCacheKey.content + "histogram-v1|…"`
 // — a different key spelling, no bins/sample-scale/ceiling in it) and nothing in this tree could
 // address them: those are not hits, they are a directory nobody reads. A schema change is a
 // directory change, so no second decoder is ever needed here.
+//
+// 596 added `HistogramChannel.belowZero`. A v2 file has no such field, so reading one back would
+// silently say 「0 % 越界」 on exactly the frame 596 fixed (a saturated cyan/blue). The schema is
+// therefore bumped to 3: the pre-596 `histograms-v2` directory is orphaned and those entries are
+// re-measured instead of misread.
 //
 // **Failure is a miss.** A truncated file, a length that is not `4 + metaLength + 8192`, a different
 // schema, a different key — every one of them returns `nil`. A cache must never throw at the UI.
@@ -58,12 +63,12 @@ import CryptoKit
 public struct HistogramStore: Sendable {
 
     /// Bumped when the bytes on disk change shape. No decoder for an older version exists on
-    /// purpose: the `schemaVersion` mismatch plus the `histograms-v2` directory is the whole
+    /// purpose: the `schemaVersion` mismatch plus the `histograms-v3` directory is the whole
     /// migration.
-    public static let schemaVersion = 2
+    public static let schemaVersion = 3
 
     /// The directory under the library's cache root (`~/Library/Caches/Photons/<libHash>/`).
-    public static let directoryName = "histograms-v2"
+    public static let directoryName = "histograms-v3"
 
     /// Bins per segment. The format is fixed at this; a measurement at another resolution is simply
     /// not persisted (`write` becomes a no-op, `load` a miss).
@@ -87,6 +92,10 @@ public struct HistogramStore: Sendable {
         var clipHigh: [Double]
         var clipCeiling: [Double]
         var clipLow: [Double]
+        /// Per-channel `belowZero` (596), same order as `clipHigh`. Optional so a payload that
+        /// predates the field decodes to `nil` — and therefore to zeros — rather than failing the
+        /// whole plist. A v3 file always writes it; the schema bump is what refuses old entries.
+        var belowZero: [Int]?
     }
 
     public let root: URL
@@ -145,7 +154,8 @@ public struct HistogramStore: Sendable {
                             headroom: histogram.headroom,
                             clipHigh: histogram.channels.map(\.clippedHDR),
                             clipCeiling: histogram.channels.map(\.clippedScreen),
-                            clipLow: histogram.channels.map(\.clippedBlack))
+                            clipLow: histogram.channels.map(\.clippedBlack),
+                            belowZero: histogram.channels.map(\.belowZero))
         let encoder = PropertyListEncoder()
         encoder.outputFormat = .binary
         guard let metaData = try? encoder.encode(meta), !metaData.isEmpty,
@@ -179,6 +189,12 @@ public struct HistogramStore: Sendable {
               meta.clipHigh.count == 4, meta.clipCeiling.count == 4, meta.clipLow.count == 4
         else { return nil }
 
+        // 596: a v3 payload always carries four below-zero counts. A payload from before the field
+        // decodes as zeros (see `Metadata.belowZero`); the schema bump still refuses those files,
+        // so this is only the tolerant path for a malformed *new* payload.
+        let belowZero = meta.belowZero ?? Array(repeating: 0, count: 4)
+        guard belowZero.count == 4 else { return nil }
+
         // One `loadUnaligned` per bin instead of `bindMemory(to: Int32.self)`: the plist's length is
         // not a multiple of 4, so the bin block starts at an arbitrary alignment, and reinterpreting
         // a misaligned pointer is undefined behaviour. 2048 unaligned loads are ~20 µs.
@@ -200,7 +216,8 @@ public struct HistogramStore: Sendable {
             return HistogramChannel(bins: sdr, hdrBins: tail,
                                     clippedHDR: meta.clipHigh[index],
                                     clippedScreen: meta.clipCeiling[index],
-                                    clippedBlack: meta.clipLow[index])
+                                    clippedBlack: meta.clipLow[index],
+                                    belowZero: belowZero[index])
         }
         return Histogram(binCount: meta.binCount, sampleCount: meta.sampleCount,
                          canvas: meta.canvas, roi: meta.roi, sampleSize: meta.sampleSize,

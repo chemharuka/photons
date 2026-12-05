@@ -69,14 +69,20 @@ public enum MainMenu {
         // before its original goes to the Trash; ⌘⌫ only drops the entry and never asks. Both are
         // grey without a selection / while a text field owns the keyboard (`validateMenuItem`), and
         // each action guards the same two facts itself.
+        //
+        // **The key is Delete, not Backspace**（用户 2026-12-05 的原话：「我希望监听的是 delete 不是
+        // backspace」）。AppKit 给它的名字就是 `NSDeleteCharacter` = 0x7F；`\u{8}` 是
+        // `NSBackspaceCharacter`，而键盘上的 ⌫ 根本不产生它 —— 菜单于是永远匹配不上，快捷键"没生效"。
+        // 这个错误犯过第二次，所以两种拼写的名字都写在这里。
+        let deleteKey = String(UnicodeScalar(NSDeleteCharacter)!)
         file.addItem(.separator())
         let removeAndDelete = file.addItem(withTitle: MissingFileText.removeAndDeleteMenuTitle,
                                            action: #selector(EditorWindowController.removeAndDeleteAction(_:)),
-                                           keyEquivalent: "\u{8}")
+                                           keyEquivalent: deleteKey)
         removeAndDelete.keyEquivalentModifierMask = []
         let removeFromLibrary = file.addItem(withTitle: MissingFileText.removeMenuTitle,
                                              action: #selector(EditorWindowController.removeFromLibraryAction(_:)),
-                                             keyEquivalent: "\u{8}")
+                                             keyEquivalent: deleteKey)
         removeFromLibrary.keyEquivalentModifierMask = [.command]
 
         // Edit
