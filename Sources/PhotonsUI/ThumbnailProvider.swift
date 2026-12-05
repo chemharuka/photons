@@ -225,6 +225,13 @@ public final class ThumbnailProvider: @unchecked Sendable {
     /// for ("同一个 key 只发一次"), and it survives the request completing.
     private var warmedHDDigests: Set<String> = []
     private var warmedHDOrder: [String] = []
+    /// 591 — "run this when the file lands" callbacks, keyed by the key digest they were asked for.
+    ///
+    /// A second `warmHDPreview` for a digest that is already in flight **joins** the running request
+    /// (that is the one-render contract); before this, only the request that started it could attach
+    /// an `onLanded`, so a commit door asking again while the workspace's warm was running never
+    /// heard about the file. All callers' callbacks travel with the one request.
+    private var warmLandedCallbacks: [String: [@MainActor () -> Void]] = [:]
     /// 311 — the last warm's split: how long it sat in the queue, and how long the producer ran.
     /// Two numbers, because they answer different questions ("did the commit queue behind
     /// something?" vs "what does one HD render cost?").
@@ -682,21 +689,32 @@ public final class ThumbnailProvider: @unchecked Sendable {
         // back to) there is nothing to ask for; a stat is cheaper than a queue round trip.
         if cache.exists(key) {
             note { $0.warmCoalesced += 1 }
+            // 591 — "the file is on disk" **is** "it has landed", so a caller that wanted to install
+            // it must still be told. Called off this turn because every caller reads it on main.
+            if let onLanded { DispatchQueue.main.async { onLanded() } }
             return false
         }
         lock.lock()
         if let inFlight = warmInFlight, inFlight.digest == key.digest {
             counters.warmCoalesced += 1
+            if let onLanded {
+                warmLandedCallbacks[key.digest, default: []].append(onLanded)
+            }
             lock.unlock()
             return false
         }
-        if warmedHDDigests.contains(key.digest) {
-            counters.warmCoalesced += 1
-            lock.unlock()
-            return false
-        }
+        // 591 — a digest remembered as "written" whose file is no longer on disk (308 keeps one HD
+        // file per photo, so a later document pruned it) must be re-renderable: the stat above is
+        // the authority, not the memory.
+        warmedHDDigests.remove(key.digest)
         let superseded = warmInFlight
         warmInFlight = nil
+        if let superseded, superseded.digest != key.digest {
+            warmLandedCallbacks.removeValue(forKey: superseded.digest)
+        }
+        if let onLanded {
+            warmLandedCallbacks[key.digest, default: []].append(onLanded)
+        }
         counters.warmRequests += 1
         counters.warmRequestsByDigest[key.digest, default: 0] += 1
         lock.unlock()
@@ -729,8 +747,13 @@ public final class ThumbnailProvider: @unchecked Sendable {
                     self.warmedHDDigests.remove(self.warmedHDOrder.removeFirst())
                 }
             }
+            let landed = self.warmLandedCallbacks.removeValue(forKey: result.key.digest) ?? []
             self.lock.unlock()
-            if let onLanded { DispatchQueue.main.async { onLanded() } }
+            if !landed.isEmpty {
+                DispatchQueue.main.async {
+                    for callback in landed { callback() }
+                }
+            }
         }
         lock.lock()
         warmInFlight = (key.digest, ticket)
