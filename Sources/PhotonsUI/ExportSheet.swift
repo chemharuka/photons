@@ -909,9 +909,45 @@ public final class ExportSheetModel {
             DispatchQueue.main.async { [weak self] in self?.markRendered(item) }
             return image
         }
+        // 601 — the row's terminal write must not depend on a `[weak self]` main-queue hop: the
+        // sheet dismisses as soon as the run starts, and the controller that owns this model may
+        // already be gone (a second export, a closed window). `finish(with:)` then no-ops and the
+        // row stays `.running` forever. The worker therefore owns a strong store + task id, and a
+        // `defer` closes the row for *every* return path of `batchRun` — report or not.
+        let backgroundStore = backgroundTasks
+        let backgroundTask = backgroundTaskID
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
-            let report = batchRun(items, preset, directory, token, render)
-            DispatchQueue.main.async { self?.finish(with: report) }
+            var report: BatchExportReport?
+            defer {
+                let finishedReport = report
+                let wasCancelled = token.isCancelled
+                DispatchQueue.main.async {
+                    if let backgroundStore, let backgroundTask {
+                        let state: BackgroundTask.State
+                        if wasCancelled {
+                            state = .cancelled
+                        } else if let finishedReport {
+                            state = finishedReport.failures.isEmpty ? .finished : .failed
+                        } else {
+                            state = .failed
+                        }
+                        backgroundStore.finish(
+                            id: backgroundTask,
+                            state: state,
+                            failureCount: finishedReport?.failures.count ?? (wasCancelled ? 0 : 1))
+                        backgroundStore.forgetCancel(id: backgroundTask)
+                    }
+                    if let finishedReport {
+                        self?.finish(with: finishedReport)
+                    } else {
+                        self?.finishWithoutReport()
+                    }
+                    // Drop the model's handle once the row is terminal. When the model is gone this
+                    // is a no-op and the store above has already done the bookkeeping.
+                    self?.backgroundTaskID = nil
+                }
+            }
+            report = batchRun(items, preset, directory, token, render)
         }
         return true
     }
@@ -951,18 +987,11 @@ public final class ExportSheetModel {
 
     /// Internal (not private) so the persistence/status tests can feed it a real `BatchExporter` report
     /// without a RAW fixture; the app reaches it from the worker's main-queue hop.
+    ///
+    /// 601 — this method no longer writes the background row. The worker's `defer` in `run` is the
+    /// single terminal write, so a released sheet model cannot leave a `.running` row behind; keep
+    /// the two places from closing the same row twice.
     func finish(with report: BatchExportReport) {
-        // 454 P3 — close the row before resetting the run's own flags. A cancelled run must not read
-        // as finished just because the engine returned a report; its count stays where it stopped.
-        // 549 — keep 「正在处理的那张」 on the terminal row, exactly like 527's denoise batch: the
-        // panel's square stays on the last exported photo (or the one that was running at cancel).
-        if let taskID = backgroundTaskID, let store = backgroundTasks {
-            let state: BackgroundTask.State = taskCancelled
-                ? .cancelled
-                : (report.failures.isEmpty ? .finished : .failed)
-            store.finish(id: taskID, state: state, failureCount: report.failures.count)
-            store.forgetCancel(id: taskID)
-        }
         backgroundTaskID = nil
         taskCancelled = false
         taskThumbKeys = [:]
@@ -1011,6 +1040,18 @@ public final class ExportSheetModel {
                                         to: draftStore)
         }
         pendingRunDraft = nil
+    }
+
+    /// 601 — the worker always produces a report today; this is the defensive exit for a future
+    /// engine seam that returns without one. The store side is already closed by the worker's
+    /// `defer`; the sheet must still leave `.running` so a retry is not refused forever.
+    private func finishWithoutReport() {
+        backgroundTaskID = nil
+        taskCancelled = false
+        taskThumbKeys = [:]
+        cancellation = nil
+        report = nil
+        phase = .finished
     }
 
     /// 161 §5 — the second write point: when the sheet closes. It saves the **last exported** draft

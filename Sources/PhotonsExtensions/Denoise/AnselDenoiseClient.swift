@@ -368,9 +368,11 @@ public struct AnselDenoiseClient: Sendable {
     public func denoiseImage(model: URL,
                              input: URL,
                              output: URL,
-                             options: AnselDenoiseOptions = AnselDenoiseOptions()) throws -> AnselDenoiseDNGReport {
+                             options: AnselDenoiseOptions = AnselDenoiseOptions(),
+                             isCancelled: @escaping @Sendable () -> Bool = { false }) throws -> AnselDenoiseDNGReport {
         precondition(input.pathExtension.lowercased() == "dng", "input must be a .dng")
         precondition(output.pathExtension.lowercased() == "dng", "output must be a .dng")
+        if isCancelled() { throw DenoiseCancelledError() }
         // With `--look nlmf` the host sends no coefficients at all; requiring them would make the
         // default configuration trap on its own precondition.
         precondition(options.look == .nlmf || (options.noiseA.count == 3 && options.noiseB.count == 3),
@@ -393,7 +395,8 @@ public struct AnselDenoiseClient: Sendable {
         arguments += options.detailArguments
         arguments += ["--json", "--out", output.path]
 
-        let response = try runJSON(arguments: arguments)
+        let response = try runJSON(arguments: arguments, isCancelled: isCancelled)
+        if isCancelled() { throw DenoiseCancelledError() }
         guard let report = AnselDenoiseDNGReport(response: response, output: output) else {
             throw AnselDenoiseFailure(code: "bad_response",
                                       message: "image did not report width/height/cfa",
@@ -484,7 +487,9 @@ public struct AnselDenoiseClient: Sendable {
         values.map { String(format: "%.9g", $0) }.joined(separator: ",")
     }
 
-    private func runJSON(arguments: [String]) throws -> [String: Any] {
+    private func runJSON(arguments: [String],
+                         isCancelled: @escaping @Sendable () -> Bool = { false })
+        throws -> [String: Any] {
         var env = ProcessInfo.processInfo.environment
         env["LC_ALL"] = "C"
 
@@ -509,6 +514,19 @@ public struct AnselDenoiseClient: Sendable {
         let tracked = ChildProcessRegistry.shared.track(process)
         defer { ChildProcessRegistry.shared.release(tracked) }
 
+        // 601 — the only engine we can stop from outside is the subprocess: poll the user's
+        // cancellation flag and terminate the child. `runJSON` then reports cancellation instead
+        // of a tool failure, so no product is written and no temp file outlives the call.
+        let watcher = DispatchSource.makeTimerSource(
+            queue: DispatchQueue.global(qos: .userInitiated))
+        watcher.schedule(deadline: .now() + .milliseconds(50),
+                         repeating: .milliseconds(50))
+        watcher.setEventHandler {
+            if isCancelled(), process.isRunning { process.terminate() }
+        }
+        watcher.resume()
+        defer { watcher.cancel() }
+
         // Drain stderr concurrently: a full pipe would deadlock the child.
         var stderrData = Data()
         let errHandle = errPipe.fileHandleForReading
@@ -524,6 +542,8 @@ public struct AnselDenoiseClient: Sendable {
         group.wait()
 
         guard process.terminationStatus == 0 else {
+            // 601 — a terminated child exits non-zero; that is the user's 取消, not a tool bug.
+            if isCancelled() { throw DenoiseCancelledError() }
             let msg = String(decoding: stderrData, as: UTF8.self)
             throw AnselDenoiseFailure(
                 code: "tool_failed",

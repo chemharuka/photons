@@ -347,6 +347,14 @@ final class BatchDenoise474Tests: XCTestCase {
     // MARK: - ③ 取消：当前这张跑完，下一张不开始
 
     func testCancelLetsTheRunningItemFinishAndStartsNothingAfterIt() throws {
+        // 601 — this is the pre-601 P4 contract (the running item finishes; only what is queued
+        // behind it stops). 601 flips the default; the switch restores P4 so this test still pins
+        // the old behaviour instead of being deleted. `BackgroundCancel601Tests` pins the new one
+        // and its reverse gate proves the switch is what moves the row.
+        let previousContract = CatalogSession.cancelsTheRunningDenoise
+        CatalogSession.cancelsTheRunningDenoise = false
+        defer { CatalogSession.cancelsTheRunningDenoise = previousContract }
+
         let fixture = try makeSession(dngCount: 3)
         let session = fixture.session
         try installNLMFModel(on: session)

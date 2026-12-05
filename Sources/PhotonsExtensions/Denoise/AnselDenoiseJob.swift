@@ -280,11 +280,16 @@ public struct AnselDenoiseJob: Sendable {
     /// CFA 不再作为参数传：文件里有（tag 33422），工具自己读。宿主传错才是 bug —— 一个坏相位
     /// 会让整张图变棋盘格，而宿主没有任何办法比工具更清楚这个文件。
     public func run(source: URL,
-                    progress: ((String) -> Void)? = nil) throws -> Outcome {
+                    progress: ((String) -> Void)? = nil,
+                    isCancelled: @escaping @Sendable () -> Bool = { false }) throws -> Outcome {
         let fm = FileManager.default
         guard source.pathExtension.lowercased() == "dng", fm.fileExists(atPath: source.path) else {
             throw AnselDenoiseJobError.notADNG(source.lastPathComponent)
         }
+        // 601 — the subprocess is the one engine that can really be stopped mid-inference: the
+        // client watches this closure and terminates it, which makes the whole (multi-second) run
+        // disappear instead of finishing behind a row that already says 已取消.
+        if isCancelled() { throw DenoiseCancelledError() }
         let client = try location.requireClient()
         let model = try location.requireModel()
         // 协议门槛：没有 `image-dng` 的工具只能做 f32 搬运，而宿主这边已经不搬了。与其让它
@@ -308,7 +313,13 @@ public struct AnselDenoiseJob: Sendable {
         progress?(Loc.t("降噪 {0}…", String(describing: (source.lastPathComponent))))
         let report: AnselDenoiseDNGReport
         do {
-            report = try client.denoiseImage(model: model, input: source, output: temp, options: options)
+            report = try client.denoiseImage(model: model, input: source, output: temp,
+                                             options: options, isCancelled: isCancelled)
+        } catch is DenoiseCancelledError {
+            // 601 — a terminated child is the user's 取消, not a `denoise` failure. Without this
+            // the generic catch below would wrap it into `AnselDenoiseJobError` and the row would
+            // close as `.failed` after `cancelRunningDenoise` had already written `.cancelled`.
+            throw DenoiseCancelledError()
         } catch let failure as AnselDenoiseFailure {
             // `tool_failed` 的 message 就是工具的 stderr，本身已经是给用户看的那句中文
             // （「解码 RAW 失败：…」）。再套一层 `code:` 只会让菜单那句读起来像日志。
@@ -322,6 +333,9 @@ public struct AnselDenoiseJob: Sendable {
             // 地方，所以它必须出现在进度文案里，而不是只躺在报告里等人去读。
             progress?(Loc.t("降噪完成（CPU：--gpu 未生效）"))
         }
+        // 601 — no product after a cancel: the temp is removed by the defer, the final URL is
+        // never created, and the caller sees a cancellation rather than a failure.
+        if isCancelled() { throw DenoiseCancelledError() }
         do {
             try? fm.removeItem(at: finalURL)
             try fm.moveItem(at: temp, to: finalURL)
