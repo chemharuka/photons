@@ -20,11 +20,13 @@ import CryptoKit
 // The working space *is* Rec.2020 (`ColorPrimaries.working`), and a user's screen may be wider than
 // P3, so converting the picture into sRGB before counting is wrong twice over: it throws away colour
 // this app can show, and — since sRGB is a *strict subset* of Rec.2020 — it **invents negative
-// components** on the green/cyan side (`Rec2020 (0,1,1) → sRGB` has R = −0.6577). `binIndex` files
-// every value ≤ 0 into bin 0, so those pixels read as black: measured on `L1030552`, the red series
-// put 12288 pixels (1.96 %) in bin 0 through the sRGB matrix and 2 without it — a 246:1 single-channel
-// pile-up that no amount of black level or +EV could fix, because `blacks` is a multiply and a
-// negative times any gain is still negative. **Only the basis changed, not the curve:** the OETF is
+// components** on the green/cyan side (`Rec2020 (0,1,1) → sRGB` has R = −0.6577). **596** keeps those
+// negatives out of bin 0 (a negative is not a near-black pixel): they are counted in
+// `HistogramChannel.belowZero` and painted as an 越界 marker to the left of the code axis. Before 596
+// `binIndex` filed every value ≤ 0 into bin 0, so those pixels read as black: measured on `L1030552`,
+// the red series put 12288 pixels (1.96 %) in bin 0 through the sRGB matrix and 2 without it — a 246:1
+// single-channel pile-up that no amount of black level or +EV could fix, because `blacks` is a multiply
+// and a negative times any gain is still negative. **Only the basis changed, not the curve:** the OETF is
 // still sRGB's, so a code here is a Rec.2020-primaries/sRGB-curve code — which is exactly what
 // `OutputPrimaries.rec2020` tags, and what `Histogram.primaries` now reports. Above white the axis is
 // exponential in **stops of linear light**, because a stop is a doubling of light and the headroom S4
@@ -165,18 +167,46 @@ public struct HistogramChannel: Sendable, Equatable {
     /// Fraction of sampled pixels **below** `Histogram.clipLowThreshold` (0.001) — 削底（死黑）。
     /// Linear values are negative sometimes (a curve can undershoot); those count as below black.
     public let clippedBlack: Double
+    /// Samples whose linear value was **strictly negative** (`v < 0`) — 越界, the part of a
+    /// Rec.2020 picture that has no non-negative code on this channel (a saturated cyan/blue's red,
+    /// for example).
+    ///
+    /// **Deliberately disjoint from `bins[0]` and deliberately overlapping `clippedBlack`.** The two
+    /// numbers answer different questions:
+    ///
+    ///   · `bins[0]` is the *code axis*: only `0 ≤ v < 1/binCount` lands there. A negative value is
+    ///     not a near-black pixel, and filing it into bin 0 made a wide-gamut picture look dead black
+    ///     in the plot (596);
+    ///   · `belowZero` is the *sign* question: how much of this channel has no valid code at all;
+    ///   · `clippedBlack` is the *threshold* question: how much is at or below 0.001 of code, which
+    ///     includes both zero and every negative value. It is unchanged from before 596.
+    ///
+    /// So a negative sample is counted in `belowZero` **and** in `clippedBlack`, and in no bin. The
+    /// overlap is the point: 削底 still means "what a black clamp would eat", while 越界 says "there
+    /// is no non-negative value to clamp in the first place".
+    public let belowZero: Int
 
     public init(bins: [Int], hdrBins: [Int] = [], clippedHDR: Double, clippedScreen: Double = 0,
-                clippedBlack: Double) {
+                clippedBlack: Double, belowZero: Int = 0) {
         self.bins = bins
         self.hdrBins = hdrBins
         self.clippedHDR = clippedHDR
         self.clippedScreen = clippedScreen
         self.clippedBlack = clippedBlack
+        self.belowZero = belowZero
     }
 
-    /// Every sample this channel counted: the SDR bins **and** the tail.
-    public var total: Int { bins.reduce(0, +) + hdrBins.reduce(0, +) }
+    /// Every sample this channel counted: the SDR bins, the tail, **and** the out-of-range negatives.
+    /// Keeping `belowZero` in this total is what makes `total` the sample count (not "the pixels that
+    /// found a bin") and keeps `clippedBlack` / `clippedHDR` ratios unchanged by 596.
+    public var total: Int { bins.reduce(0, +) + hdrBins.reduce(0, +) + belowZero }
+
+    /// Fraction of the sample that is strictly negative (越界). `0` when nothing was measured.
+    public var belowZeroFraction: Double {
+        let total = total
+        guard total > 0 else { return 0 }
+        return Double(belowZero) / Double(total)
+    }
 
     /// Samples that landed above white (the tail's own subtotal).
     public var hdrTotal: Int { hdrBins.reduce(0, +) }
@@ -423,6 +453,14 @@ public struct Histogram: Sendable, Equatable {
     }
 }
 
+/// **596 — the reverse gate.** `true` restores the pre-596 counting rule, in which every value ≤ 0
+/// went into bin 0; the app never sets it. Two acceptances must go red when it is on (the synthetic
+/// negative sample and the signed pointer readout), which is what proves the new split is load-bearing
+/// rather than a second spelling of the old count.
+public enum HistogramBelowZero596 {
+    nonisolated(unsafe) public static var filesNegativesIntoBinZero = false
+}
+
 // MARK: - the sampling rule
 
 extension Histogram {
@@ -626,8 +664,8 @@ extension Histogram {
         // quantity, different measurement.
 
         // One flat counter block indexed through a raw pointer: per channel
-        // `SDR bins | HDR bins`, then 12 scalars `hiR hiG hiB hiL · ceilR ceilG ceilB ceilL ·
-        // loR loG loB loL`. The pointer matters because an `Array` subscript per increment pays an
+        // `SDR bins | HDR bins`, then 16 scalars `hiR hiG hiB hiL · ceilR ceilG ceilB ceilL ·
+        // loR loG loB loL · negR negG negB negL`. The pointer matters because an `Array` subscript per increment pays an
         // exclusivity check on every one of a million pixels — 306 ms for 0.79 Mpx in a debug build,
         // against 83 ms for 0.58 Mpx with this block. In a **release** build the loop was 4.7 ms for
         // 0.58 Mpx when the samples arrived already encoded; deriving the code axis costs one `pow`
@@ -636,7 +674,7 @@ extension Histogram {
         // `pow` at all now that the input is linear). `Histogram.maxLongEdge` is what keeps the number
         // of pixels this block ever sees at ~0.5 M rather than 60 M.
         let statsBase = 4 * stride
-        let blockInts = 4 * stride + 12
+        let blockInts = 4 * stride + 16
         let scale = Float(binCount)
         // Where the luma series comes from, as arithmetic rather than a branch: a *frame* sample
         // carries its luma in the (otherwise unused) alpha channel — `srgbEncode(Σw·linear)`, the
@@ -705,25 +743,31 @@ extension Histogram {
             }
         }
 
-        // The sample's pixel count is the red series' own total: one invariant instead of a second
-        // counter that could (silently) disagree with the bins.
+        // The sample's pixel count is the red series' own total — bins, tail and the negatives that
+        // found no bin. One invariant instead of a second counter that could (silently) disagree with
+        // the bins, and it stays the *sample* count now that `belowZero` is a separate counter (596).
         let counted = counts[0..<stride].reduce(0) { $0 + Int($1) }
+            + Int(counts[statsBase + 12])
         let n = Double(max(counted, 1))
         func channel(_ offset: Int, _ hiIndex: Int, _ ceilIndex: Int,
-                     _ loIndex: Int) -> HistogramChannel {
+                     _ loIndex: Int, _ belowIndex: Int) -> HistogramChannel {
             HistogramChannel(bins: counts[offset..<(offset + binCount)].map(Int.init),
                              hdrBins: counts[(offset + binCount)..<(offset + stride)].map(Int.init),
                              clippedHDR: Double(Int(counts[hiIndex])) / n,
                              clippedScreen: Double(Int(counts[ceilIndex])) / n,
-                             clippedBlack: Double(Int(counts[loIndex])) / n)
+                             clippedBlack: Double(Int(counts[loIndex])) / n,
+                             belowZero: Int(counts[belowIndex]))
         }
         return Histogram(binCount: binCount, sampleCount: counted, canvas: frame,
                          roi: rect, sampleSize: frame, primaries: .rec2020,
                          headroom: headroom,
-                         red: channel(0, statsBase, statsBase + 4, statsBase + 8),
-                         green: channel(stride, statsBase + 1, statsBase + 5, statsBase + 9),
-                         blue: channel(2 * stride, statsBase + 2, statsBase + 6, statsBase + 10),
-                         luma: channel(3 * stride, statsBase + 3, statsBase + 7, statsBase + 11))
+                         red: channel(0, statsBase, statsBase + 4, statsBase + 8, statsBase + 12),
+                         green: channel(stride, statsBase + 1, statsBase + 5, statsBase + 9,
+                                        statsBase + 13),
+                         blue: channel(2 * stride, statsBase + 2, statsBase + 6, statsBase + 10,
+                                       statsBase + 14),
+                         luma: channel(3 * stride, statsBase + 3, statsBase + 7, statsBase + 11,
+                                       statsBase + 15))
     }
 
     /// Rows `y0 ..< y0 + rows` of the measured rect, counted into `base`.
@@ -741,11 +785,14 @@ extension Histogram {
                                   high: Float, low: Float, ceilingFloor: Float) {
         let block = sdrBins + hdrBinCount
         let g0 = block, b0 = 2 * block, l0 = 3 * block
-        // The twelve counters are locals of this function rather than loads through `base`, so they
+        // The sixteen counters are locals of this function rather than loads through `base`, so they
         // can stay in registers while the bins are being incremented.
         var hiR = 0, hiG = 0, hiB = 0, hiL = 0
         var ceR = 0, ceG = 0, ceB = 0, ceL = 0
         var loR = 0, loG = 0, loB = 0, loL = 0
+        var negR = 0, negG = 0, negB = 0, negL = 0
+        // 596 reverse gate: read once, not per pixel. `false` in the app.
+        let legacyNegative = HistogramBelowZero596.filesNegativesIntoBinZero
         for y in y0..<(y0 + rows) {
             let row = y * frameWidth
             for x in x0..<(x0 + width) {
@@ -760,10 +807,19 @@ extension Histogram {
                 let lv = lumaMix * unbounded(px[o + 3])
                     + (1 - lumaMix) * (wr * rv + wg * gv + wb * bv)
 
-                base[combinedIndex(rv, sdrBins: sdrBins, scale: scale, encoded: encoded)] += 1
-                base[g0 + combinedIndex(gv, sdrBins: sdrBins, scale: scale, encoded: encoded)] += 1
-                base[b0 + combinedIndex(bv, sdrBins: sdrBins, scale: scale, encoded: encoded)] += 1
-                base[l0 + combinedIndex(lv, sdrBins: sdrBins, scale: scale, encoded: encoded)] += 1
+                // 596 — a negative linear value has no code and is not a near-black pixel. It is
+                // counted in `belowZero` (and in `clippedBlack`) and in **no** bin. `combinedIndex`
+                // returns -1 for exactly that case; NaN still degrades to bin 0 (it is not < 0), so
+                // the plot's degradation rule is untouched. The reverse gate puts the negatives back
+                // into bin 0, which is the pre-596 count the acceptance compares against.
+                let ri = combinedIndex(rv, sdrBins: sdrBins, scale: scale, encoded: encoded)
+                if ri >= 0 { base[ri] += 1 } else if legacyNegative { base[0] += 1 } else { negR += 1 }
+                let gi = combinedIndex(gv, sdrBins: sdrBins, scale: scale, encoded: encoded)
+                if gi >= 0 { base[g0 + gi] += 1 } else if legacyNegative { base[g0] += 1 } else { negG += 1 }
+                let bi = combinedIndex(bv, sdrBins: sdrBins, scale: scale, encoded: encoded)
+                if bi >= 0 { base[b0 + bi] += 1 } else if legacyNegative { base[b0] += 1 } else { negB += 1 }
+                let li = combinedIndex(lv, sdrBins: sdrBins, scale: scale, encoded: encoded)
+                if li >= 0 { base[l0 + li] += 1 } else if legacyNegative { base[l0] += 1 } else { negL += 1 }
 
                 // Clipping is counted in the same pass, from the same values, so the ratios and the
                 // bins can never describe two different samples.
@@ -793,6 +849,10 @@ extension Histogram {
         base[statsBase + 9] = UInt32(loG)
         base[statsBase + 10] = UInt32(loB)
         base[statsBase + 11] = UInt32(loL)
+        base[statsBase + 12] = UInt32(negR)
+        base[statsBase + 13] = UInt32(negG)
+        base[statsBase + 14] = UInt32(negB)
+        base[statsBase + 15] = UInt32(negL)
     }
 
     /// How many row blocks the sweep is split into.
@@ -874,6 +934,12 @@ extension Histogram {
     @inline(__always)
     private static func combinedIndex(_ v: Float, sdrBins: Int, scale: Float,
                                       encoded: Bool) -> Int {
+        // 596 — a **linear** negative is outside the code axis: `-1` tells the counting loop to put it
+        // in `belowZero` instead of bin 0. NaN is not negative and still degrades to bin 0. An encoded
+        // sample is an S4 code and is non-negative by construction; the one negative it can carry is
+        // the sample lattice's `excludedSample` sentinel, whose contract with
+        // `removingExcludedSamples` is bin 0 — so the encoded path keeps the old filing.
+        if !encoded, v < 0 { return -1 }
         if v > 1 {
             // The tail is in stops of *light*, so a coded sample has to be decoded first; a linear one
             // is already there.
