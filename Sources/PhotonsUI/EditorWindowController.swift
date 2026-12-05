@@ -644,6 +644,22 @@ public final class EditorWindowController: NSWindowController, NSMenuItemValidat
         session.updateThumbnailsForSelection()
     }
 
+    // MARK: 593 · 移出照片库 / 移出并删除…
+
+    /// 文件 ▸ 移出照片库 (⌘⌫) — **no confirmation**: the entry goes, the original stays on disk.
+    @objc public func removeFromLibraryAction(_ sender: Any?) {
+        guard !isTextEditing, !session.metadataTargetIDs.isEmpty else { return }
+        MissingFilesActions.remove(session.metadataTargetIDs, session: session, window: window)
+    }
+
+    /// 文件 ▸ 移出并删除… (⌫) — the existing verb owns the one confirmation and the recycle; the
+    /// action only forwards, with `confirm: nil` so the real panel asks.
+    @objc public func removeAndDeleteAction(_ sender: Any?) {
+        guard !isTextEditing, !session.metadataTargetIDs.isEmpty else { return }
+        MissingFilesActions.removeAndDelete(session.metadataTargetIDs, session: session,
+                                            window: window, confirm: nil)
+    }
+
     /// 撤销 DNG 里的上次写入 — kept as a responder-chain verb (not a main-menu row; it is not a
     /// daily action).
     @objc public func undoDNGWriteAction(_ sender: Any?) {
@@ -863,6 +879,13 @@ public final class EditorWindowController: NSWindowController, NSMenuItemValidat
                 item.toolTip = reason
                 return false
             }
+            return true
+        case #selector(removeFromLibraryAction(_:)), #selector(removeAndDeleteAction(_:)):
+            // 593 — both rows need a library, the same selection rule the verbs use, and the same
+            // text-field rule as ⌘C/⌘V: a bare ⌫ while renaming an album or typing a number must not
+            // turn into a removal. A sheet already asking a question also blocks a second one.
+            guard !isTextEditing, session.isOpen, !session.metadataTargetIDs.isEmpty,
+                  window?.attachedSheet == nil, NSApp.modalWindow == nil else { return false }
             return true
         case #selector(undoDNGWriteAction(_:)):
             return session.hasDNGTarget

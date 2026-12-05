@@ -65,6 +65,19 @@ public enum MainMenu {
         file.addItem(withTitle: Loc.t("更新缩略图"),
                      action: #selector(EditorWindowController.updateThumbnailAction(_:)),
                      keyEquivalent: "")
+        // 593 — the two removal verbs, the destructive one first (the user's order). ⌫ asks once
+        // before its original goes to the Trash; ⌘⌫ only drops the entry and never asks. Both are
+        // grey without a selection / while a text field owns the keyboard (`validateMenuItem`), and
+        // each action guards the same two facts itself.
+        file.addItem(.separator())
+        let removeAndDelete = file.addItem(withTitle: MissingFileText.removeAndDeleteMenuTitle,
+                                           action: #selector(EditorWindowController.removeAndDeleteAction(_:)),
+                                           keyEquivalent: "\u{8}")
+        removeAndDelete.keyEquivalentModifierMask = []
+        let removeFromLibrary = file.addItem(withTitle: MissingFileText.removeMenuTitle,
+                                             action: #selector(EditorWindowController.removeFromLibraryAction(_:)),
+                                             keyEquivalent: "\u{8}")
+        removeFromLibrary.keyEquivalentModifierMask = [.command]
 
         // Edit
         let editItem = NSMenuItem()
