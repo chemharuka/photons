@@ -22,8 +22,55 @@ import PhotonsCore
 //     segment — there is no floor to defend any more.
 //   · **4 stops** from `Histogram.maxStops` — the owner's range rule (2^4 = 16× white). The precision
 //     bump lives inside those 4 stops (64 bins/stop instead of 8), not in a longer tail.
-//   · **one peak for both segments.** End spikes are excluded together (the drawn path's first and
-//     last bin), which is what keeps a clipped highlight from flattening the whole plot.
+//   · **absolute height (598).** A bin's height is a function of the *share of the sample* it holds,
+//     not of the tallest bin in the measurement: `h(p) = clamp(1 + k·log2(p), 0, 1)`, `k = 0.10`.
+//     A bin holding 100 % of the picture fills the plot, 50 % is 0.90, 25 % is 0.80, and below
+//     2^(-1/k) ≈ 0.098 % it is not drawn. A clipped pile-up therefore cannot shrink the rest of the
+//     distribution — it only makes its own bin tall. The 446 shared-ceiling rule is what this
+//     replaces; `scalePeak` is kept for callers that still ask for the old normalisation.
+
+// MARK: - 598: the absolute height rule
+
+/// The one place the histogram's vertical mapping is defined (598).
+///
+/// **Absolute, not relative.** A bin's height is derived from its share of the measurement's samples,
+/// so moving mass into one bin cannot shorten the others. The owner's three reference points fix the
+/// constant:
+///
+///     h(1.00) = 1.000     h(0.50) = 0.900     h(0.25) = 0.800
+///
+/// `h(p) = clamp(1 + k·log2(p), 0, 1)`, with `k = 0.10`. The log makes the shape "close to
+/// logarithmic" without pretending the reference points are an exact logarithm; the clamp at zero
+/// means a bin below `2^(-1/k) ≈ 0.0977 %` of the sample is not drawn at all.
+///
+/// **`relativeToPeak` is the reverse gate.** The app never sets it. `true` restores the pre-598
+/// normalisation (divide by the tallest bin) so the acceptance suite can prove the absolute mapping
+/// is load-bearing rather than a second spelling of the old one.
+public enum HistogramPlot {
+
+    nonisolated(unsafe) public static var relativeToPeak = false
+
+    /// The only constant in the height rule. 0.10 gives 1.000 / 0.900 / 0.800 at 100 / 50 / 25 %.
+    public static let absoluteHeightK: Double = 0.10
+
+    /// `h(p)` — the fraction of the plot a bin holding `ratio` of the sample's pixels should fill.
+    ///
+    /// `ratio ≤ 0` is zero height; `ratio ≥ 1` is the full plot (clamped, so a hand-built channel with
+    /// more counts than its denominator cannot draw above the top).
+    public static func absoluteHeight(_ ratio: Double) -> Double {
+        guard ratio > 0 else { return 0 }
+        guard ratio < 1 else { return 1 }
+        return min(1, max(0, 1 + absoluteHeightK * log2(ratio)))
+    }
+
+    /// The plot's area for a set of bin ratios: `Σ h(p_i) / N`, where `N` is the number of columns
+    /// the histogram is drawn over (not the number of non-zero bins). A zero bin contributes zero
+    /// height and one column of width, which is what "area compared to 1.0 × width" means.
+    public static func area(_ ratios: [Double]) -> Double {
+        guard !ratios.isEmpty else { return 0 }
+        return ratios.reduce(0) { $0 + absoluteHeight($1) } / Double(ratios.count)
+    }
+}
 
 /// Where the SDR segment ends, where each stop of the tail lands, and where the display ceiling sits.
 public struct HistogramAxis: Equatable {
@@ -229,8 +276,12 @@ extension HistogramCardFormat {
         return percent(histogram[channel].clippedFraction(atOrAbove: headroom ?? histogram.headroom))
     }
 
-    /// The vertical scale for both segments: the largest count *between* each channel's drawn path's
-    /// first and last bin, shared by every channel passed in.
+    /// The pre-598 relative ceiling: the largest count *between* each channel's drawn path's first and
+    /// last bin, shared by every channel passed in.
+    ///
+    /// **No longer used for drawing (598).** It is kept because the geometry tests and callers that ask
+    /// for the old normalisation still need one definition of it, and because `relativeToPeak` is
+    /// implemented as a switch back to this number.
     ///
     /// **One ceiling for all channels (446).** Every curve is normalised by the same number, so the
     /// three heights are comparable across colours: a bin with 50 samples sits at the same y on red,
@@ -264,15 +315,24 @@ extension HistogramCardFormat {
     /// Points for one channel across **both** segments, in `axis.plot`'s coordinates (y down).
     ///
     /// One path: SDR bins left to right over the code segment, then the tail bins over the
-    /// exponential segment, so the curve crosses the boundary without a seam. `peak` is passed in by
-    /// the card so a caller chooses the normalisation explicitly.
+    /// exponential segment, so the curve crosses the boundary without a seam. `totalSamples` is the
+    /// measurement's sample count (the same denominator for R, G and B); each bin's height is its
+    /// absolute share of it through `HistogramPlot.absoluteHeight` (598).
     public static func points(_ channel: HistogramChannel, binCount: Int,
-                              axis: HistogramAxis, peak: Int) -> [CGPoint] {
-        guard peak > 0, axis.plot.width > 1, axis.plot.height > 1 else { return [] }
-        let scale = Double(peak)
+                              axis: HistogramAxis, totalSamples: Int) -> [CGPoint] {
+        guard axis.plot.width > 1, axis.plot.height > 1 else { return [] }
+        // The reverse gate: the app never sets this, but the acceptance suite can, to prove the
+        // absolute mapping is what makes a stacked bin stop shrinking its neighbours.
+        let denominator = HistogramPlot.relativeToPeak ? scalePeak(channel) : totalSamples
+        guard denominator > 0 else { return [] }
+        let scale = Double(denominator)
         let bottom = axis.plot.maxY
         func y(_ count: Int) -> CGFloat {
-            bottom - CGFloat(min(1.0, Double(count) / scale)) * axis.plot.height
+            let ratio = Double(count) / scale
+            let height = HistogramPlot.relativeToPeak
+                ? min(1.0, ratio)
+                : HistogramPlot.absoluteHeight(ratio)
+            return bottom - CGFloat(height) * axis.plot.height
         }
 
         var points: [CGPoint] = []
