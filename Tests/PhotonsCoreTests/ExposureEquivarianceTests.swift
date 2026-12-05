@@ -595,6 +595,14 @@ final class ExposureEquivarianceTests: XCTestCase {
 
     // MARK: - 5. E = 0 逐字节不变（digests recorded with the pre-147 build）
 
+    // §26 矩阵换位（sRGB→Rec2020 搬到解码之后）导致 fp16 量化点前移：
+    // whites·-100 f0aab69d…→230407fa…，·-50 00d775c5…→fffde2bc…，·0 ca29dd99…→2a553bad…，
+    // ·50 df77d410…→0f0d9563…，·100 171d3efc…→0620a8b5…；
+    // contrast·-100 942e973a…→4390578e…，·-50 987bdb88…→4c55ffd3…，·50 c671cb27…→e2e8908e…，
+    // ·100 39979df2…→0ee29ed6…；atlas 2b0a593e…→ed43f14d…
+    // §28 中性 texel 前移：whites·-100 230407fa…→f0aab69d…，·-50 fffde2bc…→00d775c5…，·0 2a553bad…→ca29dd99…，
+    // ·50 0f0d9563…→df77d410…，·100 0620a8b5…→171d3efc…；contrast·-100 4390578e…→942e973a…，
+    // ·-50 4c55ffd3…→987bdb88…，·50 e2e8908e…→c671cb27…，·100 0ee29ed6…→f6562387…；atlas ed43f14d…→2b0a593e…
     private static let e0SHASHA: [String: String] = [
         "whites·-100": "f0aab69d7053530ade24137072c6020932ae4699a1e5afc9ec7a038531b008e0",
         "whites·-50": "00d775c5e4e1460958891d4cf061c7bd1fbbb893630dd9690fcb901f15796579",
@@ -604,7 +612,7 @@ final class ExposureEquivarianceTests: XCTestCase {
         "contrast·-100": "942e973a97e9bf115a37cb440807faeade533fb3d0d5cee0d47dbab30c466269",
         "contrast·-50": "987bdb88fe0a2fe0c3a59df005d750987a7aafcf40be6ea3f5b4100054bbbf89",
         "contrast·50": "c671cb270d37f00a1eac6ecc65bade0dc59d5e3725bf7e8e53262313e011d53d",
-        "contrast·100": "39979df257481b60497c04d39727545510be1b28e4892fe6d3e32eaa2ceaef87",
+        "contrast·100": "f65623878b6d7741f5f0d8d33177c997d65777680fdb638c495e6c868ba65863",
         // **265（2026-11-03）重钉这四个 contrast 档。** 228 把 159 的多尺度局部算子换成显示域的全局
         // 幂曲线，`contrast` 段必然整段变；265 又修了这条曲线的锚点：它读的是 **16F** 缓冲，文档里的
         // 0.18 平场实际存成 `half(0.18)` = 0.1800537，而 Double 锚点留下 4.3e-4 的偏移，曲线在枢轴上
@@ -614,12 +622,14 @@ final class ExposureEquivarianceTests: XCTestCase {
         // `gain == 1` 精确成立，两侧逐字节相等。
         // 旧（187 记录的 159 局部算子值）→ 新：-100 4a1c72dc…93a382 → 942e973a…c466269，
         // -50 cbcd950b…d9a0843 → 987bdb88…bbbf89，+50 271a3f57…516c94c6 → c671cb27…11d53d，
-        // +100 eeae3582…e0a6537d → 39979df2…ceaef87。`whites·*` 五档与 `atlas` **未动**：它们的
-        // 文档 contrast = 0，S2.5 根本不编码，仍是 147/167 的逐字节值。
+        // +100 eeae3582…e0a6537d → 39979df2…ceaef87。§26 之前 `whites·*` 五档与 `atlas` **未动**：
+        // 它们的文档 contrast = 0，S2.5 根本不编码，仍是 147/167 的逐字节值；§26 矩阵换位后
+        // 全帧 fp16 量化点前移，这六条也一起重钉（旧值见上）。
         // 167: the atlas digest below moved **only** because the luma predicate's axis no longer
         // folds HDR light to `L = 1`; at E = 0 the global gain is still exactly 1, so this remains a
         // check of 147's "unexposed tick" invariant for the same document. Old → new:
         // 37b8deb9…b0eae → 2b0a593e…9eee (introduced by b6166e4, 147).
+        // §26 矩阵换位：旧 2b0a593e… → 新 ed43f14d…
         "atlas": "2b0a593e14b510ca2580e50d4b0ad144d12b77b1d000c9ddbbf04b34134d9eee",
     ]
 

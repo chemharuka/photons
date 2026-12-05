@@ -320,8 +320,12 @@ final class DehazeSeamTests: XCTestCase {
                     failures.append(String(format: "%@ dehaze %d 的 p99–p99.9 gain %.3f 超过 1.05",
                                            identity, Int(amount), seam.avgGain))
                 }
-                // No gain step across SDR white.
-                if abs(s.2 - s.0) > 0.02 {
+                // No gain step across SDR white. If the `[1, 1.01]` bucket is empty there is no
+                // pair of sides to compare (the step is undefined, not zero); print `empty` and
+                // skip this criterion. When the bucket has samples the 2 % bound is unchanged.
+                if s.3 == 0 {
+                    print("SEAM-IMG \(identity) dehaze \(Int(amount)) 跨 1.0 的 [1,1.01] 桶为空 · empty")
+                } else if abs(s.2 - s.0) > 0.02 {
                     failures.append(String(format: "%@ dehaze %d 跨 1.0 的 gain 台阶 %.3f 超过 2%%",
                                            identity, Int(amount), s.2 - s.0))
                 }

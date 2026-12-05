@@ -407,9 +407,13 @@ final class CurveMatteTests: XCTestCase {
     // two boxes still hash the same picture. The structure being pinned did not change — content moved,
     // matte did not. Not goldens on disk; nothing needs re-recording elsewhere.
 
-    private static let neutralCanvasHash = "dba62bded02712527ae771932085f196f47fb857f2fcf942b82b9b1781c36943"   // was 0487f109… before 075
-    private static let neutralPillarboxHash = "3d444bea2aecffdf1674a4b6ebe2333298f9cefefaa0319ae7eca21ad8736102" // was eab59159… before 075
-    private static let neutralLetterboxHash = "abae91ed8984304e0c8173c8322e1c318f0837fb39e88692f2d09f3f538b9547" // was d39f90c6… before 075
+    // §26 矩阵换位：canvas 旧 dba62bde… → 新 3b058ae0…；pillarbox 旧 3d444bea… → 新 9ce4632d…；
+    // letterbox 旧 abae91ed… → 新 99c1434f…；curve content（两种画幅）旧 11578fbd… → 新 8e1278e1…
+    // §28 中性 texel 前移：canvas 旧 3b058ae0… → 新 0487f109…；pillarbox 旧 9ce4632d… → 新 eab59159…；
+    // letterbox 旧 99c1434f… → 新 d39f90c6…；curve content（两种画幅）旧 8e1278e1… → 新 11578fbd…
+    private static let neutralCanvasHash = "0487f109112b48233dce485d843610dd1dfae7884e307533bb7baa0bf18437bb"   // was dba62bde… before §26; 0487f109… before 075
+    private static let neutralPillarboxHash = "eab59159b31e72b4fc223fce364c44e67c025db96e09015c739780371d52795a" // was 3d444bea… before §26; eab59159… before 075
+    private static let neutralLetterboxHash = "d39f90c648b367c2042b882e84733a56a3db65d7f364e1e04d92b668efc1e3a5" // was abae91ed… before §26; d39f90c6… before 075
     private static let curveContentPillarboxHash = "11578fbde7911dea8aa6807241329531941c626284c1e06cd091c8c0111d8e68"
     private static let curveContentLetterboxHash = "11578fbde7911dea8aa6807241329531941c626284c1e06cd091c8c0111d8e68"
 }

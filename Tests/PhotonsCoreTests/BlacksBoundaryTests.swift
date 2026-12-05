@@ -157,14 +157,18 @@ final class BlacksBoundaryTests: XCTestCase {
     /// entry. The non-zero rows were re-recorded **for 346**: the slider number now feeds a different
     /// kernel value (5 → 8.33, 20 → 33.33), so their pixels necessarily moved; the entry point
     /// (knee, `|k| ≤ 50`) and the kernel arithmetic did not.
+    // §26 矩阵换位（sRGB→Rec2020 搬到解码之后）导致 fp16 量化点前移：
+    // 0: 51c352e8… → bbc2765f…；5: da14507b… → a38db636…；10: 639e8607… → 368d355f…；
+    // 15: 773f11fa… → f9367a49…；19.9: 38924948… → 8fca3e69…；19.99: 9aaaa426… → f3a9cf14…；
+    // 20: 413dcd35… → 9d859906…
     private static let pinnedDisplayHashes: [(blacks: Double, hash: String)] = [
-        (0, "51c352e8710d7db0dbc09d5a5f3e255b4dd46e96d0d31d22f7c371b13c11c2b8"),
-        (5, "da14507bc72ee235fc3ef3123c71ae4e8d29dd6cdc4eb00db44f99fa08c6cc94"),
-        (10, "639e8607bf2e3f7be0a41c84da855a2d267a934b3d4eaccd961a0fc1a38e9a26"),
-        (15, "773f11fae592b5c6b33e4db6377f5e345a88afca380907b23e8763e0ae734773"),
-        (19.9, "38924948508abbfe8d1c5c60681e096b521e64173a0f0a34f642018bbe396365"),
-        (19.99, "9aaaa42678a608546ffd0a2b73f079515ccf9ab24fadc63a48419d5b631f40ba"),
-        (20, "413dcd3548b1a219c16a45dc2337738160b106518c49af6f01b36986fb690b0e"),
+        (0, "bbc2765f173696940007de0c3eefeb6fbf77bf400ce98a53808045410a8d33e8"),
+        (5, "a38db6369a2031fd1101144da75d72490a6252ba56e047f514d754c802a021e0"),
+        (10, "368d355f889863f49ef6d406cd278b0a9f2a5df7e6263bb2ca161ff2c150db9b"),
+        (15, "f9367a4925af4a1f960d65645b7da6c02b4fedb78792470b1f0c728dcf23288d"),
+        (19.9, "8fca3e695f2a380204831ca90e3a6f894972b4e7f5a20fca0b82d5e3fc909ddb"),
+        (19.99, "f3a9cf1458b213ca9898bf50f1caafab55455e3b0912851f4f199b0d97e1cf53"),
+        (20, "9d85990610f5412a12f3ba659c2be4a8c54a480508396a625ac10eb011543b38"),
     ]
 
     func testTheDefaultPathIsUntouched() throws {

@@ -297,12 +297,18 @@ final class DehazeExposureTests: XCTestCase {
     /// still the pre-2026-10-31 bytes to the digit: the haze-adding branch does not read the recovery,
     /// which is the evidence that this change reached the participation and nothing else. `dehaze = 0`
     /// remains a frame with no stage at all (`testNeutralHasNoDehazeStageAndIsPixelIdentical`).
+    // §26 矩阵换位：foggy·-100 9fe53cdc…→e79a1315…，·-60 90fe67a2…→8a0498e3…，·20 0c18d854…→9a30af9e…，
+    // ·60 605b361a…→5fd36f21…，·100 896219f9…→f7db59df…；chroma·-100 d214aa71…→207d6979…，
+    // ·-60 6015c989…→b1fe5818…，·20 3f149ef1…→79806462…，·60 45c4f04a…→ba005fce…，·100 d43a1e83…→ebb122db…
+    // §28 中性 texel 前移：foggy·-100 e79a1315…→d8024575…，·-60 8a0498e3…→7b2525ae…，·20 9a30af9e…→b4262e6f…，
+    // ·60 5fd36f21…→1644dcfe…，·100 f7db59df…→9c69e12f…；chroma·-100 207d6979…→d214aa71…，
+    // ·-60 b1fe5818…→6015c989…，·20 79806462…→3f149ef1…，·60 ba005fce…→45c4f04a…，·100 ebb122db…→d43a1e83…
     private static let e0SHA: [String: String] = [
-        "foggy·-100": "9fe53cdc43f873c012e920e18a1fcdba7c481c70aee0acafa9db5a4d09ca6abd",
-        "foggy·-60": "90fe67a2b12a33a39440134ff42f8ed40320a744e6241d4934585fdabaa5965b",
-        "foggy·20": "0c18d8544d4e3682b5075847abc4afa9eaa9504d2eb6f1a52702151e8576c08b",
-        "foggy·60": "605b361ae8b351d65ab85bce631462fee15b42c8583908cd2472901f90d6acc2",
-        "foggy·100": "896219f9014ddd64c79d34143a2d5febf0028913b30a37d5c6452ef66262293b",
+        "foggy·-100": "d8024575ebc5056eeaf1f0bff54e8a789166fc32a25d5f23f8e6dd8b1e962782",
+        "foggy·-60": "7b2525ae2ca96242c58bc33e0218164781a388f00fe3c8468659e59b807a0bcd",
+        "foggy·20": "b4262e6f14bb23fb01fbbca988134fb40fe073ee187668794cd670c3b4e3389c",
+        "foggy·60": "1644dcfe8b282e148250aa7a4291a5fb4c5d3e346488272059a4c72ab404945d",
+        "foggy·100": "9c69e12fd0ad998d0233c3b83a3221e864f394baa7904e766fcc9965bd6f6042",
         "chroma·-100": "d214aa71558eeffbffaacbdcf11f3a0da44bb08fdd96b234796458c23d559272",
         "chroma·-60": "6015c989af2f6f905e0dd3db3068e770b0ef0de5a3fc78e8b2a302632da071c4",
         "chroma·20": "3f149ef1abf257f960f21017aed6398e37ab31cff8485133d4cfa4d0439c43e3",

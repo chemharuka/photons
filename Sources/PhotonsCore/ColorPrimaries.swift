@@ -323,7 +323,19 @@ public enum ColorPrimaries: String, Sendable, Hashable, CaseIterable, Codable {
     /// 两个矩阵相乘，**不手写结果** —— 手写的那张表（075 §2.0 的三张）是核对用的，
     /// 不是实现。`source == target` 时在双精度下得到单位阵（残差 ≤ 1e-16，不是位相等）。
     public static func conversion(from source: ColorPrimaries, to target: ColorPrimaries) -> Matrix3 {
-        target.fromXYZ * source.toXYZ
+        let m = target.fromXYZ * source.toXYZ
+        // 566-A §28 — fold each row's residual into its largest-magnitude element so the row sums to
+        // 1 exactly, rather than to 1 ± ~2e-16. `M · (v, v, v)` is then `v × 1` row by row: the
+        // matrix-construction half of the white-point invariant. (The GPU evaluates the row as three
+        // rounded float32 products, so the source pass also writes an exactly neutral texel through
+        // unchanged — see `s1_4_black_offset.metal`.)
+        var rows = m.rows
+        for r in 0..<3 {
+            let residual = rows[r][0] + rows[r][1] + rows[r][2] - 1
+            let largest = (0..<3).max { abs(rows[r][$0]) < abs(rows[r][$1]) }!
+            rows[r][largest] -= residual
+        }
+        return Matrix3(rows: rows)
     }
 
     // MARK: luminance
