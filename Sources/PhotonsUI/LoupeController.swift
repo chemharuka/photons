@@ -5962,10 +5962,17 @@ public final class LoupeController: NSViewController, HeadroomSource {
         // difference is the pan centre. It is the picture one tick behind, not another zoom level's
         // crop; it is presented and counted in `stalePanPresents`. `staleCameraDrops` keeps its 583
         // meaning (another scale/mode/document), so its observation surface is unchanged.
+        //
+        // 592b — the count belongs here, *before* the gate: a pan frame comes in marked
+        // `allowStaleCamera == true`, so the gate below is skipped entirely. Counting inside it made
+        // `stalePanPresents` stay at 0 on the shipped path.
+        if allowStaleCamera, state != currentCamera, state.sameScale(as: currentCamera) {
+            stalePanPresents += 1
+        }
         if !allowStaleCamera, !forceStaleCanvasPresent, state != currentCamera {
-            if Self.allowStalePanFrames, state.sameScale(as: currentCamera) {
-                stalePanPresents += 1
-            } else {
+            if !(Self.allowStalePanFrames && state.sameScale(as: currentCamera)) {
+                // Same-scale late frames are presented by the 592 allowance; their count is taken
+                // above, where the marked (`allowStaleCamera`) pan frames are counted.
                 staleCameraDrops += 1
                 if let storeAttempt, storeAttempt.reason == nil {
                     recordCanvasCacheStoreSkip(.staleCamera, storeAttempt)

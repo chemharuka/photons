@@ -147,6 +147,9 @@ final class PanStaleCamera592Tests: XCTestCase {
         XCTAssertGreaterThanOrEqual(stalePans.count, 3,
                                     "592: no pan frame was presented one tick late "
                                     + "(\(stalePans.count) of \(records.count))")
+        XCTAssertGreaterThanOrEqual(controller.stalePanPresents, 3,
+                                    "592b: the presented-late-pan counter did not move "
+                                    + "(\(controller.stalePanPresents) of \(records.count))")
 
         for record in records where !record.staleCameraAllowed {
             XCTAssertEqual(record.camera, record.liveCamera,
