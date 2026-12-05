@@ -678,6 +678,28 @@ public final class CatalogSession {
         return []
     }
 
+    /// The photos an export acts on — the **one** rule the top bar, the File menu and the sheet
+    /// share (602).
+    ///
+    /// The selection wins, in library order (the same order `metadataTargetIDs` uses). When it is
+    /// empty the single-photo loupe still has a photo on screen, so its anchor is exportable. The
+    /// grid deliberately does **not** fall back to the anchor: deselecting there means "nothing",
+    /// and exporting the last-clicked row behind the user's back would be a surprise.
+    public var exportTargetIDs: [String] {
+        let ids = selectedAssets.map(\.id)
+        if !ids.isEmpty { return ids }
+        guard Self.exportsTheAnchorWithNoSelection,
+              mode == .loupe,
+              let anchorID,
+              assets.contains(where: { $0.id == anchorID }) else { return [] }
+        return [anchorID]
+    }
+
+    /// **602 reverse gate — never false in the app.** With it off the loupe's empty selection
+    /// exports nothing (the pre-602 rule), so the acceptance can show the anchor fallback is
+    /// load-bearing. Read only by `exportTargetIDs`.
+    nonisolated(unsafe) static var exportsTheAnchorWithNoSelection = true
+
     public var canUndo: Bool { history.canUndo }
     public var canRedo: Bool { history.canRedo }
     /// Label of the action ⌘Z would take back — what the menu item should read.

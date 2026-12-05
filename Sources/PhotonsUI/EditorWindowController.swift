@@ -106,9 +106,10 @@ public final class EditorWindowController: NSWindowController, NSMenuItemValidat
     /// `--ui-smoke` can assert on the same object the 导出… menu item created).
     public private(set) var exportSheet: ExportSheetController?
 
-    /// File ▸ 导出… — disabled with an empty selection, because an export of nothing writes nothing.
+    /// File ▸ 导出… — disabled when there is no export target, because an export of nothing writes
+    /// nothing. 602: an empty selection in the loupe still exports the photo on screen.
     public func showExportSheet() {
-        guard let window, !session.selection.isEmpty else { return }
+        guard let window, !session.exportTargetIDs.isEmpty else { return }
         if let existing = exportSheet, existing.isPresented { return }
         let controller = ExportSheetController(session: session)
         exportSheet = controller

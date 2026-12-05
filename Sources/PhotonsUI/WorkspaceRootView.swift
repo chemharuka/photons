@@ -715,7 +715,7 @@ public final class WorkspaceRootView: NSView {
     /// 435 — 导入/导出两条命令的**唯一判据**。菜单的 `validateMenuItem` 与顶栏按钮都读这里，
     /// 所以「文件 ▸ 导入照片…」灰掉时顶栏的导入也一定灰，反之亦然。
     public var canImport: Bool { session.isOpen && !isImporting }
-    public var canExport: Bool { !session.selection.isEmpty }
+    public var canExport: Bool { !session.exportTargetIDs.isEmpty }
 
     /// 466/467 —— 偏好走 `AppPreferences`：测试与烟测不再写进用户的域。
     private let defaults = AppPreferences.store
