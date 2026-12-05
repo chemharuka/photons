@@ -1169,6 +1169,10 @@ public final class LoupeController: NSViewController, HeadroomSource {
     /// The photo the stand-in belongs to, and the request that may still be fetching one.
     var firstFramePlaceholderPhoto: String?
     var firstFramePlaceholderToken: ThumbnailRequest?
+    /// 591 — the **document** key the installed stand-in was read from. "Same photo, same key, still
+    /// on screen" is the idempotence `installStandInForCurrentDocument` asks; a commit moves the key
+    /// and the same photo's stand-in must be replaced, not reused.
+    var firstFramePlaceholderDocumentDigest: String?
     /// 283 — the thumbnail's own pixel size, kept so a canvas resize can re-derive the same fallback
     /// rectangle when the projection is still unavailable (`framing() == nil`).
     var firstFramePlaceholderPixelSize: ImageSize?
@@ -1497,6 +1501,11 @@ public final class LoupeController: NSViewController, HeadroomSource {
                 // a history jump), moves what the whole picture is of. One call, coalesced by the
                 // 0.25 s window, so a drag costs nothing and a commit costs one render.
                 self.noteLowResFullFrameStale()
+                // 591 — the same doors need the new document's **1920 stand-in** on the canvas, not
+                // only a new whole-picture render (which is a development away). The observer window
+                // is shared with the workspace's own warm, and the provider joins the two requests,
+                // so a slider drag still costs one settled ask.
+                self.scheduleStandInInstallAfterEdit()
             } else {
                 // Leaving the loupe (or switching photo) is a cancellation: a development already
                 // running belongs to a picture nobody is looking at, and finishing the next one would
@@ -3965,6 +3974,13 @@ public final class LoupeController: NSViewController, HeadroomSource {
     /// for the whole development (the pre-344 behaviour), which is what 验收 ④ must catch.
     nonisolated(unsafe) static var armsColdStartUpgrade = true
 
+    /// **591 reverse gate — never false in the app.** With it off, `installFirstFramePlaceholder`
+    /// keeps the pre-591 veto ("this photo already owns the canvas" without asking **which
+    /// document**), so a stand-in is never installed over the frame a transform commit just
+    /// superseded — the reported 「应用引导线后 1920 不生效，缩放没有过渡」. The test turns it off to
+    /// prove its install assertion can go red, then restores it.
+    nonisolated(unsafe) static var installsStandInAfterCommit = true
+
     /// **533 reverse gate — never true in the app.** The pre-fix idempotent guard treated a photo
     /// switch as "the same photo" (it was written for a re-arm, not for a switch), so the stand-in
     /// was never even looked for and the canvas stayed the background colour for the whole
@@ -4002,21 +4018,126 @@ public final class LoupeController: NSViewController, HeadroomSource {
 
     // MARK: - 311: warm the stand-in for the document that is open now
 
-    /// Ask the shared provider for the anchor photo's HD thumbnail under its **current** document.
+    /// Ask the shared provider for the anchor photo's HD thumbnail under its **current** document,
+    /// and put it on the canvas as the stand-in when it lands.
     ///
     /// The stand-in `armFirstFramePlaceholder` installs is cache-only on purpose (generating one
     /// there would put a decode in front of the frame the user is waiting for). After a transform
     /// commit the key moves and that cache is empty, so the loupe showed the matte until some other
     /// surface re-rendered the photo. This is the "render it now" call — asynchronous, summary-only
-    /// (no decode, no memory entry), deduped and cancellable inside the provider. Nothing here
-    /// touches `firstFramePlaceholder`'s synchronous path.
+    /// (no decode, no memory entry), deduped and cancellable inside the provider.
+    ///
+    /// **591** — this is also the one commit door. Every caller (the crop finish, the workspace's
+    /// edit observer) reaches `installStandInForCurrentDocument`, so "a commit wakes the warm" and
+    /// "the canvas gets the new document's 1920 picture" cannot drift into two trigger chains. While
+    /// 裁切 mode is open the file is warmed but not installed: the canvas there is the full-frame
+    /// draft, not the committed crop (the exit door installs it).
     func warmAnchorHDPreview() {
-        guard let session, let asset = session.anchorAsset,
+        installStandInForCurrentDocument()
+    }
+
+    /// The settled-edit window for the 591 install gate. The workspace already coalesces its own HD
+    /// warm behind one 0.25 s window; this is the same window for the loupe's own observer, so a
+    /// slider drag asks for the stand-in once (the last document) instead of once per tick.
+    private var standInInstallGeneration = 0
+
+    private func scheduleStandInInstallAfterEdit() {
+        standInInstallGeneration &+= 1
+        let generation = standInInstallGeneration
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.25) { [weak self] in
+            guard let self, self.standInInstallGeneration == generation,
+                  self.session?.mode == .loupe else { return }
+            self.installStandInForCurrentDocument()
+        }
+    }
+
+    /// 591 — **the missing gate**: after a document write, the canvas may still be carrying the
+    /// *previous* document's real frame. Its pixels are honest (that is what 583's texture bridge
+    /// refuses to animate), but there is nothing for the stand-in bridge to carry either, so a stop
+    /// change is a hard cut. Read the **exact key** of `session.edit` and install it over whatever is
+    /// on the canvas; when the file is not on disk yet, attach "install it when it lands".
+    ///
+    /// Idempotence is keyed by `(photo, document digest)` and the photo bookkeeping is the stand-in's
+    /// existing one (`firstFramePlaceholderPhoto`): a switch, or a real frame presenting, invalidates
+    /// a callback exactly as it invalidates the cold-start arm.
+    func installStandInForCurrentDocument() {
+        guard frameSource == nil, let session, session.mode == .loupe,
+              let asset = session.anchorAsset, !asset.isMissing,
               let cache = session.thumbnailCache else { return }
-        ThumbnailProvider.shared(for: cache)
-            .warmHDPreview(for: asset,
-                           fileURL: session.fileURL(for: asset),
-                           document: session.edit)
+        let document = session.edit
+        let provider = ThumbnailProvider.shared(for: cache)
+        let key = ThumbnailProvider.hdJPEGKey(for: asset, document: document)
+        // 088 — while 裁切 mode owns the canvas the picture is the **full-frame draft**, and the
+        // stand-in's key is the committed document (its crop). Installing it now would slide a
+        // differently-cropped picture under the frame. Keep the 311 warm; `finishCropTool` installs.
+        if cropTool.isActive {
+            provider.warmHDPreview(for: asset, fileURL: session.fileURL(for: asset),
+                                   document: document)
+            return
+        }
+        let photo = ladderIdentity(asset)
+        if firstFramePlaceholderPhoto == photo,
+           firstFramePlaceholderDocumentDigest == key.digest,
+           canvasView.isShowingFirstFramePlaceholder {
+            return
+        }
+        let docDigest = CanvasFrameCache.pixelEditDigest(document)
+        let started = CACurrentMediaTime()
+        if let image = exactStandInImage(key: key, cache: cache) {
+            installCurrentDocumentStandIn(image, photo: photo, keyDigest: key.digest,
+                                          startedAt: started)
+            return
+        }
+        // The photo's stand-in is now owed for **this** document: the existing photo bookkeeping is
+        // what makes a switch (or a real present) invalidate this callback.
+        let hadStandInForAnotherDocument = firstFramePlaceholderPhoto == photo
+        firstFramePlaceholderToken?.cancel()
+        firstFramePlaceholderToken = nil
+        firstFramePlaceholderPhoto = photo
+        if !hadStandInForAnotherDocument { firstFramePlaceholderDocumentDigest = nil }
+        let requested = provider.warmHDPreview(for: asset,
+                                               fileURL: session.fileURL(for: asset),
+                                               document: document) { [weak self] in
+            guard let self else { return }
+            // Both halves of "this is still the request the commit made": whose photo, which document.
+            guard self.firstFramePlaceholderPhoto == photo,
+                  let session = self.session, session.mode == .loupe,
+                  let current = session.anchorAsset,
+                  self.ladderIdentity(current) == photo,
+                  CanvasFrameCache.pixelEditDigest(session.edit) == docDigest,
+                  let cache = session.thumbnailCache,
+                  let image = self.exactStandInImage(key: key, cache: cache) else { return }
+            self.installCurrentDocumentStandIn(image, photo: photo, keyDigest: key.digest,
+                                               startedAt: started)
+        }
+        // The provider may dedupe a warm that was already running (the workspace's observer woke it
+        // first). Its callbacks now join that request; this second read only covers the race where
+        // the file landed between the read above and the ask.
+        if !requested, let image = exactStandInImage(key: key, cache: cache) {
+            installCurrentDocumentStandIn(image, photo: photo, keyDigest: key.digest,
+                                          startedAt: started)
+        }
+    }
+
+    /// The exact-key read `installStandInForCurrentDocument` promises: **no fallback rung**. A 1024
+    /// preview under the same photo belongs to the cold-start path, not to "the committed document's
+    /// 1920 picture" this gate is about.
+    private func exactStandInImage(key: ThumbKey, cache: ThumbnailCache) -> CGImage? {
+        guard cache.exists(key), let data = cache.data(for: key) else { return nil }
+        return ThumbnailProvider.decodeHDForPlaceholder(data)
+    }
+
+    private func installCurrentDocumentStandIn(_ image: CGImage, photo: String, keyDigest: String,
+                                               startedAt: CFTimeInterval) {
+        guard firstFramePlaceholderPhoto == photo else {
+            standinRefusedForOtherPhoto += 1
+            return
+        }
+        if firstFramePlaceholderDocumentDigest == keyDigest,
+           canvasView.isShowingFirstFramePlaceholder {
+            return
+        }
+        installFirstFramePlaceholder(image, photo: photo, startedAt: startedAt)
     }
 
     /// 533 — **whose** frame the layer is carrying, for the arming decision.
@@ -4032,6 +4153,16 @@ public final class LoupeController: NSViewController, HeadroomSource {
             return presentedPhoto != nil || !canvasHasNoFramePixels
         }
         return presentedPhoto == identity
+    }
+
+    /// 591 — the frame on the canvas and the document the session holds now render the same pixels.
+    /// The comparison is the same digest 583's texture bridge uses, so the two doors agree on
+    /// "different document" and a crop/straighten change inside one document still counts as the
+    /// same picture.
+    private func frameOnCanvasIsCurrentDocument() -> Bool {
+        guard let frame = lastFrame, let document = session?.edit else { return false }
+        return CanvasFrameCache.pixelEditDigest(frame.edit)
+            == CanvasFrameCache.pixelEditDigest(document)
     }
 
     /// `true` when the layer has no picture of its own — only the matte, or a stand-in. Both
@@ -4113,12 +4244,26 @@ public final class LoupeController: NSViewController, HeadroomSource {
         // claimed the photo but left the canvas empty (a refused drawable, a present that drew
         // nothing) must not be allowed to keep the stand-in down: with no real pixels to look at,
         // the stand-in is the only picture there is.
+        //
+        // 591 — **whose document** is that frame? After a transform commit the same photo's frame is
+        // still the *previous* document's pixels: 583's texture bridge correctly refuses to animate
+        // them, and the stand-in that would carry the transition must be allowed to cover them.
+        // Only a frame of the document on screen now still vetoes (the pre-591 answer for every
+        // same-photo frame is the reverse gate).
         if presentedPhoto == photo, !canvasHasNoFramePixels {
-            standinRefusedAfterPresented += 1
-            return
+            if !Self.installsStandInAfterCommit || frameOnCanvasIsCurrentDocument() {
+                standinRefusedAfterPresented += 1
+                return
+            }
         }
         standinInstalls += 1
         firstFramePlaceholderToken = nil
+        // 591 — remember the **document** this bitmap is of, so "same photo, same key, still up" is
+        // the idempotence the commit gate asks (a commit moves the key and must replace it).
+        if let session, let asset = session.anchorAsset {
+            firstFramePlaceholderDocumentDigest =
+                ThumbnailProvider.hdJPEGKey(for: asset, document: session.edit).digest
+        }
         stopStandInBridge()      // 新位图接管，旧的那段过渡作废
         // 284 — a legacy preview (and the empty-cache path's generated JPEG) is 8-bit sRGB. Redraw
         // it into Display P3 so every stand-in bitmap is in the same space as the HD cache; the
@@ -4144,6 +4289,10 @@ public final class LoupeController: NSViewController, HeadroomSource {
     /// 2026-11-27 — `true` 期间画布上是一张随镜头走的 1920 stand-in，没有帧纹理可给 `LoupeZoomBridge`。
     private var standInBridge: (start: CFTimeInterval, from: CGRect, to: CGRect, duration: CFTimeInterval)?
     private var standInBridgeTicker: Timer?
+    /// 591 — stand-in bridges that actually took over a stop change. The texture bridge's own
+    /// `zoomBridgeArmedCount` must **not** move for the same change (583 refuses the stale frame);
+    /// this counter is what the acceptance reads to say the过渡 came from the 1920 picture.
+    public private(set) var standInBridgeArmedCount = 0
 
     /// Animate the stand-in from `old` to `new` over the stop bridge's own 180 ms.
     ///
@@ -4156,6 +4305,7 @@ public final class LoupeController: NSViewController, HeadroomSource {
         let to = firstFramePlaceholderContentRect(imageSize: firstFramePlaceholderPixelSize, state: new)
         guard from != to else { return false }
         stopStandInBridge()
+        standInBridgeArmedCount += 1
         standInBridge = (CACurrentMediaTime(), from, to, LoupeZoomBridge.defaultDuration)
         let timer = Timer(timeInterval: Self.zoomBridgeInterval, repeats: true) { [weak self] _ in
             self?.tickStandInBridge()
