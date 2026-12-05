@@ -419,14 +419,17 @@ public enum MissingFilesActions {
         return session.deleteAssets(ids)
     }
 
+    /// 593 test seam — **nil in the app**, so a caller that passes `confirm: nil` reaches the real
+    /// panel. The tests set it to prove 「移出并删除」 asks before it touches anything.
+    nonisolated(unsafe) static var confirmOverride: ((Int, Int) -> Bool)?
+
     /// Confirm once, then recycle every original that is still on disk and remove every row that was
     /// not left behind by a failed recycle. Cancelling changes nothing.
     ///
     /// Returns nil when the user cancelled (the caller must not show an alert for that).
     ///
-    /// 593 test seam — nil in the app, so `confirm:` stays nil and the real panel asks.
-    nonisolated(unsafe) static var confirmOverride: ((Int, Int) -> Bool)?
-
+    /// `confirm` stays nil on every shipped path: the confirmation is `MissingFilesPanels`'s, and
+    /// 「移出并删除」 never skips it (a selection with no files on disk is still asked once).
     @discardableResult
     public static func removeAndDelete(_ ids: [String], session: CatalogSession, window: NSWindow?,
                                        confirm: ((Int, Int) -> Bool)? = nil,
