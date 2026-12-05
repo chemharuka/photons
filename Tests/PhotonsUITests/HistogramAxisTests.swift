@@ -171,7 +171,7 @@ final class HistogramAxisTests: XCTestCase {
                                        clippedHDR: 0, clippedScreen: 0, clippedBlack: 0)
         let axis = HistogramAxis(plot: plot)
         let points = HistogramCardFormat.points(channel, binCount: 256, axis: axis,
-                                                peak: HistogramCardFormat.scalePeak(channel))
+                                                totalSamples: channel.total)
         XCTAssertEqual(points.count, 256 + 256 + 2)
         // points[0] is the baseline corner, so bin 255 is index 256 and tail bin 0 is index 257.
         XCTAssertLessThan(points[256].x, axis.sdrMaxX, "the last code bin stays left of white")
@@ -232,9 +232,9 @@ final class HistogramAxisTests: XCTestCase {
         // …and where the card draws them. Four widths, because the split must hold at all of them.
         for cardWidth in shippedWidths {
             let axis = HistogramAxis(plot: NSRect(x: 0, y: 0, width: cardWidth, height: 58))
-            let peak = HistogramCardFormat.scalePeak(histogram.red)
             let points = HistogramCardFormat.points(histogram.red, binCount: 256,
-                                                    axis: axis, peak: peak)
+                                                    axis: axis,
+                                                    totalSamples: histogram.totalSamples)
             let baseline = axis.plot.maxY
             // Every drawn column with ink (a point above the baseline), sorted left to right.
             let inked = points.filter { $0.y < baseline - 1e-9 }
