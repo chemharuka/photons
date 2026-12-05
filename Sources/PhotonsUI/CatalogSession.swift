@@ -48,6 +48,25 @@ public enum DenoiseEngine: String, Sendable, CaseIterable {
     }
 }
 
+/// 601 — the one word the main actor and the worker share. The panel's 取消 writes it; the long
+/// loops read it through an `@Sendable` closure. It is a plain locked flag, not a `Task`, because
+/// the executors are synchronous and may run on the `photons.denoise` queue.
+final class DenoiseCancelToken: @unchecked Sendable {
+    private let lock = NSLock()
+    private var cancelled = false
+
+    func cancel() {
+        lock.lock()
+        cancelled = true
+        lock.unlock()
+    }
+
+    var isCancelled: Bool {
+        lock.lock(); defer { lock.unlock() }
+        return cancelled
+    }
+}
+
 /// 两条 notice 的**共同部分**与**各自部分**。
 ///
 /// 「缺 ansel 工具」与「缺 NLMF 模型」必须是两句不同的话：前者是子进程那条路的问题，
@@ -115,14 +134,20 @@ struct DenoiseOutcome: Sendable {
 /// 「调用哪一次 denoise」的那一层。存在的理由：让 `CatalogSession` 的产物/堆叠路径**只有一份**，
 /// 同时给测试一个不跑 90 s Core ML 推理的注入点。
 protocol DenoiseExecuting: Sendable {
-    func denoise(source: URL, progress: @escaping @Sendable (String) -> Void) throws -> DenoiseOutcome
+    func denoise(source: URL,
+                 progress: @escaping @Sendable (String) -> Void,
+                 isCancelled: @escaping @Sendable () -> Bool) throws -> DenoiseOutcome
 }
 
 struct AnselDenoiseExecutor: DenoiseExecuting {
     let job: AnselDenoiseJob
 
-    func denoise(source: URL, progress: @escaping @Sendable (String) -> Void) throws -> DenoiseOutcome {
-        let outcome = try job.run(source: source, progress: progress)
+    func denoise(source: URL,
+                 progress: @escaping @Sendable (String) -> Void,
+                 isCancelled: @escaping @Sendable () -> Bool) throws -> DenoiseOutcome {
+        if isCancelled() { throw DenoiseCancelledError() }
+        let outcome = try job.run(source: source, progress: progress, isCancelled: isCancelled)
+        if isCancelled() { throw DenoiseCancelledError() }
         return DenoiseOutcome(output: outcome.output, width: outcome.width, height: outcome.height,
                               cfa: outcome.cfa, tiles: outcome.tiles, seconds: outcome.seconds,
                               byteCount: outcome.byteCount)
@@ -149,30 +174,50 @@ struct NLMFDenoiseExecutor: DenoiseExecuting {
 
     typealias Body = @Sendable (URL, URL, @escaping @Sendable (String) -> Void) throws -> Report
 
+    /// 601 — the slow-job seam. It is separate from `body` so the existing tests (and the 90 s
+    /// inference) keep their two-argument closure; this one also receives the cancellation check,
+    /// which lets a test drive one tile at a time and stop in the middle.
+    typealias CancellableBody = @Sendable (URL, URL,
+                                           @escaping @Sendable (String) -> Void,
+                                           @escaping @Sendable () -> Bool) throws -> Report
+
     let job: NLMFDenoiseJob
     var body: Body?
+    var cancellableBody: CancellableBody?
 
-    init(job: NLMFDenoiseJob, body: Body? = nil) {
+    init(job: NLMFDenoiseJob,
+         body: Body? = nil,
+         cancellableBody: CancellableBody? = nil) {
         self.job = job
         self.body = body
+        self.cancellableBody = cancellableBody
     }
 
-    func denoise(source: URL, progress: @escaping @Sendable (String) -> Void) throws -> DenoiseOutcome {
+    func denoise(source: URL,
+                 progress: @escaping @Sendable (String) -> Void,
+                 isCancelled: @escaping @Sendable () -> Bool) throws -> DenoiseOutcome {
         let fm = FileManager.default
         let finalURL = AnselDenoiseJob.outputURL(for: source, fileManager: fm)
         let temp = finalURL.deletingLastPathComponent()
             .appendingPathComponent(".nlmf-\(UUID().uuidString).dng")
         defer { try? fm.removeItem(at: temp) }
 
+        if isCancelled() { throw DenoiseCancelledError() }
         let report: Report
-        if let body {
+        if let cancellableBody {
+            report = try cancellableBody(source, temp, progress, isCancelled)
+        } else if let body {
             report = try body(source, temp, progress)
         } else {
-            let real = try job.denoise(input: source, output: temp, progress: progress)
+            let real = try job.denoise(input: source, output: temp, progress: progress,
+                                       isCancelled: isCancelled)
             report = Report(width: real.width, height: real.height, cfa: real.cfa,
                             tiles: real.tiles, seconds: real.seconds,
                             byteCount: real.outputBytes)
         }
+        // 601 — the product is the rename below, so a cancellation observed before it means
+        // "nothing on disk": the temp is removed by the defer and no final URL is created.
+        if isCancelled() { throw DenoiseCancelledError() }
         do {
             try? fm.removeItem(at: finalURL)
             try fm.moveItem(at: temp, to: finalURL)
@@ -192,17 +237,22 @@ struct DenoiseRunner: Sendable {
     var nonlocal: NLMFDenoiseJob
     /// 只给测试：替换进程内那条路的**推理**，命名与临时名/改名仍是生产代码。
     var nonlocalBody: NLMFDenoiseExecutor.Body?
+    /// 601 — the slow, cancellable inference seam (see `NLMFDenoiseExecutor.CancellableBody`).
+    var nonlocalCancellableBody: NLMFDenoiseExecutor.CancellableBody?
     /// 只给测试（512）：替换「继承库属性」那一步，默认走 `catalog.copyLibraryMetadata`。
     var metadataInheritBody: (@Sendable (Catalog, _ from: String, _ to: String) throws -> Int)?
 
     func execute(source: URL,
-                 progress: @escaping @Sendable (String) -> Void) throws -> DenoiseOutcome {
+                 progress: @escaping @Sendable (String) -> Void,
+                 isCancelled: @escaping @Sendable () -> Bool) throws -> DenoiseOutcome {
         switch engine {
         case .ansel:
-            return try AnselDenoiseExecutor(job: ansel).denoise(source: source, progress: progress)
+            return try AnselDenoiseExecutor(job: ansel)
+                .denoise(source: source, progress: progress, isCancelled: isCancelled)
         case .nonlocal:
-            return try NLMFDenoiseExecutor(job: nonlocal, body: nonlocalBody)
-                .denoise(source: source, progress: progress)
+            return try NLMFDenoiseExecutor(job: nonlocal, body: nonlocalBody,
+                                           cancellableBody: nonlocalCancellableBody)
+                .denoise(source: source, progress: progress, isCancelled: isCancelled)
         }
     }
 }
@@ -308,6 +358,11 @@ public final class CatalogSession {
     /// view-private store could never be written by them. The workspace only reads this instance;
     /// the HUDs still read their own `last…Progress` fields (P2b is the phase that changes them).
     public let backgroundTasks = BackgroundTaskStore()
+
+    /// 601 reverse gate — `false` restores the pre-601 P4 contract (the item already running is
+    /// allowed to finish; only queued items are dropped). Kept as a switch so the acceptance can
+    /// prove the new behaviour is what makes the running-denoise test pass, not the other changes.
+    nonisolated(unsafe) static var cancelsTheRunningDenoise = true
 
     // MARK: library
 
@@ -1902,6 +1957,13 @@ public final class CatalogSession {
     /// internal：它是模块内的接缝，不进公开 API。
     var nlmfDenoiseBody: NLMFDenoiseExecutor.Body?
 
+    /// 601 — the slow, cancellable inference seam used by the running-cancel acceptance.
+    var nlmfDenoiseCancellableBody: NLMFDenoiseExecutor.CancellableBody?
+
+    /// 601 — the token of the denoise currently executing (single or batch head). `nil` when idle.
+    /// Queued requests keep the old "drop me from the queue" handle; this one is only for a run.
+    private var runningDenoiseCancel: DenoiseCancelToken?
+
     /// 512 — 继承库属性那一步的替身，`nil` = 真调 `catalog.copyLibraryMetadata`。与
     /// `nlmfDenoiseBody` 同一个用途：测试要能**注入一次必然失败的复制**，否则
     /// 「元数据失败不许拖垮降噪」这条只能靠读代码证明。internal：模块内的接缝，不进公开 API。
@@ -2103,9 +2165,12 @@ public final class CatalogSession {
                                 ansel: AnselDenoiseJob(location: denoiseLocation),
                                 nonlocal: nlmfDenoiseJob,
                                 nonlocalBody: nlmfDenoiseBody,
+                                nonlocalCancellableBody: nlmfDenoiseCancellableBody,
                                 metadataInheritBody: denoiseMetadataInheritBody)
         let queue = denoiseQueue
         let participantID = item.assetID
+        let cancel = DenoiseCancelToken()
+        runningDenoiseCancel = cancel
         isDenoiseRunning = true
         denoiseAssetID = participantID
         lastDenoiseEngine = engine
@@ -2114,16 +2179,23 @@ public final class CatalogSession {
         // `.queued` to `.running` and pins the photo it is working on.
         backgroundTasks.advance(id: taskID, completed: 0,
                                 currentAssetID: participantID, currentThumbKey: item.thumbKey)
+        // 601 — a single run is cancelable too. Before this, `forgetCancel` dropped the queued
+        // handle and nothing replaced it, so the panel's 取消 did nothing once the photo started.
+        backgroundTasks.registerCancel(id: taskID) { [weak self] in
+            self?.cancelRunningDenoise(taskID: taskID, token: cancel)
+        }
         let report: @Sendable (String) -> Void = { [weak self] text in
             Task { @MainActor in
                 self?.lastDenoiseProgress = text
                 self?.backgroundTasks.advance(id: taskID, currentAssetID: participantID)
             }
         }
+        let isCancelled: @Sendable () -> Bool = { cancel.isCancelled }
         queue.async { [weak self] in
             let run = Self.runDenoise(job: job, importService: importService, catalog: catalog,
                                       source: item.source, participantID: participantID,
-                                      rootID: item.rootID, progress: report)
+                                      rootID: item.rootID, progress: report,
+                                      isCancelled: isCancelled)
             Task { @MainActor in self?.finishDenoise(run, taskID: taskID) }
         }
     }
@@ -2139,6 +2211,7 @@ public final class CatalogSession {
                                 ansel: AnselDenoiseJob(location: denoiseLocation),
                                 nonlocal: nlmfDenoiseJob,
                                 nonlocalBody: nlmfDenoiseBody,
+                                nonlocalCancellableBody: nlmfDenoiseCancellableBody,
                                 // 512 (main) — the batch's items each inherit their own library
                                 // metadata; the body is the same one the single path passes, so a
                                 // batch product and a single product cannot diverge.
@@ -2146,15 +2219,43 @@ public final class CatalogSession {
         backgroundTasks.advance(id: taskID, completed: 0,
                                 currentAssetID: items[0].assetID,
                                 currentThumbKey: items[0].thumbKey)
+        let cancel = DenoiseCancelToken()
+        runningDenoiseCancel = cancel
         backgroundTasks.registerCancel(id: taskID) { [weak self] in
-            // Only a flag: the item already running is allowed to finish (§3 P4). 510 — the
-            // requests **queued behind it** still run, so this is not a queue cancel.
-            self?.denoiseBatch?.cancelled = true
+            // 601 — this **covers the item already running** (it overturns §3 P4): the token is
+            // checked inside the engine, so the current item stops instead of finishing. The
+            // requests queued behind this batch are still untouched (510); `finishDenoiseBatch`
+            // pumps them once the engine returns.
+            self?.cancelRunningDenoise(taskID: taskID, token: cancel)
         }
         denoiseBatch = DenoiseBatchState(taskID: taskID, engine: engine, job: job,
                                          catalog: catalog, importService: importService,
                                          items: items)
         startNextDenoiseBatchItem()
+    }
+
+    /// 601 — the one cancel path for a **running** denoise (single or batch head). The row is
+    /// closed now, not when the engine finds its next checkpoint: the user's contract is
+    /// 「取消后 2 s 内变灰」, and an in-process Core ML call cannot be interrupted from outside its
+    /// tile loop. The token stops the job at its next check, and the job's own finish writes
+    /// `.cancelled` again (the store keeps the first terminal timestamp).
+    private func cancelRunningDenoise(taskID: UUID, token: DenoiseCancelToken) {
+        // Reverse gate: `false` restores P4 exactly — the running item is allowed to finish and
+        // only the items queued behind it are dropped. For a single run P4 had no running cancel
+        // at all (the queued handle was forgotten at launch), so nothing happens there.
+        guard Self.cancelsTheRunningDenoise else {
+            if var batch = denoiseBatch, batch.taskID == taskID {
+                batch.cancelled = true
+                denoiseBatch = batch
+            }
+            return
+        }
+        token.cancel()
+        if var batch = denoiseBatch, batch.taskID == taskID {
+            batch.cancelled = true
+            denoiseBatch = batch
+        }
+        backgroundTasks.finish(id: taskID, state: .cancelled)
     }
 
     /// 队里每一行的「前面还剩几个」。正在跑的那个算 1 个 —— 所以队头读数是 1，不是 0。
@@ -2401,10 +2502,15 @@ public final class CatalogSession {
         let job = batch.job
         let importService = batch.importService
         let catalog = batch.catalog
+        // 601 — this batch's token. It is the same object the panel's 取消 flips, so the item that
+        // is already inside `runDenoise` sees it at its next checkpoint.
+        let cancel = runningDenoiseCancel
+        let isCancelled: @Sendable () -> Bool = { cancel?.isCancelled ?? false }
         denoiseQueue.async { [weak self] in
             let run = Self.runDenoise(job: job, importService: importService, catalog: catalog,
                                       source: item.source, participantID: item.assetID,
-                                      rootID: item.rootID, progress: report)
+                                      rootID: item.rootID, progress: report,
+                                      isCancelled: isCancelled)
             Task { @MainActor in
                 self?.finishDenoiseBatchItem(run, itemIndex: itemIndex, taskID: taskID)
             }
@@ -2420,6 +2526,20 @@ public final class CatalogSession {
     private func finishDenoiseBatchItem(_ run: DenoiseRun, itemIndex: Int, taskID: UUID) {
         guard var batch = denoiseBatch, batch.taskID == taskID,
               itemIndex == batch.completed, itemIndex < batch.nextIndex else { return }
+        if run.cancelled {
+            // 601 — the running item was stopped before its product write, so it is neither a
+            // success nor a failure. The batch closes as `.cancelled`; the next request (if any)
+            // still starts from `finishDenoiseBatch`.
+            batch.cancelled = true
+            denoiseBatch = batch
+            denoiseCompletionCount += 1
+            denoiseRanOffMain = run.ranOffMain
+            lastDenoiseError = nil
+            lastDenoiseProgress = nil
+            lastDenoiseReport = nil
+            finishDenoiseBatch()
+            return
+        }
         let succeeded = run.failure == nil && run.assetID != nil
 
         batch.completed += 1
@@ -2474,6 +2594,7 @@ public final class CatalogSession {
         denoiseBatch = nil
         isDenoiseRunning = false
         denoiseAssetID = nil
+        runningDenoiseCancel = nil
         backgroundTasks.forgetCancel(id: batch.taskID)
         // 527 — the square stays on the last photo the batch worked on (成功或失败都算) instead of
         // disappearing when the row closes. A cancelled batch keeps the item that was running when
@@ -2504,6 +2625,9 @@ public final class CatalogSession {
     /// 一次降噪的产物。纯 `Sendable` 盒子，后台那一半永远不碰 session。
     private struct DenoiseRun: Sendable {
         var ranOffMain = false
+        /// 601 — the user stopped this item. It is neither a success nor a failure: nothing was
+        /// written, so it must not count towards `failureCount` or clear the report.
+        var cancelled = false
         var failure: String?
         var output: URL?
         var source: URL?
@@ -2561,11 +2685,13 @@ public final class CatalogSession {
                                                source: URL,
                                                participantID: String,
                                                rootID: String,
-                                               progress: @escaping @Sendable (String) -> Void) -> DenoiseRun {
+                                               progress: @escaping @Sendable (String) -> Void,
+                                               isCancelled: @escaping @Sendable () -> Bool) -> DenoiseRun {
         var run = DenoiseRun()
         run.ranOffMain = !Thread.isMainThread
         do {
-            let outcome = try job.execute(source: source, progress: progress)
+            let outcome = try job.execute(source: source, progress: progress,
+                                          isCancelled: isCancelled)
             run.output = outcome.output
             run.source = source
             run.width = outcome.width
@@ -2574,6 +2700,16 @@ public final class CatalogSession {
             run.tiles = outcome.tiles
             run.seconds = outcome.seconds
             run.byteCount = outcome.byteCount
+
+            // 601 — the product file is the executor's rename, which it refuses after a cancel.
+            // This second check covers the moment between that rename and the import: a cancelled
+            // item must not add a library row either. The check and the rename are not atomic, so
+            // remove a product that landed inside that window — a cancelled item leaves nothing.
+            if isCancelled() {
+                try? FileManager.default.removeItem(at: outcome.output)
+                run.cancelled = true
+                return run
+            }
 
             progress(Loc.t("加入照片库…"))
             // `ImportService` 按内容哈希去重，重跑不会造出第二行。
@@ -2676,6 +2812,11 @@ public final class CatalogSession {
             run.stackTopID = summary2?.topID
             run.stackCount = summary2?.count ?? 0
             return run
+        } catch is DenoiseCancelledError {
+            // 601 — cancellation is not a failure. The executor has already removed its temp file
+            // and refused the rename, so there is nothing on disk and nothing to import.
+            run.cancelled = true
+            return run
         } catch {
             run.failure = Self.denoiseFailureMessage(error)
             return run
@@ -2711,6 +2852,11 @@ public final class CatalogSession {
         denoiseAssetID = nil
         denoiseCompletionCount += 1
         denoiseRanOffMain = run.ranOffMain
+        // 601 — the one run this session was executing is over, so its token must not outlive it.
+        // The panel's running-cancel handle goes with it on every terminal path (success, failure,
+        // self-observed cancellation); `cancel(id:)` already removed it when the user pressed it.
+        runningDenoiseCancel = nil
+        backgroundTasks.forgetCancel(id: taskID)
         lastDenoiseError = run.failure
         // §395 — 继承失败是**降噪成功**的附注：它单独一行，不影响 `lastDenoiseError` / 报告的有无。
         lastDenoiseInheritError = run.inheritFailure
@@ -2719,6 +2865,19 @@ public final class CatalogSession {
         lastDenoiseMetadataInheritSummary = run.failure == nil
             ? metadataInheritSummary(forAsset: run.assetID) : nil
         lastDenoiseReport = nil
+        if run.cancelled {
+            // The row was already closed by `cancelRunningDenoise`; this second write is the
+            // contract's final confirmation (and the only one if the engine stopped on its own
+            // after seeing the token). No product, no failure, no report.
+            lastDenoiseError = nil
+            lastDenoiseInheritError = nil
+            lastDenoiseMetadataInheritError = nil
+            lastDenoiseMetadataInheritSummary = nil
+            lastDenoiseProgress = nil
+            backgroundTasks.finish(id: taskID, state: .cancelled)
+            pumpDenoiseQueue()
+            return
+        }
         let succeeded = run.failure == nil && run.assetID != nil
         // 454 P2a — task closes on success and every failure return inside `runDenoise`. Success
         // fills `completed` to the single item's total here, which is why the progress callback only

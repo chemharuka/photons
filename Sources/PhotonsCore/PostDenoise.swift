@@ -173,18 +173,22 @@ enum PostDenoise {
     /// Encode the whole S1.5 chain at the operator's fixed strength. `amount` is only the final mix,
     /// so both axes are always computed here and `mix` can reuse this texture for any slider pair.
     static func encodeBase(cb: MTLCommandBuffer, source: MTLTexture, destination: MTLTexture,
-                           scratch: (String, Int, Int, MTLPixelFormat) throws -> MTLTexture) throws {
+                           scratch: (String, Int, Int, MTLPixelFormat) throws -> MTLTexture,
+                           isCancelled: @Sendable () -> Bool = { false }) throws {
         try encode(cb: cb, source: source, destination: destination,
-                   lumaNR: 100, chromaNR: 100, scratch: scratch)
+                   lumaNR: 100, chromaNR: 100, scratch: scratch,
+                   isCancelled: isCancelled)
     }
 
     /// 566-A §13 — one pointwise pass: `out = in + amount·(base − in)` in the `(y, K, M)` domain.
     /// This is exact for every amount because the operator's output is fixed; it is what makes the
     /// slider continuous and makes a drag cost one pass instead of the whole chain.
     static func mix(cb: MTLCommandBuffer, source: MTLTexture, base: MTLTexture,
-                    destination: MTLTexture, lumaNR: Double, chromaNR: Double) throws {
+                    destination: MTLTexture, lumaNR: Double, chromaNR: Double,
+                    isCancelled: @Sendable () -> Bool = { false }) throws {
         let w = destination.width, h = destination.height
         if w <= 0 || h <= 0 { return }
+        if isCancelled() { throw CancellationError() }
         var p = Params(size: SIMD4(Int32(w), Int32(h), 0, 0),
                        cfg: SIMD4(1, 1, 0, 0),
                        dim: SIMD4(1, 1, 1, 0),
@@ -208,10 +212,12 @@ enum PostDenoise {
     /// is a closure so the graph keeps ownership of the allocation policy.
     static func encode(cb: MTLCommandBuffer, source: MTLTexture, destination: MTLTexture,
                        lumaNR: Double, chromaNR: Double,
-                       scratch: (String, Int, Int, MTLPixelFormat) throws -> MTLTexture) throws {
+                       scratch: (String, Int, Int, MTLPixelFormat) throws -> MTLTexture,
+                       isCancelled: @Sendable () -> Bool = { false }) throws {
         let device = source.device
         let w = destination.width, h = destination.height
         if w <= 0 || h <= 0 { return }
+        if isCancelled() { throw CancellationError() }
         let qw = max(1, w / 4), qh = max(1, h / 4)
         // The MAD median needs ~1 M samples on any frame size; denser sampling only spends atomics.
         let stride = max(1, min(8, min(w, h) / 256))
@@ -401,6 +407,9 @@ enum PostDenoise {
         // they run first; that leaves `smoothA` on the table for the **level-0 structure gate**
         // below, which needs the finest detail `bilateral − smoothA` before any of it is shrunk.
         for level in levels {
+            // 601 — one à-trous level is tens of milliseconds; this is the finest checkpoint the
+            // Swift side owns. A cancel here leaves the caller's command buffer uncommitted.
+            if isCancelled() { throw CancellationError() }
             p.dim.z = level.step
             try run("gmw_b3_h", { e in
                 e.setTexture(level.cur, index: 0)
@@ -433,6 +442,7 @@ enum PostDenoise {
         }, width: w, height: h)
 
         for level in levels {
+            if isCancelled() { throw CancellationError() }
             p.cfg.z = level.add
             p.cfg.w = level.index
             try run("gmw_luma_detail", { e in
@@ -465,6 +475,7 @@ enum PostDenoise {
             (planesB, next, accB, accC, 4, 1),
         ]
         for (index, level) in chromaLevels.enumerated() {
+            if isCancelled() { throw CancellationError() }
             p.dim.z = level.step
             p.cfg.z = level.add
             p.cfg.w = Float(index)
