@@ -1146,6 +1146,11 @@ public final class LoupeController: NSViewController, HeadroomSource {
     /// 258 — the reverse gate for the **content** half: with this off the previous photo's texture is
     /// left on the layer (and `presentedPhoto` keeps its identity), reproducing 「残留上一张」.
     var clearsPresentedFrameOnPhotoSwitch = true
+    /// **600 reverse gate — never true in the app.** The loupe can come back to a canvas whose
+    /// drawable still belongs to the previous photo because the identity moved while the **grid** was
+    /// on screen (the first click of a double-click). `notePhotoIdentity` re-covers that drawable when
+    /// the module is entered again; with this on it does not, so ①'s invariant must go red.
+    nonisolated(unsafe) static var keepsThePreviousFrameOnSwitch = false
     /// Milliseconds from the photo change (cold open included) to the stand-in being installed.
     public private(set) var firstFramePlaceholderMilliseconds: Double = 0
     /// 344 — the stand-in's **own** pixel size, so the acceptance can say "1920 on the long edge"
@@ -3824,6 +3829,10 @@ public final class LoupeController: NSViewController, HeadroomSource {
     ///     previous picture's pixels the moment the photo changes;
     ///   · a frame or development in flight lands because nothing moved the generation.
     private func notePhotoIdentity(_ identity: String?) {
+        // 600 — the identity may already have moved while the grid was on screen (the first click of
+        // the double-click), and that turn's teardown removed the cover. Re-cover the layer's
+        // previous drawable before the identity guard can return.
+        coverThePreviousPhotoIfNeeded(for: identity)
         guard identity != renderedPhoto else { return }
         renderedPhoto = identity
         // 491 — "already presented this key from the cache" is a fact about **this** photo's stay,
@@ -3892,6 +3901,23 @@ public final class LoupeController: NSViewController, HeadroomSource {
         // aspect — and let the first `present` replace it. This is the same instant an open/switch is
         // noticed, so there is no second path that could disagree about which photo is on screen.
         armFirstFramePlaceholder()
+    }
+
+    /// 600 — cover the layer's previous drawable when the photo identity did **not** move in this
+    /// pass.
+    ///
+    /// A selection in the grid moves `anchorID` while the module is on screen. `notePhotoIdentity`
+    /// clears the ownership then, but `cancelPendingFrames`' teardown (the grid is not the loupe)
+    /// removes the cover in the same turn. Entering the loupe afterwards reaches `scheduleRender`
+    /// with `renderedPhoto` already equal to the new photo, so the ordinary identity guard returns
+    /// without covering anything — and the `CAMetalLayer` keeps showing the previous photo until the
+    /// new photo's first present. The invariant is about the **layer**, not the identity: a drawable
+    /// is still owned by `canvasTexture` and it is not this photo's frame (`presentedPhoto`). Cover
+    /// it again; the first present for this photo (or leaving the loupe) ends it.
+    private func coverThePreviousPhotoIfNeeded(for identity: String?) {
+        guard clearsPresentedFrameOnPhotoSwitch, !Self.keepsThePreviousFrameOnSwitch else { return }
+        guard canvasTexture != nil, presentedPhoto != identity else { return }
+        canvasView.beginPhotoSwitchCover()
     }
 
     /// 235 — the picture between 「enter the editor」 and the first real frame.
