@@ -24,9 +24,14 @@ final class PasteSettingsMulti604Tests: XCTestCase {
 
     private var workDir: URL!
     private var packageURL: URL!
+    /// The flag as the process found it. Restoring **this** instead of a hard-coded `true` is what
+    /// makes the reverse gate real: an external `= false` build must stay false for every case, or
+    /// the first case's teardown turns the gate back on and the class run goes green (604b).
+    private var writesBackOnEntry = true
 
     override func setUpWithError() throws {
         _ = NSApplication.shared
+        writesBackOnEntry = CatalogSession.writesBackMultiPasteRows
         workDir = FileManager.default.temporaryDirectory
             .appendingPathComponent("photons-paste604-\(UUID().uuidString)", isDirectory: true)
         try FileManager.default.createDirectory(at: workDir, withIntermediateDirectories: true)
@@ -34,7 +39,7 @@ final class PasteSettingsMulti604Tests: XCTestCase {
     }
 
     override func tearDownWithError() throws {
-        CatalogSession.writesBackMultiPasteRows = true
+        CatalogSession.writesBackMultiPasteRows = writesBackOnEntry
         if let workDir { try? FileManager.default.removeItem(at: workDir) }
     }
 
