@@ -49,9 +49,15 @@ import PhotonsCore
 /// the two segments meet exactly at 0.04. `p == 0` is still zero: the empty background must not
 /// become a bottom line.
 ///
-/// **The global gain.** The final height is `h(p) = 1 − (1 − h0(p))·γ` for `0 < p < 1`, with the
-/// single constant `absoluteAreaGain` (`γ = 1.0` here). It exists so the area target can be tuned
-/// without touching the anchor shapes. With `γ = 1.0` the curve is exactly `h0`.
+/// **The anchor lift `κ` (second 606 calibration).** The owner wants the mid/high anchors raised
+/// without disturbing the proportional small end. Each anchor above the knee is lifted away from the
+/// fixed knee height: `h_anchor(κ) = 0.04 + (h0_anchor − 0.04)·κ`, with `p = 1` still pinned at 1.00.
+/// `absoluteHeightKappa` is the single calibration constant (`1.0` keeps the owner's table exactly).
+/// The demo-library scan in the 606 acceptance test shows that the area target 0.30 would need
+/// `κ ≈ 1.37`, where the `p = 0.5` anchor is already above 1 and the curve would saturate flat in
+/// the middle; the largest κ that keeps the whole curve strictly increasing and `h ≤ 1` is
+/// `≈ 1.055`. 0.30 and that shape are therefore mutually exclusive, so the build ships `κ = 1.0`
+/// (owner's anchors) and the calibration table lives in `local/REPORT.md`.
 ///
 /// **`relativeToPeak` is the reverse gate.** The app never sets it. `true` restores the pre-598
 /// normalisation (divide by the tallest bin) so the acceptance suite can prove the absolute mapping
@@ -80,9 +86,10 @@ public enum HistogramPlot {
     /// Where the proportional small end meets the log-like middle (606): height 0.04.
     public static let absoluteHeightKnee: Double = 0.001
 
-    /// The single global gain on the curve: `h = 1 − (1 − h0)·γ`. `1.0` keeps the anchor heights;
-    /// smaller values lift the whole curve towards 1. Calibrated to the demo library (see 606).
-    public static let absoluteAreaGain: Double = 1.0
+    /// The single anchor-lift constant (606, second calibration). Each anchor above the knee is
+    /// `0.04 + (h0 − 0.04)·κ`; `1.0` keeps the owner's table exactly. The acceptance test scans the
+    /// demo library over κ and reports that 0.30 cannot be reached without saturating the middle.
+    public static let absoluteHeightKappa: Double = 1.0
 
     /// `h(p)` — the fraction of the plot a bin holding `ratio` of the sample's pixels should fill.
     ///
@@ -95,8 +102,7 @@ public enum HistogramPlot {
         if flatSparseFloor { return min(1, max(0.03, 1 + absoluteHeightK * log2(ratio))) }
         // 605 reverse gate: the pre-605 rule draws nothing below 2^(-1/k) ≈ 0.0977 %.
         if hidesSparseBins { return min(1, max(0, 1 + absoluteHeightK * log2(ratio))) }
-        let base = baseHeight(ratio)
-        return min(1, max(0, 1 - (1 - base) * absoluteAreaGain))
+        return baseHeight(ratio)
     }
 
     // MARK: 606 — the two-segment base curve
@@ -110,10 +116,29 @@ public enum HistogramPlot {
         return evaluateMiddle(log2(ratio))
     }
 
+    /// The curve with an explicit κ, for the calibration scan. `κ = absoluteHeightKappa` reproduces
+    /// `absoluteHeight` exactly; the app always uses the cached `absoluteHeightKappa` path.
+    public static func height(_ ratio: Double, kappa: Double) -> Double {
+        guard ratio > 0 else { return 0 }
+        guard ratio < 1 else { return 1 }
+        if ratio <= absoluteHeightKnee {
+            return absoluteHeightMin + 0.03 * (ratio / absoluteHeightKnee)
+        }
+        return evaluateMiddle(log2(ratio), kappa: kappa)
+    }
+
     /// The knots of the middle segment in `L = log2 p`: the knee (so the curve is continuous) then
-    /// the owner's four anchors. Heights are fixed by the 606 spec.
+    /// the owner's four anchors, lifted by κ. `p = 1` stays pinned at 1.00.
     private static let middleKnotsL: [Double] = [log2(absoluteHeightKnee), -9, -5, -1, 0]
-    private static let middleKnotsH: [Double] = [0.04, 0.20, 0.70, 0.95, 1.00]
+
+    /// The anchor heights for a given κ. The knee is fixed and `p = 1` is pinned; `min(1, …)` keeps
+    /// an over-lifted anchor from drawing above the plot.
+    private static func middleHeights(kappa: Double) -> [Double] {
+        func lift(_ h0: Double) -> Double { min(1, 0.04 + (h0 - 0.04) * kappa) }
+        return [0.04, lift(0.20), lift(0.70), lift(0.95), 1.00]
+    }
+
+    private static let middleKnotsH: [Double] = middleHeights(kappa: absoluteHeightKappa)
     private static let middleSlopes: [Double] = pchipSlopes(middleKnotsL, middleKnotsH)
 
     /// Monotone cubic Hermite evaluation. The knots and secants are all increasing, and PCHIP's
@@ -122,12 +147,25 @@ public enum HistogramPlot {
         pchipEvaluate(middleKnotsL, middleKnotsH, middleSlopes, L)
     }
 
+    /// κ-parameterised evaluation for the calibration scan (anchors and slopes computed on the fly).
+    private static func evaluateMiddle(_ L: Double, kappa: Double) -> Double {
+        let heights = middleHeights(kappa: kappa)
+        return pchipEvaluate(middleKnotsL, heights, pchipSlopes(middleKnotsL, heights), L)
+    }
+
     /// The plot's area for a set of bin ratios: `Σ h(p_i) / N`, where `N` is the number of columns
     /// the histogram is drawn over (not the number of non-zero bins). A zero bin contributes zero
     /// height and one column of width, which is what "area compared to 1.0 × width" means.
     public static func area(_ ratios: [Double]) -> Double {
         guard !ratios.isEmpty else { return 0 }
         return ratios.reduce(0) { $0 + absoluteHeight($1) } / Double(ratios.count)
+    }
+
+    /// The same SDR area over an explicit κ, used only by the 606 calibration scan. The small end
+    /// is κ-independent, which is exactly the structure the owner asked to keep.
+    public static func area(_ ratios: [Double], kappa: Double) -> Double {
+        guard !ratios.isEmpty else { return 0 }
+        return ratios.reduce(0) { $0 + height($1, kappa: kappa) } / Double(ratios.count)
     }
 }
 
