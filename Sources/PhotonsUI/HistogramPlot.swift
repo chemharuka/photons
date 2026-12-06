@@ -26,7 +26,7 @@ import PhotonsCore
 //     sample* it holds, not of the tallest bin in the measurement. A zero bin is not drawn; a
 //     non-zero bin starts at 0.01 (half a device pixel on HiDPI) and grows **proportionally** with
 //     its share up to the knee at 0.001 (height 0.04), then follows a monotone log-like curve whose
-//     reference heights are the owner's: 0.20 at 2^-9, 0.70 at 2^-5, 0.95 at 0.50, 1.00 at 1.00.
+//     margin-gain lifted anchors are 0.360 at 2^-9, 0.760 at 2^-5, 0.960 at 0.50, 1.00 at 1.00.
 //     A clipped pile-up therefore cannot shrink the rest of the distribution — it only makes its own
 //     bin tall. The 446 shared-ceiling rule is what 598 replaced; `scalePeak` is kept for callers
 //     that still ask for the old normalisation.
@@ -37,27 +37,24 @@ import PhotonsCore
 ///
 /// **Absolute, not relative.** A bin's height is derived from its share of the measurement's samples,
 /// so moving mass into one bin cannot shorten the others. The owner's reference heights fix the
-/// curve:
+/// curve, and the margin gain lifts the final anchors to:
 ///
-///     h(0.001) = 0.04   h(2^-9) = 0.20   h(2^-5) = 0.70   h(0.50) = 0.95   h(1.00) = 1.00
+///     h(0.001) = 0.04   h(2^-9) = 0.360   h(2^-5) = 0.760   h(0.50) = 0.960   h(1.00) = 1.00
 ///
 /// **Two segments, one curve (606).** Below the knee (`p_knee = 0.001`) the height is proportional
 /// to the share: `h0(p) = 0.01 + 0.03·(p / p_knee)`, so a non-zero bin is never shorter than 0.01
 /// (half a device pixel on a HiDPI screen) and `p = 0.0005` is 0.025 — the owner's "0.01 / 0.02 /
 /// 0.03 / 0.04 by proportion". Above the knee the height is a monotone cubic Hermite (PCHIP)
-/// interpolation **in `L = log2 p`** through the four reference points, including the knee itself so
-/// the two segments meet exactly at 0.04. `p == 0` is still zero: the empty background must not
-/// become a bottom line.
+/// interpolation **in `L = log2 p`** through the knee and the lifted anchors, so the two segments
+/// meet exactly at 0.04. `p == 0` is still zero: the empty background must not become a bottom line.
 ///
-/// **The anchor lift `κ` (second 606 calibration).** The owner wants the mid/high anchors raised
-/// without disturbing the proportional small end. Each anchor above the knee is lifted away from the
-/// fixed knee height: `h_anchor(κ) = 0.04 + (h0_anchor − 0.04)·κ`, with `p = 1` still pinned at 1.00.
-/// `absoluteHeightKappa` is the single calibration constant (`1.0` keeps the owner's table exactly).
-/// The demo-library scan in the 606 acceptance test shows that the area target 0.30 would need
-/// `κ ≈ 1.37`, where the `p = 0.5` anchor is already above 1 and the curve would saturate flat in
-/// the middle; the largest κ that keeps the whole curve strictly increasing and `h ≤ 1` is
-/// `≈ 1.055`. 0.30 and that shape are therefore mutually exclusive, so the build ships `κ = 1.0`
-/// (owner's anchors) and the calibration table lives in `local/REPORT.md`.
+/// **The margin gain `g` (third 606 calibration).** The owner wants the mid/high anchors raised
+/// without disturbing the proportional small end. Each anchor above the knee closes a fixed fraction
+/// of its remaining distance to 1: `h_anchor(g) = 1 − (1 − h0_anchor)·g`, with the knee fixed at 0.04
+/// and `p = 1` still pinned at 1.00. That form never saturates, and every difference quotient stays
+/// positive, so PCHIP remains strictly increasing and `h ≤ 1` for any `g ∈ (0, 1]`.
+/// `absoluteHeightGain` is the single calibration constant; `0.80` lifts the first-16 area median to
+/// 0.3089 (target 0.28–0.32); the full 281-image median is 0.3355 (see `local/REPORT.md`).
 ///
 /// **`relativeToPeak` is the reverse gate.** The app never sets it. `true` restores the pre-598
 /// normalisation (divide by the tallest bin) so the acceptance suite can prove the absolute mapping
@@ -86,10 +83,10 @@ public enum HistogramPlot {
     /// Where the proportional small end meets the log-like middle (606): height 0.04.
     public static let absoluteHeightKnee: Double = 0.001
 
-    /// The single anchor-lift constant (606, second calibration). Each anchor above the knee is
-    /// `0.04 + (h0 − 0.04)·κ`; `1.0` keeps the owner's table exactly. The acceptance test scans the
-    /// demo library over κ and reports that 0.30 cannot be reached without saturating the middle.
-    public static let absoluteHeightKappa: Double = 1.0
+    /// The single margin-gain constant (606, third calibration). Each anchor above the knee is
+    /// `1 − (1 − h0)·g`; `0.80` lifts the owner's 0.20 / 0.70 / 0.95 to 0.360 / 0.760 / 0.960. The
+    /// acceptance test scans the demo library over `g` and reports both area medians.
+    public static let absoluteHeightGain: Double = 0.80
 
     /// `h(p)` — the fraction of the plot a bin holding `ratio` of the sample's pixels should fill.
     ///
@@ -116,29 +113,29 @@ public enum HistogramPlot {
         return evaluateMiddle(log2(ratio))
     }
 
-    /// The curve with an explicit κ, for the calibration scan. `κ = absoluteHeightKappa` reproduces
-    /// `absoluteHeight` exactly; the app always uses the cached `absoluteHeightKappa` path.
-    public static func height(_ ratio: Double, kappa: Double) -> Double {
+    /// The curve with an explicit gain, for the calibration scan. `g = absoluteHeightGain` reproduces
+    /// `absoluteHeight` exactly; the app always uses the cached `absoluteHeightGain` path.
+    public static func height(_ ratio: Double, gain: Double) -> Double {
         guard ratio > 0 else { return 0 }
         guard ratio < 1 else { return 1 }
         if ratio <= absoluteHeightKnee {
             return absoluteHeightMin + 0.03 * (ratio / absoluteHeightKnee)
         }
-        return evaluateMiddle(log2(ratio), kappa: kappa)
+        return evaluateMiddle(log2(ratio), gain: gain)
     }
 
     /// The knots of the middle segment in `L = log2 p`: the knee (so the curve is continuous) then
-    /// the owner's four anchors, lifted by κ. `p = 1` stays pinned at 1.00.
+    /// the owner's four anchors, lifted by the margin gain. `p = 1` stays pinned at 1.00.
     private static let middleKnotsL: [Double] = [log2(absoluteHeightKnee), -9, -5, -1, 0]
 
-    /// The anchor heights for a given κ. The knee is fixed and `p = 1` is pinned; `min(1, …)` keeps
-    /// an over-lifted anchor from drawing above the plot.
-    private static func middleHeights(kappa: Double) -> [Double] {
-        func lift(_ h0: Double) -> Double { min(1, 0.04 + (h0 - 0.04) * kappa) }
+    /// The anchor heights for a given gain. The knee is fixed and `p = 1` is pinned; the margin-gain
+    /// form `1 − (1 − h0)·g` already keeps every lifted anchor strictly below 1.
+    private static func middleHeights(gain: Double) -> [Double] {
+        func lift(_ h0: Double) -> Double { 1 - (1 - h0) * gain }
         return [0.04, lift(0.20), lift(0.70), lift(0.95), 1.00]
     }
 
-    private static let middleKnotsH: [Double] = middleHeights(kappa: absoluteHeightKappa)
+    private static let middleKnotsH: [Double] = middleHeights(gain: absoluteHeightGain)
     private static let middleSlopes: [Double] = pchipSlopes(middleKnotsL, middleKnotsH)
 
     /// Monotone cubic Hermite evaluation. The knots and secants are all increasing, and PCHIP's
@@ -147,9 +144,9 @@ public enum HistogramPlot {
         pchipEvaluate(middleKnotsL, middleKnotsH, middleSlopes, L)
     }
 
-    /// κ-parameterised evaluation for the calibration scan (anchors and slopes computed on the fly).
-    private static func evaluateMiddle(_ L: Double, kappa: Double) -> Double {
-        let heights = middleHeights(kappa: kappa)
+    /// Gain-parameterised evaluation for the calibration scan (anchors and slopes computed on the fly).
+    private static func evaluateMiddle(_ L: Double, gain: Double) -> Double {
+        let heights = middleHeights(gain: gain)
         return pchipEvaluate(middleKnotsL, heights, pchipSlopes(middleKnotsL, heights), L)
     }
 
@@ -161,11 +158,11 @@ public enum HistogramPlot {
         return ratios.reduce(0) { $0 + absoluteHeight($1) } / Double(ratios.count)
     }
 
-    /// The same SDR area over an explicit κ, used only by the 606 calibration scan. The small end
-    /// is κ-independent, which is exactly the structure the owner asked to keep.
-    public static func area(_ ratios: [Double], kappa: Double) -> Double {
+    /// The same SDR area over an explicit gain, used only by the 606 calibration scan. The small end
+    /// is gain-independent, which is exactly the structure the owner asked to keep.
+    public static func area(_ ratios: [Double], gain: Double) -> Double {
         guard !ratios.isEmpty else { return 0 }
-        return ratios.reduce(0) { $0 + height($1, kappa: kappa) } / Double(ratios.count)
+        return ratios.reduce(0) { $0 + height($1, gain: gain) } / Double(ratios.count)
     }
 }
 
