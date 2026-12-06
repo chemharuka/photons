@@ -9,8 +9,8 @@ import PhotonsUI
 ///
 /// The owner's rule: a clipped pile-up used to raise the shared peak and shorten every other bin;
 /// after 598 a bin holding 100 % of the picture fills the plot, 50 % is 0.90 and 25 % is 0.80. The
-/// mapping is `h(p) = clamp(1 + k·log2(p), 0, 1)` with `k = 0.10`, and a bin below `2^(-1/k)`
-/// (about 0.098 % of the sample) is not drawn.
+/// mapping is `h(p) = clamp(1 + k·log2(p), hMin, 1)` with `k = 0.10` and `hMin = 0.03` (605), so a
+/// non-zero bin is never invisible — one pixel in 700 000 gets the same floor as the HDR tail.
 ///
 /// Everything here is pure arithmetic on `HistogramPlot` / `HistogramCardFormat.points`; the area
 /// test reads the demo library's stored bins, so no window and no Metal device are needed.
@@ -19,10 +19,15 @@ final class HistogramAbsoluteHeight598Tests: XCTestCase {
     private let binCount = 256
     private let plot = NSRect(x: 0, y: 0, width: 300, height: 58)
 
-    private func channel(_ counts: [Int: Int]) -> HistogramChannel {
+    private func channel(_ counts: [Int: Int], hdr: [Int: Int] = [:]) -> HistogramChannel {
         HistogramChannel(bins: (0..<binCount).map { counts[$0] ?? 0 },
-                         hdrBins: [Int](repeating: 0, count: Histogram.hdrBinCount),
+                         hdrBins: (0..<Histogram.hdrBinCount).map { hdr[$0] ?? 0 },
                          clippedHDR: 0, clippedScreen: 0, clippedBlack: 0)
+    }
+
+    private func drawnHeight(_ points: [CGPoint], at index: Int,
+                             axis: HistogramAxis) -> Double {
+        Double((axis.plot.maxY - points[index + 1].y) / axis.plot.height)
     }
 
     private func points(_ channel: HistogramChannel, totalSamples: Int,
@@ -38,14 +43,69 @@ final class HistogramAbsoluteHeight598Tests: XCTestCase {
         XCTAssertEqual(HistogramPlot.absoluteHeight(0.5), 0.900, accuracy: 0.01)
         XCTAssertEqual(HistogramPlot.absoluteHeight(0.25), 0.800, accuracy: 0.01)
         XCTAssertEqual(HistogramPlot.absoluteHeight(0), 0)
-        // 2^(-1/k) = 2^-10 ≈ 0.000977 is the cut-off; 0.0005 is below it and must not be drawn.
-        XCTAssertEqual(HistogramPlot.absoluteHeight(0.0005), 0)
+        // 2^(-1/k) = 2^-10 ≈ 0.000977 is the old cut-off; 0.0005 is below it and now gets the floor.
+        XCTAssertEqual(HistogramPlot.absoluteHeight(0.0005), HistogramPlot.absoluteHeightMin)
         XCTAssertEqual(HistogramPlot.absoluteHeight(2.0), 1.0, "clamped at the top")
     }
 
     /// The reverse gate must be off in the app. If this fails, someone left 598's debug switch on.
     func testTheReverseGateDefaultsOff() {
         XCTAssertFalse(HistogramPlot.relativeToPeak)
+        XCTAssertFalse(HistogramPlot.hidesSparseBins)
+    }
+
+    // MARK: - ①b 605: a sparse bin is visible
+
+    /// One pixel in 700 000 is about 0.00014 %, far below the old 0.098 % cut-off. It must draw at
+    /// exactly `hMin`, and a genuinely empty bin must stay at zero (no bottom line).
+    func testASinglePixelBinIsVisible() {
+        let total = 700_000
+        let ratio = 1.0 / Double(total)
+        XCTAssertEqual(HistogramPlot.absoluteHeightMin, 0.03, accuracy: 1e-12)
+        XCTAssertEqual(HistogramPlot.absoluteHeight(ratio), HistogramPlot.absoluteHeightMin,
+                       accuracy: 1e-12)
+        XCTAssertGreaterThan(HistogramPlot.absoluteHeight(ratio), 0)
+        XCTAssertEqual(HistogramPlot.absoluteHeight(0), 0)
+
+        // Through the real geometry: a single count still produces a visibly tall bar.
+        let axis = HistogramAxis(plot: plot)
+        let points = points(channel([128: 1]), totalSamples: total, axis: axis)
+        XCTAssertEqual(drawnHeight(points, at: 128, axis: axis), HistogramPlot.absoluteHeightMin,
+                       accuracy: 1e-9)
+        XCTAssertEqual(drawnHeight(points, at: 129, axis: axis), 0, accuracy: 1e-12)
+    }
+
+    /// 605 must not move 598's three reference points.
+    func testTheReferencePointsAreUnchanged() {
+        XCTAssertEqual(HistogramPlot.absoluteHeight(1.0), 1.000, accuracy: 0.001)
+        XCTAssertEqual(HistogramPlot.absoluteHeight(0.5), 0.900, accuracy: 0.001)
+        XCTAssertEqual(HistogramPlot.absoluteHeight(0.25), 0.800, accuracy: 0.001)
+    }
+
+    /// The over-white tail is exactly where a handful of pixels matters, so the same floor applies
+    /// to an HDR bin with one count.
+    func testTheFloorIsTheSameOnBothSegments() {
+        let total = 700_000
+        let axis = HistogramAxis(plot: plot)
+        let tailBin = Histogram.hdrBinCount - 1
+        let points = points(channel([:], hdr: [tailBin: 1]), totalSamples: total, axis: axis)
+        let index = binCount + tailBin
+        XCTAssertEqual(drawnHeight(points, at: index, axis: axis), HistogramPlot.absoluteHeightMin,
+                       accuracy: 1e-9)
+        XCTAssertEqual(drawnHeight(points, at: index, axis: axis),
+                       HistogramPlot.absoluteHeight(1.0 / Double(total)), accuracy: 1e-12)
+    }
+
+    /// The 605 reverse gate: putting back the old "below 0.1 % is not drawn" rule makes the sparse
+    /// bins above invisible. The app never sets this; the suite proves the floor is load-bearing.
+    func testTheReverseGateRestoresTheOldSparseBinRule() {
+        let previous = HistogramPlot.hidesSparseBins
+        defer { HistogramPlot.hidesSparseBins = previous }
+        HistogramPlot.hidesSparseBins = true
+
+        let ratio = 1.0 / 700_000.0
+        XCTAssertEqual(HistogramPlot.absoluteHeight(ratio), 0)
+        XCTAssertEqual(HistogramPlot.absoluteHeight(0.0005), 0)
     }
 
     // MARK: - ② the core regression: one stacked bin must not shrink the others
@@ -56,7 +116,7 @@ final class HistogramAbsoluteHeight598Tests: XCTestCase {
     /// This is the reverse-gate target: with `HistogramPlot.relativeToPeak = true` the 10 % channel
     /// is normalised by 100 and the 40 % channel by 400, so the unchanged 100-count bins jump from
     /// full height to a quarter and the equality below goes red.
-    func testAStackedBinDoesNotShrinkTheOthers() {
+    func testAStackedBinStillDoesNotShrinkTheOthers() {
         var base: [Int: Int] = [10: 100]
         for bin in 20...29 { base[bin] = 100 }          // 100 + 9×100 = 1000 samples
         var stacked: [Int: Int] = [10: 400]

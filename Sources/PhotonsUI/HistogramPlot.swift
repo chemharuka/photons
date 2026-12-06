@@ -23,15 +23,17 @@ import PhotonsCore
 //   · **4 stops** from `Histogram.maxStops` — the owner's range rule (2^4 = 16× white). The precision
 //     bump lives inside those 4 stops (64 bins/stop instead of 8), not in a longer tail.
 //   · **absolute height (598).** A bin's height is a function of the *share of the sample* it holds,
-//     not of the tallest bin in the measurement: `h(p) = clamp(1 + k·log2(p), 0, 1)`, `k = 0.10`.
-//     A bin holding 100 % of the picture fills the plot, 50 % is 0.90, 25 % is 0.80, and below
-//     2^(-1/k) ≈ 0.098 % it is not drawn. A clipped pile-up therefore cannot shrink the rest of the
-//     distribution — it only makes its own bin tall. The 446 shared-ceiling rule is what this
-//     replaces; `scalePeak` is kept for callers that still ask for the old normalisation.
+//     not of the tallest bin in the measurement: `h(p) = clamp(1 + k·log2(p), hMin, 1)`, `k = 0.10`,
+//     `hMin = 0.03`. A bin holding 100 % of the picture fills the plot, 50 % is 0.90, 25 % is 0.80,
+//     and every *non-zero* bin is at least 0.03 — about 2.7 pt on a 90 pt plot, so one pixel in
+//     700 000 is still visible (605). A zero bin is still not drawn. A clipped pile-up therefore
+//     cannot shrink the rest of the distribution — it only makes its own bin tall. The 446
+//     shared-ceiling rule is what this replaces; `scalePeak` is kept for callers that still ask for
+//     the old normalisation.
 
-// MARK: - 598: the absolute height rule
+// MARK: - 598: the absolute height rule (605: sparse bins stay visible)
 
-/// The one place the histogram's vertical mapping is defined (598).
+/// The one place the histogram's vertical mapping is defined (598, 605).
 ///
 /// **Absolute, not relative.** A bin's height is derived from its share of the measurement's samples,
 /// so moving mass into one bin cannot shorten the others. The owner's three reference points fix the
@@ -39,28 +41,43 @@ import PhotonsCore
 ///
 ///     h(1.00) = 1.000     h(0.50) = 0.900     h(0.25) = 0.800
 ///
-/// `h(p) = clamp(1 + k·log2(p), 0, 1)`, with `k = 0.10`. The log makes the shape "close to
-/// logarithmic" without pretending the reference points are an exact logarithm; the clamp at zero
-/// means a bin below `2^(-1/k) ≈ 0.0977 %` of the sample is not drawn at all.
+/// `h(p) = clamp(1 + k·log2(p), hMin, 1)`, with `k = 0.10` and `hMin = 0.03` (605). The log makes the
+/// shape "close to logarithmic" without pretending the reference points are an exact logarithm; the
+/// floor means even a single pixel — always a "few-pixel" bin, and exactly what an over-white HDR
+/// tail is made of — gets a visible bar at the same minimum height on both segments. `p == 0` is
+/// still zero: the empty background must not become a bottom line.
 ///
 /// **`relativeToPeak` is the reverse gate.** The app never sets it. `true` restores the pre-598
 /// normalisation (divide by the tallest bin) so the acceptance suite can prove the absolute mapping
 /// is load-bearing rather than a second spelling of the old one.
+///
+/// **`hidesSparseBins` is the 605 reverse gate.** The app never sets it either. `true` restores the
+/// pre-605 rule (clamp at zero, so anything below `2^(-1/k) ≈ 0.0977 %` is not drawn), which lets the
+/// acceptance suite prove the floor is what makes a sparse bin visible.
 public enum HistogramPlot {
 
     nonisolated(unsafe) public static var relativeToPeak = false
+    nonisolated(unsafe) public static var hidesSparseBins = false
 
-    /// The only constant in the height rule. 0.10 gives 1.000 / 0.900 / 0.800 at 100 / 50 / 25 %.
+    /// The slope of the height rule. 0.10 gives 1.000 / 0.900 / 0.800 at 100 / 50 / 25 %.
     public static let absoluteHeightK: Double = 0.10
+
+    /// The minimum height of a **non-zero** bin (605): 0.03 of the plot, ~2.7 pt on a 90 pt plot.
+    /// The same floor applies to the SDR and HDR segments — the HDR tail is exactly where the
+    /// owner needs to see a handful of over-white pixels.
+    public static let absoluteHeightMin: Double = 0.03
 
     /// `h(p)` — the fraction of the plot a bin holding `ratio` of the sample's pixels should fill.
     ///
     /// `ratio ≤ 0` is zero height; `ratio ≥ 1` is the full plot (clamped, so a hand-built channel with
-    /// more counts than its denominator cannot draw above the top).
+    /// more counts than its denominator cannot draw above the top). Any `ratio > 0` gets at least
+    /// `absoluteHeightMin` unless `hidesSparseBins` is on.
     public static func absoluteHeight(_ ratio: Double) -> Double {
         guard ratio > 0 else { return 0 }
         guard ratio < 1 else { return 1 }
-        return min(1, max(0, 1 + absoluteHeightK * log2(ratio)))
+        let height = 1 + absoluteHeightK * log2(ratio)
+        if hidesSparseBins { return min(1, max(0, height)) }
+        return min(1, max(absoluteHeightMin, height))
     }
 
     /// The plot's area for a set of bin ratios: `Σ h(p_i) / N`, where `N` is the number of columns
