@@ -22,30 +22,36 @@ import PhotonsCore
 //     segment — there is no floor to defend any more.
 //   · **4 stops** from `Histogram.maxStops` — the owner's range rule (2^4 = 16× white). The precision
 //     bump lives inside those 4 stops (64 bins/stop instead of 8), not in a longer tail.
-//   · **absolute height (598).** A bin's height is a function of the *share of the sample* it holds,
-//     not of the tallest bin in the measurement: `h(p) = clamp(1 + k·log2(p), hMin, 1)`, `k = 0.10`,
-//     `hMin = 0.03`. A bin holding 100 % of the picture fills the plot, 50 % is 0.90, 25 % is 0.80,
-//     and every *non-zero* bin is at least 0.03 — about 2.7 pt on a 90 pt plot, so one pixel in
-//     700 000 is still visible (605). A zero bin is still not drawn. A clipped pile-up therefore
-//     cannot shrink the rest of the distribution — it only makes its own bin tall. The 446
-//     shared-ceiling rule is what this replaces; `scalePeak` is kept for callers that still ask for
-//     the old normalisation.
+//   · **absolute height (598, rescaled by 606).** A bin's height is a function of the *share of the
+//     sample* it holds, not of the tallest bin in the measurement. A zero bin is not drawn; a
+//     non-zero bin starts at 0.01 (half a device pixel on HiDPI) and grows **proportionally** with
+//     its share up to the knee at 0.001 (height 0.04), then follows a monotone log-like curve whose
+//     reference heights are the owner's: 0.20 at 2^-9, 0.70 at 2^-5, 0.95 at 0.50, 1.00 at 1.00.
+//     A clipped pile-up therefore cannot shrink the rest of the distribution — it only makes its own
+//     bin tall. The 446 shared-ceiling rule is what 598 replaced; `scalePeak` is kept for callers
+//     that still ask for the old normalisation.
 
-// MARK: - 598: the absolute height rule (605: sparse bins stay visible)
+// MARK: - 598/606: the absolute height rule (605: sparse bins stay visible)
 
-/// The one place the histogram's vertical mapping is defined (598, 605).
+/// The one place the histogram's vertical mapping is defined (598, 605, 606).
 ///
 /// **Absolute, not relative.** A bin's height is derived from its share of the measurement's samples,
-/// so moving mass into one bin cannot shorten the others. The owner's three reference points fix the
-/// constant:
+/// so moving mass into one bin cannot shorten the others. The owner's reference heights fix the
+/// curve:
 ///
-///     h(1.00) = 1.000     h(0.50) = 0.900     h(0.25) = 0.800
+///     h(0.001) = 0.04   h(2^-9) = 0.20   h(2^-5) = 0.70   h(0.50) = 0.95   h(1.00) = 1.00
 ///
-/// `h(p) = clamp(1 + k·log2(p), hMin, 1)`, with `k = 0.10` and `hMin = 0.03` (605). The log makes the
-/// shape "close to logarithmic" without pretending the reference points are an exact logarithm; the
-/// floor means even a single pixel — always a "few-pixel" bin, and exactly what an over-white HDR
-/// tail is made of — gets a visible bar at the same minimum height on both segments. `p == 0` is
-/// still zero: the empty background must not become a bottom line.
+/// **Two segments, one curve (606).** Below the knee (`p_knee = 0.001`) the height is proportional
+/// to the share: `h0(p) = 0.01 + 0.03·(p / p_knee)`, so a non-zero bin is never shorter than 0.01
+/// (half a device pixel on a HiDPI screen) and `p = 0.0005` is 0.025 — the owner's "0.01 / 0.02 /
+/// 0.03 / 0.04 by proportion". Above the knee the height is a monotone cubic Hermite (PCHIP)
+/// interpolation **in `L = log2 p`** through the four reference points, including the knee itself so
+/// the two segments meet exactly at 0.04. `p == 0` is still zero: the empty background must not
+/// become a bottom line.
+///
+/// **The global gain.** The final height is `h(p) = 1 − (1 − h0(p))·γ` for `0 < p < 1`, with the
+/// single constant `absoluteAreaGain` (`γ = 1.0` here). It exists so the area target can be tuned
+/// without touching the anchor shapes. With `γ = 1.0` the curve is exactly `h0`.
 ///
 /// **`relativeToPeak` is the reverse gate.** The app never sets it. `true` restores the pre-598
 /// normalisation (divide by the tallest bin) so the acceptance suite can prove the absolute mapping
@@ -54,30 +60,66 @@ import PhotonsCore
 /// **`hidesSparseBins` is the 605 reverse gate.** The app never sets it either. `true` restores the
 /// pre-605 rule (clamp at zero, so anything below `2^(-1/k) ≈ 0.0977 %` is not drawn), which lets the
 /// acceptance suite prove the floor is what makes a sparse bin visible.
+///
+/// **`flatSparseFloor` is the 606 reverse gate.** The app never sets it. `true` restores 605's whole
+/// curve (flat floor 0.03 + the old `1 + 0.10·log2 p`), so the suite can prove the new anchors and
+/// the proportional small end are load-bearing.
 public enum HistogramPlot {
 
     nonisolated(unsafe) public static var relativeToPeak = false
     nonisolated(unsafe) public static var hidesSparseBins = false
+    nonisolated(unsafe) public static var flatSparseFloor = false
 
-    /// The slope of the height rule. 0.10 gives 1.000 / 0.900 / 0.800 at 100 / 50 / 25 %.
+    /// The legacy slope (605), used only by the reverse gates now.
     public static let absoluteHeightK: Double = 0.10
 
-    /// The minimum height of a **non-zero** bin (605): 0.03 of the plot, ~2.7 pt on a 90 pt plot.
-    /// The same floor applies to the SDR and HDR segments — the HDR tail is exactly where the
-    /// owner needs to see a handful of over-white pixels.
-    public static let absoluteHeightMin: Double = 0.03
+    /// The height of a non-zero bin as `p → 0+` (606): 0.01 of the plot, half a device pixel on a
+    /// HiDPI screen. It is the start of the proportional segment, not a flat clamp.
+    public static let absoluteHeightMin: Double = 0.01
+
+    /// Where the proportional small end meets the log-like middle (606): height 0.04.
+    public static let absoluteHeightKnee: Double = 0.001
+
+    /// The single global gain on the curve: `h = 1 − (1 − h0)·γ`. `1.0` keeps the anchor heights;
+    /// smaller values lift the whole curve towards 1. Calibrated to the demo library (see 606).
+    public static let absoluteAreaGain: Double = 1.0
 
     /// `h(p)` — the fraction of the plot a bin holding `ratio` of the sample's pixels should fill.
     ///
     /// `ratio ≤ 0` is zero height; `ratio ≥ 1` is the full plot (clamped, so a hand-built channel with
-    /// more counts than its denominator cannot draw above the top). Any `ratio > 0` gets at least
-    /// `absoluteHeightMin` unless `hidesSparseBins` is on.
+    /// more counts than its denominator cannot draw above the top).
     public static func absoluteHeight(_ ratio: Double) -> Double {
         guard ratio > 0 else { return 0 }
         guard ratio < 1 else { return 1 }
-        let height = 1 + absoluteHeightK * log2(ratio)
-        if hidesSparseBins { return min(1, max(0, height)) }
-        return min(1, max(absoluteHeightMin, height))
+        // 606 reverse gate: 605's flat 0.03 floor on the old logarithm.
+        if flatSparseFloor { return min(1, max(0.03, 1 + absoluteHeightK * log2(ratio))) }
+        // 605 reverse gate: the pre-605 rule draws nothing below 2^(-1/k) ≈ 0.0977 %.
+        if hidesSparseBins { return min(1, max(0, 1 + absoluteHeightK * log2(ratio))) }
+        let base = baseHeight(ratio)
+        return min(1, max(0, 1 - (1 - base) * absoluteAreaGain))
+    }
+
+    // MARK: 606 — the two-segment base curve
+
+    /// `h0(p)`: proportional below the knee, PCHIP in `log2 p` above it, exactly 0.04 at the knee.
+    static func baseHeight(_ ratio: Double) -> Double {
+        if ratio <= absoluteHeightKnee {
+            return absoluteHeightMin + 0.03 * (ratio / absoluteHeightKnee)
+        }
+        guard ratio < 1 else { return 1 }
+        return evaluateMiddle(log2(ratio))
+    }
+
+    /// The knots of the middle segment in `L = log2 p`: the knee (so the curve is continuous) then
+    /// the owner's four anchors. Heights are fixed by the 606 spec.
+    private static let middleKnotsL: [Double] = [log2(absoluteHeightKnee), -9, -5, -1, 0]
+    private static let middleKnotsH: [Double] = [0.04, 0.20, 0.70, 0.95, 1.00]
+    private static let middleSlopes: [Double] = pchipSlopes(middleKnotsL, middleKnotsH)
+
+    /// Monotone cubic Hermite evaluation. The knots and secants are all increasing, and PCHIP's
+    /// slopes keep every interval monotone, so `dh/dL > 0` between anchors.
+    private static func evaluateMiddle(_ L: Double) -> Double {
+        pchipEvaluate(middleKnotsL, middleKnotsH, middleSlopes, L)
     }
 
     /// The plot's area for a set of bin ratios: `Σ h(p_i) / N`, where `N` is the number of columns
@@ -87,6 +129,59 @@ public enum HistogramPlot {
         guard !ratios.isEmpty else { return 0 }
         return ratios.reduce(0) { $0 + absoluteHeight($1) } / Double(ratios.count)
     }
+}
+
+// MARK: - 606: monotone cubic Hermite (PCHIP) on the middle segment
+//
+// The middle segment is interpolated in `L = log2 p`, where the owner's anchors are evenly spaced
+// enough for a cubic to stay gentle (the knee-to-2^-9 interval is the steep one). PCHIP — Fritsch &
+// Carlson slopes — is shape-preserving: with every secant positive, every interval is strictly
+// increasing, so the resulting height curve cannot overshoot above 1 or dip between anchors.
+
+/// PCHIP's derivative at each knot, from the `(x, y)` knots (increasing `x`).
+private func pchipSlopes(_ x: [Double], _ y: [Double]) -> [Double] {
+    let n = x.count
+    guard n > 2 else { return [Double](repeating: 0, count: n) }
+    var h = [Double](repeating: 0, count: n - 1)
+    var delta = [Double](repeating: 0, count: n - 1)
+    for i in 0..<(n - 1) {
+        h[i] = x[i + 1] - x[i]
+        delta[i] = (y[i + 1] - y[i]) / h[i]
+    }
+    var m = [Double](repeating: 0, count: n)
+    for i in 1..<(n - 1) {
+        if delta[i - 1] * delta[i] <= 0 {
+            m[i] = 0
+        } else {
+            let w1 = 2 * h[i] + h[i - 1]
+            let w2 = h[i] + 2 * h[i - 1]
+            m[i] = (w1 + w2) / (w1 / delta[i - 1] + w2 / delta[i])
+        }
+    }
+    func endpoint(_ d0: Double, _ d1: Double, _ h0: Double, _ h1: Double) -> Double {
+        var m0 = ((2 * h0 + h1) * d0 - h0 * d1) / (h0 + h1)
+        if m0 * d0 <= 0 { m0 = 0 }
+        else if d0 * d1 < 0 && abs(m0) > abs(3 * d0) { m0 = 3 * d0 }
+        return m0
+    }
+    m[0] = endpoint(delta[0], delta[1], h[0], h[1])
+    m[n - 1] = endpoint(delta[n - 2], delta[n - 3], h[n - 2], h[n - 3])
+    return m
+}
+
+/// Evaluate the cubic Hermite spline at `t` (clamped to the knot range).
+private func pchipEvaluate(_ x: [Double], _ y: [Double], _ m: [Double], _ t: Double) -> Double {
+    let clamped = min(max(t, x[0]), x[x.count - 1])
+    var i = 0
+    while i < x.count - 2 && clamped > x[i + 1] { i += 1 }
+    let h = x[i + 1] - x[i]
+    let s = (clamped - x[i]) / h
+    let s2 = s * s
+    let s3 = s2 * s
+    return (2 * s3 - 3 * s2 + 1) * y[i]
+        + (s3 - 2 * s2 + s) * h * m[i]
+        + (-2 * s3 + 3 * s2) * y[i + 1]
+        + (s3 - s2) * h * m[i + 1]
 }
 
 /// Where the SDR segment ends, where each stop of the tail lands, and where the display ceiling sits.
