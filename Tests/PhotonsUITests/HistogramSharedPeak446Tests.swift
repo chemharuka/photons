@@ -48,9 +48,9 @@ final class HistogramSharedPeak446Tests: XCTestCase {
         XCTAssertEqual(HistogramCardFormat.scalePeak(blue), 25)
     }
 
-    /// **598 contract change.** The three channels of one measurement share `totalSamples`; a bin's
-    /// height is its own share of that sample. 50 / 25 / 12.5 % land at 0.90 / 0.80 / 0.70 — not at
-    /// 1.00 / 0.50 / 0.25 of the tallest count.
+    /// **598 contract change (heights rescaled by 606).** The three channels of one measurement share
+    /// `totalSamples`; a bin's height is its own share of that sample. 50 / 25 / 12.5 % land on the
+    /// 606 curve — whatever `absoluteHeight` answers — not at 1.00 / 0.50 / 0.25 of the tallest count.
     func testTheSameSampleShareMapsToTheSameHeightOnEveryChannel() {
         let red = channel([10: 100])
         let green = channel([20: 50])
@@ -64,9 +64,12 @@ final class HistogramSharedPeak446Tests: XCTestCase {
 
         let bottom = axis.plot.maxY
         let height = axis.plot.height
-        XCTAssertEqual(redPoints.map(\.y).min()!, bottom - height * 0.90, accuracy: 1e-9)
-        XCTAssertEqual(greenPoints.map(\.y).min()!, bottom - height * 0.80, accuracy: 1e-9)
-        XCTAssertEqual(bluePoints.map(\.y).min()!, bottom - height * 0.70, accuracy: 1e-9)
+        XCTAssertEqual(redPoints.map(\.y).min()!, bottom - height * HistogramPlot.absoluteHeight(0.5),
+                       accuracy: 1e-9)
+        XCTAssertEqual(greenPoints.map(\.y).min()!,
+                       bottom - height * HistogramPlot.absoluteHeight(0.25), accuracy: 1e-9)
+        XCTAssertEqual(bluePoints.map(\.y).min()!,
+                       bottom - height * HistogramPlot.absoluteHeight(0.125), accuracy: 1e-9)
     }
 
     /// The machine-checkable form of "one yardstick": the same count lands at the same y on all
@@ -84,12 +87,13 @@ final class HistogramSharedPeak446Tests: XCTestCase {
 
         XCTAssertEqual(redY, greenY, accuracy: 1e-9)
         XCTAssertEqual(greenY, blueY, accuracy: 1e-9)
-        // 50 / 200 = 25 % → h = 1 + 0.10·log2(0.25) = 0.80.
-        XCTAssertEqual(redY, axis.plot.maxY - axis.plot.height * 0.80, accuracy: 1e-9)
+        // 50 / 200 = 25 % → the 606 absolute height, shared by every colour.
+        XCTAssertEqual(redY, axis.plot.maxY - axis.plot.height * HistogramPlot.absoluteHeight(0.25),
+                       accuracy: 1e-9)
     }
 
     /// Reverse control: `scalePeak` still answers 50 for this channel, but drawing no longer uses it.
-    /// The height is the share (50 / 200 = 25 % → 0.80), not "the only bin reaches the top".
+    /// The height is the share (50 / 200 = 25 %), not "the only bin reaches the top".
     func testTheLegacyPeakNoLongerSetsTheHeight() {
         let green = channel([20: 50])
         let axis = HistogramAxis(plot: plot)
@@ -97,7 +101,8 @@ final class HistogramSharedPeak446Tests: XCTestCase {
         XCTAssertEqual(ownPeak, 50)
 
         let greenPoints = points(green, totalSamples: 200, axis: axis)
-        XCTAssertEqual(greenPoints.map(\.y).min()!, axis.plot.maxY - axis.plot.height * 0.80,
+        XCTAssertEqual(greenPoints.map(\.y).min()!,
+                       axis.plot.maxY - axis.plot.height * HistogramPlot.absoluteHeight(0.25),
                        accuracy: 1e-9)
     }
 }
