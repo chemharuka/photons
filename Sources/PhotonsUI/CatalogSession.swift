@@ -332,6 +332,21 @@ public struct DNGXPMAuditLog: Sendable {
     }
 }
 
+/// 607 — the two reverse gates the acceptance names. Both are **off in the app**; a test turns one on
+/// to prove the assertion beside it is load-bearing rather than a tautology.
+///
+/// · `presetIsShortEdge` — the preset keeps the pre-607 short-edge fraction, so the same preset ring
+///   changes size with zoom (acceptance §2.1 goes red). User quote: 「修复画笔预设大小改为相对比例，
+///   随着缩放变化而变化，在屏幕上的尺寸是不变的。」
+/// · `skipsSeamFeather` — a test-only switch for the §2.3 reverse gate: it restores the pre-607
+///   wide ramp instead of the 3 px cap, so the blemish stays visible in the transition and the seam
+///   assertion goes red. The kernel reads it through the impossible-for-a-document spelling
+///   `feather > 1` (see `s1_9_heal.metal`). User quote: 「此外现在修复画笔修复后还是能明显看出来。」
+public enum HealBrush607 {
+    public static var presetIsShortEdge = false
+    public static var skipsSeamFeather = false
+}
+
 /// The one and only source of truth for the workspace.
 ///
 /// Research `ui-stack.md` F5: the projects that mixed AppKit + SwiftUI did **not** keep two state
@@ -794,8 +809,112 @@ public final class CatalogSession {
     /// The spot the panel's rows are about.
     public var selectedHealSpotID: String?
 
-    /// Radius of the next spot, in short-edge units of the frame.
-    public var healRadius: Double = HealSpot.defaultRadius
+    /// 607 — the preset's radius in **view points**: the circle the user sees is the same size at
+    /// 25 %, 100 % and 400 %. The document still stores short-edge units (a spot is anchored to the
+    /// pixels, not to the window), so this is converted at placement/ring time with the live
+    /// projection (`LoupeFraming.mapping`). 40 pt is what `HealSpot.defaultRadius` measures on the
+    /// 100 % rung of a 4000-px-short-edge frame on a Retina screen (0.02 × 4000 / 2).
+    public static let defaultHealRadiusPoints: Double = 40
+
+    /// The card's preset travel, in points. It is deliberately wide enough to hold every short-edge
+    /// fraction `HealSpot.radiusRange` can name on an ordinary fit frame; the fraction itself is
+    /// clamped at the placement door, so a preset outside the useful range can never write a spot the
+    /// renderer refuses.
+    public static let healRadiusPointsRange: ClosedRange<Double> = 4 ... 800
+
+    /// The legacy short-edge preset, kept for documents/tests that name a fraction directly. Writing
+    /// it synchronises `healRadiusPoints` through the live projection when one is installed;
+    /// reading the preset goes through `healPresetRadius`.
+    public var healRadius: Double = HealSpot.defaultRadius {
+        didSet {
+            guard !healRadiusIsSyncing else { return }
+            guard let shortEdge = healPhotoShortEdgePoints?(), shortEdge.isFinite, shortEdge > 0 else {
+                return
+            }
+            healRadiusIsSyncing = true
+            healRadiusPointsStorage = min(max(healRadius * shortEdge,
+                                              Self.healRadiusPointsRange.lowerBound),
+                                          Self.healRadiusPointsRange.upperBound)
+            healRadiusIsSyncing = false
+        }
+    }
+
+    private var healRadiusPointsStorage: Double = CatalogSession.defaultHealRadiusPoints
+    private var healRadiusIsSyncing = false
+
+    /// 607 — the screen-constant preset, in points. Setting it is the one door the slider, the menu
+    /// and ⌘[ / ⌘] share: it converts to short-edge units for **this** projection, and — when a spot
+    /// is selected — re-runs `searchSource` at the new radius and writes the new offset in one
+    /// history row (「重新寻找源」).
+    public var healRadiusPoints: Double {
+        get { healRadiusPointsStorage }
+        set { setHealRadiusPoints(newValue) }
+    }
+
+    /// The photo's short edge in **view points**, from the live `LoupeFraming` projection. `nil`
+    /// means no projection (a headless session), in which case the preset falls back to the legacy
+    /// short-edge value. Installed once by `LoupeController`.
+    public var healPhotoShortEdgePoints: (() -> Double?)?
+
+    /// The radius the next click will use, in **short-edge units** — the unit `HealSpot.radius` and
+    /// every renderer path use.
+    ///
+    /// 607 reverse gate: `HealBrush607.presetIsShortEdge` returns the legacy value unchanged, which
+    /// makes the same preset ring change size with zoom (acceptance §2.1 goes red).
+    public var healPresetRadius: Double {
+        if HealBrush607.presetIsShortEdge { return healRadius }
+        guard let shortEdge = healPhotoShortEdgePoints?(), shortEdge.isFinite, shortEdge > 0 else {
+            return healRadius
+        }
+        let fraction = healRadiusPointsStorage / shortEdge
+        return min(max(fraction, HealSpot.radiusRange.lowerBound),
+                   HealSpot.radiusRange.upperBound)
+    }
+
+    /// 607 — change the screen preset and, when a spot is selected, refind its source at the new
+    /// radius. `reselectSource: false` is for a caller that is about to write its own offset (none
+    /// today) and for tests that want the view-state half alone.
+    @discardableResult
+    public func setHealRadiusPoints(_ points: Double, reselectSource: Bool = true) -> Bool {
+        guard points.isFinite else { return false }
+        let clamped = min(max(points, Self.healRadiusPointsRange.lowerBound),
+                          Self.healRadiusPointsRange.upperBound)
+        let changed = clamped != healRadiusPointsStorage
+        if changed {
+            healRadiusPointsStorage = clamped
+            // Keep the legacy mirror honest so an old reader (and the panel's numeric readout) sees
+            // the short-edge value the next click would actually write.
+            if let shortEdge = healPhotoShortEdgePoints?(), shortEdge.isFinite, shortEdge > 0 {
+                healRadiusIsSyncing = true
+                healRadius = min(max(clamped / shortEdge, HealSpot.radiusRange.lowerBound),
+                                 HealSpot.radiusRange.upperBound)
+                healRadiusIsSyncing = false
+            }
+        }
+        guard reselectSource, let id = selectedHealSpotID,
+              let index = edit.healSpots.firstIndex(where: { $0.id == id }) else { return changed }
+        let spot = edit.healSpots[index]
+        let radius = healPresetRadius
+        // A caller may set the preset back to a point value it already held (a slider drag that
+        // returned, or a direct per-spot write between two ticks). The spot's own radius is still a
+        // different document value, so it must be written — a preset comparison alone would swallow
+        // the wheel tick.
+        guard changed || abs(spot.radius - radius) > 1e-12 else { return false }
+        var offset = spot.sourceOffset
+        var searched: HealSourceResult?
+        if autoHealSource, let image = healFrameProvider?() {
+            let result = HealSpot.searchSource(in: image, center: spot.center, radius: radius)
+            searched = result
+            if result.status == .found { offset = result.offset }
+        }
+        applyEdit {
+            $0.healSpots[index].radius = radius
+            $0.healSpots[index].sourceOffset = offset
+        }
+        if let searched { setLastHealSource(searched) }
+        commitEdit(label: Loc.t("重新寻找源"))
+        return true
+    }
 
     /// Mode of the next spot.
     public var healMode: HealMode = .heal

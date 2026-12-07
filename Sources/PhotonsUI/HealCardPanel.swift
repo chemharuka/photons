@@ -129,6 +129,23 @@ public struct HealCardPanel: View {
             }
             if session.healToolMode == .redeye {
                 redEyeControls
+            } else {
+                // 607 — the preset is in **points**, and it is the size the next click draws. Changing
+                // it with a spot selected refinds that spot's source at the new radius; with nothing
+                // selected it is view state only.
+                HStack(spacing: 6) {
+                    Text(Loc.t("大小"))
+                        .font(.system(size: 10))
+                        .foregroundStyle(.secondary)
+                    Slider(value: presetRadiusBinding,
+                           in: CatalogSession.healRadiusPointsRange)
+                        .controlSize(.mini)
+                        .accessibilityIdentifier("inspector.heal.radius")
+                    Text(String(format: "%.0f pt", session.healRadiusPoints))
+                        .font(.system(size: 9, design: .monospaced))
+                        .foregroundStyle(.secondary)
+                        .frame(width: 44, alignment: .trailing)
+                }
             }
             Toggle(Loc.t("自动取源"), isOn: Binding(get: { session.autoHealSource },
                                             set: { session.autoHealSource = $0 }))
@@ -253,14 +270,13 @@ public struct HealCardPanel: View {
                 .font(.system(size: 10))
                 .foregroundStyle(.secondary)
                 .frame(width: 26, alignment: .leading)
-            Slider(value: Binding(get: { spot.radius },
-                                  set: { session.setHealRadius($0, for: spot.id, commit: false) }),
-                   in: HealSpot.radiusRange,
+            Slider(value: spotRadiusBinding(spot),
+                   in: CatalogSession.healRadiusPointsRange,
                    onEditingChanged: { editing in
                        if !editing { session.commitEdit(label: Loc.t("修复 半径")) }
                    })
             .controlSize(.mini)
-            Text(String(format: "%.3f", spot.radius))
+            Text(String(format: "%.0f pt", pointRadius(of: spot)))
                 .font(.system(size: 9, design: .monospaced))
                 .foregroundStyle(.secondary)
                 .frame(width: 40, alignment: .trailing)
@@ -275,6 +291,28 @@ public struct HealCardPanel: View {
             .help(Loc.t("删除这个修复点"))
         }
         .accessibilityIdentifier("inspector.heal.row.\(spot.id)")
+    }
+
+    /// One spot's radius in view points, for the rows. The document keeps short-edge units, so this
+    /// is the same projection conversion the ring uses (never a second constant).
+    private func pointRadius(of spot: HealSpot) -> Double {
+        let points = session.healPhotoShortEdgePoints?()
+            ?? (CatalogSession.defaultHealRadiusPoints / HealSpot.defaultRadius)
+        return spot.radius * points
+    }
+
+    private func spotRadiusBinding(_ spot: HealSpot) -> Binding<Double> {
+        Binding(get: { pointRadius(of: spot) },
+                set: { points in
+                    guard let shortEdge = session.healPhotoShortEdgePoints?(),
+                          shortEdge.isFinite, shortEdge > 0 else { return }
+                    session.setHealRadius(points / shortEdge, for: spot.id, commit: false)
+                })
+    }
+
+    private var presetRadiusBinding: Binding<Double> {
+        Binding(get: { session.healRadiusPoints },
+                set: { session.setHealRadiusPoints($0) })
     }
 
     /// One line of truth about where the last new spot's source came from — the search never

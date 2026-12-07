@@ -48,7 +48,9 @@ extension CatalogSession {
         }
         guard sourcePoint.x >= 0, sourcePoint.x <= 1,
               sourcePoint.y >= 0, sourcePoint.y <= 1 else { return nil }
-        let r = radius ?? healRadius
+        // 607 — the preset is in view points; `healPresetRadius` converts it through the live
+        // `LoupeFraming` projection, so the same preset draws the same circle at every zoom.
+        let r = radius ?? healPresetRadius
         let source: HealSourceResult
         if autoHealSource, let image = healFrameProvider?() {
             // `healFrameProvider` is the raw decoded buffer (`decoded?.oriented()`), i.e. the same S1

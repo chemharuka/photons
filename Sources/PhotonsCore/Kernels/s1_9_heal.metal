@@ -98,14 +98,23 @@ using namespace metal;
 //
 // `t = |q − c| / R`, and
 //
-//     w = opacity · (1 − smoothstep(1 − feather, 1, t))     0 ≤ t < 1;  else 0
+//     band = min(feather, 3 px / R)
+//     w    = opacity · (1 − smoothstep(1 − band, 1, t))     0 ≤ t < 1;  else 0
 //
-// so `w = 1` for `t ≤ 1 − feather` (full coverage) and `w = 0` **at the rim** — the destination is
+// so `w = 1` for `t ≤ 1 − band` (full coverage) and `w = 0` **at the rim** — the destination is
 // untouched on ∂Ω by construction, which is what keeps the seam C⁰ even when the correction is
 // imperfect. `feather = 0` is the hard edge: `w = 1` everywhere inside, `w = 0` outside, and then
 // the rim's continuity is the correction's own doing — which is why `HealTests` measures the
 // boundary jump with `feather = 0`: with a feather the measurement would be a tautology about the
 // ramp instead of a claim about the arithmetic.
+//
+// **607 — the 3 px cap.** `feather` is a fraction of the radius, and the shipped 0.35 turned into a
+// 35 %-of-the-spot transition. On a spot only a little larger than the blemish, that left the
+// blemish itself visible inside the ramp (「修复后还是能明显看出来」). The cap keeps a short seam
+// transition (C⁰ at the rim, and wide enough for the bilinear sampler) while the full-strength copy
+// reaches the blemish. A spot smaller than ~9 px keeps its document feather — `3 px / R` is already
+// larger than 0.35 there. `feather = 0` stays the hard edge, and a test-only `feather > 1` spelling
+// restores the pre-607 wide ramp (the reverse gate).
 //
 // `clone` with `feather = 0` copies the source **verbatim** (`w = 1` ⇒ `out = src`, no `mix`
 // arithmetic at all — `mix` with a weight of exactly 1 is `x + (y − x)` and that is not always `y`
@@ -252,7 +261,19 @@ kernel void s1_9_heal_lowpass(texture2d<float, access::read> src [[texture(0)]],
         float3 target = src.read(uint2(q)).rgb;
         float3 source = samp.sample(kHealSampler, (qf + spot.b.xy) / size).rgb;
         float t = length(qf - spot.a.xy) / r;
-        float alpha = spot.b.z * (1.0 - heal_smoothstep(1.0 - spot.a.w, 1.0, t));
+        // 607 — the seam ramp is capped at **3 source pixels**. A document's `feather` is a
+        // fraction of the radius, so the shipped 0.35 became a 35 %-of-the-spot transition: on a
+        // spot that is only a little larger than the blemish, the blemish itself stayed visible
+        // inside that band (the 「修复后还是能明显看出来」 report). Capping keeps the hard job —
+        // matching the destination at ∂Ω — while the full-strength copy reaches t = 1 − 3 px / r.
+        // `feather = 0` is still a hard edge, which is the setting the clone acceptance pins.
+        //
+        // 607 reverse gate — `feather > 1` is impossible for a document (the model clamps it to
+        // 0.999) and is read as "skip the cap, use `feather − 1`": the pre-607 wide ramp. A test
+        // sets it to show the acceptance going red; the app never writes it.
+        float feather = spot.a.w;
+        float band = feather > 1.0 ? feather - 1.0 : min(feather, 3.0 / r);
+        float alpha = spot.b.z * (1.0 - heal_smoothstep(1.0 - band, 1.0, t));
         float outside = alpha < 0.02 ? 1.0 : 0.0;
         float wgt = exp(-float(k * k) * inv);
         dsum += (target - source) * outside * wgt;
@@ -293,9 +314,12 @@ kernel void s1_9_heal_apply(texture2d<float, access::read> src [[texture(0)]],
         float t = length(rel) / r;
         if (t >= 1.0) { continue; }
 
-        float w = spot.b.z * (1.0 - heal_smoothstep(1.0 - spot.a.w, 1.0, t));
+        // 607 — same 3 px cap as `s1_9_heal_lowpass` (see the comment there), including the
+        // reverse-gate spelling `feather > 1`.
+        float feather = spot.a.w;
+        float band = feather > 1.0 ? feather - 1.0 : min(feather, 3.0 / r);
+        float w = spot.b.z * (1.0 - heal_smoothstep(1.0 - band, 1.0, t));
         if (w <= 0.0) { continue; }
-
         // 229 — red-eye is a **gated heal**: the disk decides *how much* of the repair can reach a
         // pixel, and the pixel's own redness decides whether it is a repair at all. Non-red pixels
         // therefore keep their bytes, which is the negative acceptance (a click on skin is a no-op)
