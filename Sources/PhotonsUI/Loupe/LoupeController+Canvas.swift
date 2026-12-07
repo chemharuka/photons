@@ -1404,7 +1404,7 @@ extension LoupeController {
         if let points, points.isFinite, points > 0 {
             _ = session.setHealRadiusPoints(clamped * points)
         } else if let spot = selectedHealSpot {
-            session.setHealRadius(clamped, for: spot.id, commit: false)
+            session.setHealRadius(clamped, for: spot.id, commitSearch: true, commit: false)
         } else {
             session.healRadius = clamped
         }

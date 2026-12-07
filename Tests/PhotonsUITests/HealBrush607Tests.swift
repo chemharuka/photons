@@ -161,6 +161,49 @@ final class HealBrush607Tests: XCTestCase {
         XCTAssertEqual(session.history.count, history)
     }
 
+    // MARK: - §5.2 per-spot slider: search once, on release
+
+    /// The card's per-row slider goes through `setHealRadius(for:)`: a drag tick must write the
+    /// radius only, the mouse-up must re-run `searchSource` once and add exactly one history row.
+    /// `healSourceSearchCount` is the test-visible counter §6.2 asks for.
+    func testPerSpotSliderSearchesOnlyOnRelease() throws {
+        let session = CatalogSession()
+        let frame = refindFrame()
+        session.healFrameProvider = { frame }
+        session.healPhotoShortEdgePoints = { 1000 }
+        session.autoHealSource = true
+
+        let spot = try XCTUnwrap(session.addHealSpot(at: NormalizedPoint(0.5, 0.5), radius: 0.03))
+        let id = spot.id
+        let oldOffset = try XCTUnwrap(session.edit.healSpots.first?.sourceOffset)
+        let baseSearches = session.healSourceSearchCount
+        let baseHistory = session.history.count
+
+        // Five drag ticks, the way the SwiftUI slider's setter runs them.
+        for tick in 0..<5 {
+            session.setHealRadius(0.03 + Double(tick) * 0.005, for: id,
+                                  commitSearch: false, commit: false)
+        }
+        let tickSearches = session.healSourceSearchCount
+        let tickHistory = session.history.count
+        let tickOffset = try XCTUnwrap(session.edit.healSpots.first?.sourceOffset)
+        XCTAssertEqual(tickSearches, baseSearches, "拖动中不得搜索")
+        XCTAssertEqual(tickHistory, baseHistory, "拖动中不得写历史")
+        XCTAssertEqual(tickOffset, oldOffset, "拖动中不得改源偏移")
+
+        // Mouse-up.
+        session.setHealRadius(0.06, for: id, commitSearch: true)
+        let releaseSearches = session.healSourceSearchCount
+        let updated = try XCTUnwrap(session.edit.healSpots.first)
+        XCTAssertEqual(releaseSearches, baseSearches + 1, "松手必须只搜一次")
+        XCTAssertNotEqual(updated.sourceOffset, oldOffset, "松手后源偏移必须改变")
+        XCTAssertEqual(session.history.count, baseHistory + 1, "松手只加一条历史")
+        XCTAssertEqual(session.lastHealSource?.status, .found)
+        print("607 SLIDER tick_count=\(tickSearches) release_count=\(releaseSearches) "
+              + "old=\(oldOffset) new=\(updated.sourceOffset) "
+              + "history=\(baseHistory)→\(session.history.count)")
+    }
+
     // MARK: - §2.3 the seam ramp
 
     private func makeGraph(_ image: LinearImage, identity: String) throws -> RenderGraph {

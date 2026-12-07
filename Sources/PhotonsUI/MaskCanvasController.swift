@@ -55,6 +55,7 @@ extension CatalogSession {
         if autoHealSource, let image = healFrameProvider?() {
             // `healFrameProvider` is the raw decoded buffer (`decoded?.oriented()`), i.e. the same S1
             // frame `sourcePoint` is in — no crop or quarter-turn conversion belongs here.
+            healSourceSearchCount += 1
             source = HealSpot.searchSource(in: image, center: sourcePoint, radius: r)
         } else {
             source = .skipped(radius: r)
@@ -79,14 +80,47 @@ extension CatalogSession {
         if selectedHealSpotID == id { selectedHealSpotID = edit.healSpots.last?.id }
     }
 
-    /// Radius of one spot. The drag writes through with `commit: false` (so a hundred ticks are one
-    /// frame each and **one** snapshot at the end — the mask card's rule); the mouse-up commits.
-    public func setHealRadius(_ radius: Double, for id: String, commit: Bool = true) {
+    /// Radius of one spot. The drag writes through with `commitSearch: false, commit: false` (so a
+    /// hundred ticks are one frame each, no source search per tick and **one** snapshot at the end —
+    /// the mask card's rule). Mouse-up calls the same door with `commitSearch: true`: the radius is
+    /// already written, so this re-runs `searchSource` at it and writes the new offset in **one**
+    /// history row labelled 「重新寻找源」 — the user's 「更改修改画笔大小后，重新寻找源」, for a
+    /// spot's own slider as well as the preset.
+    public func setHealRadius(_ radius: Double, for id: String,
+                              commitSearch: Bool = false, commit: Bool = true) {
         guard let index = edit.healSpots.firstIndex(where: { $0.id == id }) else { return }
         let clamped = min(max(radius, HealSpot.radiusRange.lowerBound),
                           HealSpot.radiusRange.upperBound)
-        applyEdit { $0.healSpots[index].radius = clamped }
-        if commit { commitEdit(label: Loc.t("修复 半径")) }
+        guard commitSearch else {
+            applyEdit { $0.healSpots[index].radius = clamped }
+            if commit { commitEdit(label: Loc.t("修复 半径")) }
+            return
+        }
+        var offset = edit.healSpots[index].sourceOffset
+        var searched: HealSourceResult?
+        if autoHealSource, let image = healFrameProvider?() {
+            healSourceSearchCount += 1
+            let result = HealSpot.searchSource(in: image,
+                                               center: edit.healSpots[index].center,
+                                               radius: clamped)
+            searched = result
+            // A failed search keeps the old offset — the same rule `setHealRadiusPoints` uses.
+            if result.status == .found { offset = result.offset }
+        }
+        applyEdit {
+            $0.healSpots[index].radius = clamped
+            $0.healSpots[index].sourceOffset = offset
+        }
+        if let searched { setLastHealSource(searched) }
+        if commit { commitEdit(label: Loc.t("重新寻找源")) }
+    }
+
+    /// 607 §5.2 — one row's radius-slider mouse-up: search once at the radius the drag left behind.
+    /// The drag itself went through `setHealRadius(..., commitSearch: false, commit: false)`, so this
+    /// is the only search and the only history row for the gesture.
+    public func refindHealSource(for id: String) {
+        guard let spot = edit.healSpots.first(where: { $0.id == id }) else { return }
+        setHealRadius(spot.radius, for: id, commitSearch: true)
     }
 
     /// Heal ⇄ clone for one spot — a discrete action, so its own snapshot.

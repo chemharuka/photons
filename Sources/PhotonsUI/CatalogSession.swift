@@ -903,6 +903,7 @@ public final class CatalogSession {
         var offset = spot.sourceOffset
         var searched: HealSourceResult?
         if autoHealSource, let image = healFrameProvider?() {
+            healSourceSearchCount += 1
             let result = HealSpot.searchSource(in: image, center: spot.center, radius: radius)
             searched = result
             if result.status == .found { offset = result.offset }
@@ -959,6 +960,11 @@ public final class CatalogSession {
 
     /// 最近一次新点取源的结果（面板/测试读它；`nil` = 还没有新点）。
     public private(set) var lastHealSource: HealSourceResult?
+
+    /// 607 §6.2 — how many times this session has run `HealSpot.searchSource`. Test-visible so the
+    /// slider evidence can say "a drag searches zero times, the release searches once" without
+    /// timing anything. Not part of the document and not observable in the app.
+    var healSourceSearchCount = 0
 
     /// Internal door for `MaskCanvasController.addHealSpot` (same module): the setter stays private
     /// so a view cannot pretend a search happened.

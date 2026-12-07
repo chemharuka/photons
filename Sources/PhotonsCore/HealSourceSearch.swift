@@ -25,6 +25,16 @@ import Foundation
 //      `λ · |σ_src − σ_dst| / max(σ_dst, ε)`; λ is `HealSourceSearchOptions.variancePenalty`
 //      (default 0.5) and is not a UI control.
 //
+//   3. **607 — the dc term.** The rim score above is plane-corrected, so a candidate whose ring
+//      has the right structure but the wrong **mean** is free to win. The kernel then absorbs that
+//      mean at `r`, but the last fully-covered ring (`t = 1 − 3 px / r`) inherits it and the repair
+//      is visible as a tone step. The ranking therefore adds
+//      `(w · |mean(src) − mean(dst)|)²` to the rim residual, with both means read on the boundary
+//      ring at exactly `r` (48 cells of the coarse grid the rim pass already built) — the ring the
+//      kernel's `a₀` fits. `w` is `HealSourceSearchOptions.dcPenalty` (0.5 in `.standard`,
+//      measured; see the option's comment). `w = 0` switches the term off and reproduces the
+//      pre-607 answer bit for bit.
+//
 // **Determinism.** There is no concurrency and no wall-clock or RNG state: every "random"
 // proposal is a pure hash of `(candidate, level, iteration, proposal)`, and the candidate order is
 // the same array order the rim pass produced. The same input therefore returns the same offset
@@ -52,24 +62,40 @@ public struct HealSourceSearchOptions: Sendable, Equatable {
     public var patchSize: Int
     /// How many rim-shortlisted candidates are aligned. Bounds the cost (see the file comment).
     public var alignmentShortlist: Int
+    /// 607 — weight of the **dc term** `|mean(src ring) − mean(dst ring)|`, in the same units as the
+    /// rim's rms residual. The rim score is plane-corrected, so it deliberately ignores a constant
+    /// offset between source and destination; on a real photograph that offset is exactly the part a
+    /// one-term (affine) boundary correction extrapolates into the disk, and a source with the wrong
+    /// mean leaves a visible tone step at the end of full coverage even when its structure matches.
+    /// `0.5` is the measured optimum on the L1030433 six-cell fixture (see
+    /// `HealBrush607RealPhotoTests`): with the n ≤ 2 boundary fit it halves the last-covered-ring
+    /// mean jump in 4 of the 6 cells (two stay equal) and worsens none; higher starts to reject the
+    /// correct texture for a nearby patch (texture r=0.05 jumped from 0.3 to 16.7 codes at 1.5),
+    /// lower does not move the two hard cells. The initializer default is `0` so a caller that
+    /// spells the pre-262 knobs (the existing tests do) still gets the pre-607 answer; `.standard`
+    /// turns it on for the app.
+    public var dcPenalty: Double
 
     public init(phaseAlignment: Bool = true,
                 variancePenalty: Double = 0.5,
                 pyramidLevels: Int = 3,
                 iterations: Int = 3,
                 patchSize: Int = 5,
-                alignmentShortlist: Int = 8) {
+                alignmentShortlist: Int = 8,
+                dcPenalty: Double = 0) {
         self.phaseAlignment = phaseAlignment
         self.variancePenalty = variancePenalty
         self.pyramidLevels = pyramidLevels
         self.iterations = iterations
         self.patchSize = patchSize
         self.alignmentShortlist = alignmentShortlist
+        self.dcPenalty = dcPenalty
     }
 
     /// The shipped configuration. Named so a caller can say "the default" without spelling the
-    /// numbers, and so the tests cannot drift from it silently.
-    public static let standard = HealSourceSearchOptions()
+    /// numbers, and so the tests cannot drift from it silently. 607 — this is the configuration the
+    /// app uses: the dc term at its measured weight, on top of C4's alignment and variance penalty.
+    public static let standard = HealSourceSearchOptions(dcPenalty: 0.5)
 }
 
 extension HealSpot {

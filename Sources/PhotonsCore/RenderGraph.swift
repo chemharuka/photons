@@ -1178,11 +1178,15 @@ private struct HealParamsU {
     var c: SIMD4<Float>
 }
 
-/// The fitted boundary plane, one record per spot (`HealStatU` in the kernel).
+/// The fitted boundary correction, one record per spot (`HealStatU` in the kernel).
 private struct HealStatU {
     var c0: SIMD4<Float>   // R: a0, a1, b1, 0
     var c1: SIMD4<Float>   // G
     var c2: SIMD4<Float>   // B
+    // 607 second harmonic: (a2, b2, 0, 0) — the n = 2 Poisson term (`u²−v²`, `2uv`).
+    var d0: SIMD4<Float>   // R
+    var d1: SIMD4<Float>   // G
+    var d2: SIMD4<Float>   // B
 }
 
 /// Mirror of `Kernels/histogram_sample.metal`, byte for byte: the picture's rect inside the frame

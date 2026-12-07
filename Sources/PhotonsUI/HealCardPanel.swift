@@ -273,7 +273,9 @@ public struct HealCardPanel: View {
             Slider(value: spotRadiusBinding(spot),
                    in: CatalogSession.healRadiusPointsRange,
                    onEditingChanged: { editing in
-                       if !editing { session.commitEdit(label: Loc.t("修复 半径")) }
+                       // 607 §5.2 — the drag only changes the radius (and the preview); the
+                       // mouse-up re-runs the source search once and writes one history row.
+                       if !editing { session.refindHealSource(for: spot.id) }
                    })
             .controlSize(.mini)
             Text(String(format: "%.0f pt", pointRadius(of: spot)))
@@ -306,7 +308,10 @@ public struct HealCardPanel: View {
                 set: { points in
                     guard let shortEdge = session.healPhotoShortEdgePoints?(),
                           shortEdge.isFinite, shortEdge > 0 else { return }
-                    session.setHealRadius(points / shortEdge, for: spot.id, commit: false)
+                    // 607 §5.2 — a drag tick writes the radius only; `refindHealSource` on release
+                    // does the one search + one history row.
+                    session.setHealRadius(points / shortEdge, for: spot.id,
+                                          commitSearch: false, commit: false)
                 })
     }
 

@@ -58,39 +58,43 @@ using namespace metal;
 // a solve needs iterations or a spectral basis — which is not what an L-sized task should put in a
 // per-frame pass.
 //
-// This is the **first-order truncation** of that integral. Expand the boundary data in Fourier
-// series on the rim, `d − s = a₀ + Σ (aₙ cos nθ + bₙ sin nθ)`, and the harmonic extension of each
-// term inside the disk is `rⁿ` times the same angular function (the Poisson kernel's own Taylor
-// series: `P(r, θ−φ) = 1 + 2Σ rⁿ cos n(θ−φ)`). So
+// This is the **second-order truncation** of that integral (607 — was first-order before). Expand
+// the boundary data in Fourier series on the rim, `d − s = a₀ + Σ (aₙ cos nθ + bₙ sin nθ)`, and the
+// harmonic extension of each term inside the disk is `rⁿ` times the same angular function (the
+// Poisson kernel's own Taylor series: `P(r, θ−φ) = 1 + 2Σ rⁿ cos n(θ−φ)`). So
 //
 //     m(r, θ) = a₀ + Σ rⁿ (aₙ cos nθ + bₙ sin nθ),
 //
-// and this pass keeps **n ≤ 1**:
+// and this pass keeps **n ≤ 2**:
 //
-//     m(u, v) = a₀ + a₁·u + b₁·v          (u, v) = (q − c)/R,  |(u,v)| ≤ 1
+//     m(u, v) = a₀ + a₁·u + b₁·v + a₂·(u² − v²) + b₂·(2uv)     (u, v) = (q − c)/R,  |(u,v)| ≤ 1
 //
-// which is exactly an affine **plane**: the boundary's mean (a₀) and its gradient (a₁, b₁). The
-// dropped terms are the rim's second and higher harmonics, scaled by `rⁿ`:
+// which is an affine **plane** plus the rim's second harmonic: the boundary's mean, its gradient and
+// its cos 2θ / sin 2θ content. The dropped terms are the rim's third and higher harmonics, scaled by
+// `rⁿ`:
 //
-//     |error| ≤ Σ_{n≥2} rⁿ √(aₙ² + bₙ²) ≤ r² · max|d − s| · (2/π)  (Cauchy–Schwarz on the series)
+//     |error| ≤ Σ_{n≥3} rⁿ √(aₙ² + bₙ²) ≤ r³ · max|d − s| · (2/π)  (Cauchy–Schwarz on the series)
 //
-// i.e. **the correction is exact for a linear light difference and wrong by at most `r²` times the
-// rim's curvature content.** On a gradient background that is the whole job; on a strongly curved
-// falloff (a hot spot's edge) a visible residual ring of the second harmonic remains — stated, not
-// hidden, and the number `HealTests` reports is measured, not assumed.
+// i.e. **the correction is exact for a quadratic light difference** and wrong by at most `r³` times
+// the rim's third-order curvature content. The 607 real-photo fixture is where this matters: the
+// first-order fit left a visible tone step on a curved falloff (`HealBrush607RealPhotoTests`), and
+// the second harmonic is the smallest term that follows it.
 //
 // ### Where the coefficients come from
 //
 // They are a **least-squares fit of `d − s` over the rim ring**, not a single mean. Sampling the ring
-// at `N = 256` equally spaced angles makes the normal equations of the fit `[1, u, v]` collapse to a
-// diagonal (`Σu = Σv = Σuv = 0`, `Σu² = Σv² = N/2`), so the fit has a closed form:
+// at `N = 256` equally spaced angles makes the normal equations of the fit
+// `[1, u, v, u²−v², 2uv]` collapse to a diagonal (`Σ1 = Σu = Σv = Σ(u²−v²) = Σ(2uv) = 0`,
+// `Σu² = Σv² = N/2`, `Σ(u²−v²)² = Σ(2uv)² = N/2`), so the fit has a closed form:
 //
 //     a₀ = (1/N) Σₖ (dₖ − sₖ)
 //     a₁ = (2/N) Σₖ (dₖ − sₖ)·uₖ
 //     b₁ = (2/N) Σₖ (dₖ − sₖ)·vₖ
+//     a₂ = (2/N) Σₖ (dₖ − sₖ)·(uₖ² − vₖ²)
+//     b₂ = (2/N) Σₖ (dₖ − sₖ)·(2uₖvₖ)
 //
 // One reduce over 256 texels per spot per channel, done once per frame by `s1_9_heal_stats` into a
-// 3×float4 record (`HealStatU`), and read by every pixel of the apply pass. **No atomics, no
+// 6×float4 record (`HealStatU`), and read by every pixel of the apply pass. **No atomics, no
 // order-dependent accumulation**: the ring is walked in a fixed order by one thread, so two renders
 // of the same document produce the same bytes (the determinism contract every stage here has).
 //
@@ -154,11 +158,15 @@ struct HealParamsU {
     float4 c;
 };
 
-/// The fitted correction, one record per spot. `cN` = (a₀, a₁, b₁, 0) for channel N (R, G, B).
+/// The fitted correction, one record per spot. `cN` = (a₀, a₁, b₁, 0) for channel N (R, G, B);
+/// `dN` = (a₂, b₂, 0, 0), the 607 second-harmonic terms.
 struct HealStatU {
     float4 c0;
     float4 c1;
     float4 c2;
+    float4 d0;
+    float4 d1;
+    float4 d2;
 };
 
 constant int kRingSamples = 256;
@@ -200,6 +208,11 @@ kernel void s1_9_heal_stats(texture2d<float, access::read> src [[texture(0)]],
     float3 sum = float3(0.0);      // Σ d
     float3 sumU = float3(0.0);     // Σ d·u
     float3 sumV = float3(0.0);     // Σ d·v
+    // 607 — second harmonic: the n = 2 term of the Poisson integral. `u = cos θ`, `v = sin θ`,
+    // so `u² − v² = cos 2θ` and `2uv = sin 2θ` are exactly the boundary basis, and the closed forms
+    // below stay diagonal because Σ1 = Σu = Σv = Σ(u²−v²) = Σ(2uv) = 0 and all cross-sums vanish.
+    float3 sumUU = float3(0.0);    // Σ d·(u² − v²)
+    float3 sumUV = float3(0.0);    // Σ d·(2uv)
     for (int k = 0; k < kRingSamples; ++k) {
         float th = 6.283185307179586 * (float(k) + 0.5) / float(kRingSamples);
         float2 u = float2(cos(th), sin(th));
@@ -212,20 +225,30 @@ kernel void s1_9_heal_stats(texture2d<float, access::read> src [[texture(0)]],
         sum += d;
         sumU += d * u.x;
         sumV += d * u.y;
+        sumUU += d * (u.x * u.x - u.y * u.y);
+        sumUV += d * (2.0 * u.x * u.y);
     }
-    // The closed-form least squares of `[1, u, v]` over a uniform ring (see the header).
+    // The closed-form least squares of `[1, u, v, u²−v², 2uv]` over a uniform ring (see the header).
     float3 a0 = sum * (1.0 / float(kRingSamples));
     float3 a1 = sumU * (2.0 / float(kRingSamples));
     float3 b1 = sumV * (2.0 / float(kRingSamples));
+    float3 a2 = sumUU * (2.0 / float(kRingSamples));
+    float3 b2 = sumUV * (2.0 / float(kRingSamples));
     // `boundaryMatch == 0` is the **refutation** hook: the plane is zeroed, i.e. `heal` behaves as a
     // plain copy. `HealTests.testTheRefutationMakesTheBoundaryJumpFail` turns it on and shows the
     // acceptance's 「跳变 ≤ 2 码」 assertion going red — the proof the ring measurement is
     // load-bearing rather than a claim about a feather that ramps to zero anyway.
-    if (p.b.y < 0.5) { a0 = float3(0.0); a1 = float3(0.0); b1 = float3(0.0); }
+    if (p.b.y < 0.5) {
+        a0 = float3(0.0); a1 = float3(0.0); b1 = float3(0.0);
+        a2 = float3(0.0); b2 = float3(0.0);
+    }
     HealStatU out;
     out.c0 = float4(a0.r, a1.r, b1.r, 0.0);
     out.c1 = float4(a0.g, a1.g, b1.g, 0.0);
     out.c2 = float4(a0.b, a1.b, b1.b, 0.0);
+    out.d0 = float4(a2.r, b2.r, 0.0, 0.0);
+    out.d1 = float4(a2.g, b2.g, 0.0, 0.0);
+    out.d2 = float4(a2.b, b2.b, 0.0, 0.0);
     stats[sid] = out;
 }
 
@@ -371,11 +394,18 @@ kernel void s1_9_heal_apply(texture2d<float, access::read> src [[texture(0)]],
             } else {
                 // heal / redeye — add the plane. (u, v) is the offset **inside the disk**, in radii, so
                 // the plane reproduces the rim's own mean and gradient where the blend hands over.
+                // 607 — the second harmonic (n = 2) rides on top of it: `u² − v²` / `2uv` are the
+                // Poisson `t²` extension of the rim's cos 2θ / sin 2θ, so a curved boundary is
+                // followed instead of being cut at the first harmonic.
                 float2 uv = rel / r;
+                float2 uv2 = float2(uv.x * uv.x - uv.y * uv.y, 2.0 * uv.x * uv.y);
                 HealStatU st = stats[s];
-                s4.r += st.c0.x + st.c0.y * uv.x + st.c0.z * uv.y;
-                s4.g += st.c1.x + st.c1.y * uv.x + st.c1.z * uv.y;
-                s4.b += st.c2.x + st.c2.y * uv.x + st.c2.z * uv.y;
+                s4.r += st.c0.x + st.c0.y * uv.x + st.c0.z * uv.y
+                      + st.d0.x * uv2.x + st.d0.y * uv2.y;
+                s4.g += st.c1.x + st.c1.y * uv.x + st.c1.z * uv.y
+                      + st.d1.x * uv2.x + st.d1.y * uv2.y;
+                s4.b += st.c2.x + st.c2.y * uv.x + st.c2.z * uv.y
+                      + st.d2.x * uv2.x + st.d2.y * uv2.y;
             }
         }
 
