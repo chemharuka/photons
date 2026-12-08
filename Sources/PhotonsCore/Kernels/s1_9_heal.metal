@@ -36,7 +36,11 @@ using namespace metal;
 //
 // `clone`  out = mix(dst, src(q + o), w)                       — a copy, verbatim.
 //
-// `heal`   out = mix(dst, src(q + o) + P(q), w)                — a copy **plus a plane**.
+// `heal`   out = mix(dst, src(q + o) + P(q), w)                — a copy **plus a smooth low**.
+//
+// 607c — under the shipped frequency split the source's **fine detail is scale-matched** to the
+// detail around the spot and the smooth `P` carries only the destination ring's low frequency; the
+// split and the two photographic fixes are described below.
 //
 // 229 — `redeye` is mode 2 and it is **not a third repair**: it is `heal` with `w` gated by the
 // destination pixel's display-encoded redness (`heal_redness`), plus a hue pull-to-neutral on a
@@ -98,6 +102,30 @@ using namespace metal;
 // order-dependent accumulation**: the ring is walked in a fixed order by one thread, so two renders
 // of the same document produce the same bytes (the determinism contract every stage here has).
 //
+// ## 607c — the LightCraft (MIT) frequency split
+//
+// `lightcraft/crates/pipeline/src/spots/pinned.rs` (V14) keeps the **source's detail** and takes the
+// **destination's tone** from the spot's edge. This pass does the same split in the form the existing
+// kernel can afford:
+//
+//     out = source + (gain − 1)·(source − blur(source)) + P(q)
+//
+// `P` is the smooth low-frequency carrier (the n ≤ 2 boundary harmonic above), and `gain` is the
+// per-spot scale of the source's fine detail. Two details are the reference's own:
+//
+// ① **the boundary values are a light blur** (σ = 1.5 px) of the **outside only** — a normalized
+//    convolution of `target − source`. Blurring symmetrically would average the blemish into its own
+//    boundary for a small spot (σ = 1.5 px is a fifth of a 7-px radius), which is the visible tone
+//    error this fix exists to remove.
+// ② **detail gain** (`HealStatU.d0.w`): the median `|log L − blur(log L)|` in the annulus
+//    `1.05r…2r` outside the spot over the same inside the source, clamped to `[0.5, 2]`. A source
+//    whose grain is stronger or weaker than its new surroundings lands as a flat block without it.
+//    Both sides are measured with texel reads (not the bilinear sampler) so pixel noise cannot invent
+//    a gain on a flat field.
+//
+// The exact membrane fill is a per-frame Poisson solve; the n ≤ 2 harmonic is this build's
+// truncation of it, measured as enough for the `cos⁴` falloff in `HealBoundaryTests`.
+//
 // ## The blend
 //
 // `t = |q − c| / R`, and
@@ -119,6 +147,12 @@ using namespace metal;
 // reaches the blemish. A spot smaller than ~9 px keeps its document feather — `3 px / R` is already
 // larger than 0.35 there. `feather = 0` stays the hard edge, and a test-only `feather > 1` spelling
 // restores the pre-607 wide ramp (the reverse gate).
+//
+// **607c — the true old baseline.** `HealParamsU.d.y` (set when the frequency split is off, or by
+// the test-only `RenderOptions.healLegacy1792`) runs the exact `1792ae6a` arithmetic: `band =
+// feather` (no 3 px cap), `n ≤ 1` (the n = 2 fields are zero), no detail gain. The six-cell
+// `HealBrush607RealPhotoTests` renders its old arm through this branch, so the comparison is against
+// the old kernel rather than a later build wearing its name.
 //
 // `clone` with `feather = 0` copies the source **verbatim** (`w = 1` ⇒ `out = src`, no `mix`
 // arithmetic at all — `mix` with a weight of exactly 1 is `x + (y − x)` and that is not always `y`
@@ -156,10 +190,13 @@ struct HealParamsU {
     // 257 C0: frequencySeparation (1/0), gaussian sigma (source px), lowpassOrigin.xy. Zero in the
     // pre-257 path, which is that path's uniform byte for byte.
     float4 c;
+    // 607c: x = frequency separation (1) / pre-607c plane (0); y = the **test-only** 1792ae6a
+    // arithmetic (n ≤ 1, raw feather, no frequency split); zw unused.
+    float4 d;
 };
 
 /// The fitted correction, one record per spot. `cN` = (a₀, a₁, b₁, 0) for channel N (R, G, B);
-/// `dN` = (a₂, b₂, 0, 0), the 607 second-harmonic terms.
+/// `dN` = (a₂, b₂, 0, gain), the 607 second-harmonic terms and the 607c detail gain.
 struct HealStatU {
     float4 c0;
     float4 c1;
@@ -190,6 +227,101 @@ static inline float heal_redness(float3 c) {
     return heal_srgb(c.r) - max(heal_srgb(c.g), heal_srgb(c.b));
 }
 
+// MARK: - 607c — the LightCraft (MIT) detail split
+//
+// The reference heal (`lightcraft/crates/pipeline/src/spots/pinned.rs`, V14) is a frequency split in
+// log light: the **source keeps its detail**, a smooth correction carries the **target's tone**, and
+// two photographic fixes sit in front of it —
+//
+//   ① the values that pin the correction to the photo are a **light blur** (σ = 1.5 px) of the ring,
+//      so one row of edge noise cannot ripple through the fill;
+//   ② the source's finest detail is **scale-matched** to the detail around the spot (median of
+//      |log L − blur(log L)|, ratio clamped to [0.5, 2]), so a source whose grain is stronger or
+//      weaker than its new surroundings does not land as a flat block.
+//
+// This build keeps the n ≤ 2 boundary harmonic (the existing `s1_9_heal_stats` fit) as the smooth
+// low-frequency carrier instead of a full Poisson solve: the exact membrane is a per-frame solve the
+// L-sized pass cannot afford, and `HealBoundaryTests` measures the n ≤ 2 truncation as enough for the
+// `cos⁴` falloff. The **high frequency is the source's own** (scaled by ②); only the low frequency
+// comes from the destination ring. That split is what removes a textured blemish's visible trace:
+// structure and grain cross over from the source, while the surrounding light is the target's.
+constant float kDetailSigma = 1.5;
+constant int kDetailRadius = 5;
+constant float kLogFloor = 1.0 / 4096.0;
+
+static inline float heal_log_luma(float3 c) {
+    return log(max(dot(c, float3(0.2126, 0.7152, 0.0722)), 0.0) + kLogFloor);
+}
+
+// A 5 × 5 (3σ) Gaussian at σ = 1.5. One radius for ①'s boundary values and ②'s detail base, so the
+// two are on the same scale (the reference's `DETAIL_SIGMA`).
+static inline float3 heal_blur_sample(texture2d<float, access::sample> samp, float2 size, float2 q) {
+    float3 sum = float3(0.0);
+    float wsum = 0.0;
+    for (int dy = -kDetailRadius; dy <= kDetailRadius; ++dy) {
+        for (int dx = -kDetailRadius; dx <= kDetailRadius; ++dx) {
+            float w = exp(-float(dx * dx + dy * dy) / (2.0 * kDetailSigma * kDetailSigma));
+            float2 p = q + float2(dx, dy) + 0.5;
+            sum += samp.sample(kHealSampler, p / size).rgb * w;
+            wsum += w;
+        }
+    }
+    return sum / wsum;
+}
+
+// |log L − blur(log L)| at a destination texel.
+static inline float heal_fine_read(texture2d<float, access::read> src, float2 size, float2 q) {
+    int2 base = int2(round(q));
+    float center = heal_log_luma(src.read(uint2(clamp(base, int2(0), int2(size) - 1))).rgb);
+    float baseValue = 0.0;
+    float wsum = 0.0;
+    for (int dy = -kDetailRadius; dy <= kDetailRadius; ++dy) {
+        for (int dx = -kDetailRadius; dx <= kDetailRadius; ++dx) {
+            float w = exp(-float(dx * dx + dy * dy) / (2.0 * kDetailSigma * kDetailSigma));
+            int2 p = clamp(base + int2(dx, dy), int2(0), int2(size) - 1);
+            baseValue += heal_log_luma(src.read(uint2(p)).rgb) * w;
+            wsum += w;
+        }
+    }
+    return abs(center - baseValue / wsum);
+}
+
+static inline float heal_median(thread float *v, int n) {
+    for (int i = 1; i < n; ++i) {
+        float x = v[i];
+        int j = i - 1;
+        while (j >= 0 && v[j] > x) { v[j + 1] = v[j]; --j; }
+        v[j + 1] = x;
+    }
+    return n > 0 ? v[n / 2] : 0.0;
+}
+
+// 607c ① — the boundary value used by the low-frequency fit: a light blur of the **outside only**
+// (`t ≥ 1`), normalized by the same weights (LightCraft's normalized convolution of the edge ratio).
+// Blurring symmetrically would average the blemish itself into the boundary for a small spot
+// (σ = 1.5 px is a fifth of a 7-px radius), which is exactly the visible-tone error this must avoid.
+static inline float3 heal_boundary_diff(texture2d<float, access::read> src,
+                                        texture2d<float, access::sample> samp,
+                                        float2 size, float2 c, float r, float2 offset, float2 q) {
+    float3 sum = float3(0.0);
+    float wsum = 0.0;
+    int2 base = int2(round(q));
+    for (int dy = -kDetailRadius; dy <= kDetailRadius; ++dy) {
+        for (int dx = -kDetailRadius; dx <= kDetailRadius; ++dx) {
+            int2 p = clamp(base + int2(dx, dy), int2(0), int2(size) - 1);
+            float2 pf = float2(p) + 0.5;
+            if (length(pf - c) < r) { continue; }
+            float w = exp(-float(dx * dx + dy * dy) / (2.0 * kDetailSigma * kDetailSigma));
+            sum += (src.read(uint2(p)).rgb
+                    - samp.sample(kHealSampler, (pf + offset) / size).rgb) * w;
+            wsum += w;
+        }
+    }
+    if (wsum > 0.0) { return sum / wsum; }
+    int2 iq = clamp(base, int2(0), int2(size) - 1);
+    return src.read(uint2(iq)).rgb - samp.sample(kHealSampler, (q + offset + 0.5) / size).rgb;
+}
+
 // MARK: - pass 1: the boundary ring's mean and gradient, per spot
 
 kernel void s1_9_heal_stats(texture2d<float, access::read> src [[texture(0)]],
@@ -204,6 +336,11 @@ kernel void s1_9_heal_stats(texture2d<float, access::read> src [[texture(0)]],
     float r = max(s.a.z, 1e-3);
     float2 size = float2(src.get_width(), src.get_height());
     float2 offset = s.b.xy;
+
+    bool legacy = p.d.y > 0.5;
+    // A clone copies the source verbatim; the frequency split (blurred ring + detail gain) is only
+    // read by the heal/redeye apply, so a clone spot does not pay for it.
+    bool frequency = p.d.x > 0.5 && !legacy && s.b.w < 0.5;
 
     float3 sum = float3(0.0);      // Σ d
     float3 sumU = float3(0.0);     // Σ d·u
@@ -220,8 +357,15 @@ kernel void s1_9_heal_stats(texture2d<float, access::read> src [[texture(0)]],
         // The destination sample is a **texel read** (the ring has no sub-texel meaning), the source
         // sample is a bilinear one (its position is `q + offset`, i.e. wherever the user put it).
         int2 iq = clamp(int2(round(q)), int2(0), int2(size) - 1);
-        float3 d = src.read(uint2(iq)).rgb
-                 - samp.sample(kHealSampler, (q + offset + 0.5) / size).rgb;
+        float3 d;
+        if (frequency) {
+            // 607c ① — the edge values are LightCraft V14's light blur (σ = 1.5 px), taken over the
+            // outside only so the blemish cannot bias its own boundary.
+            d = heal_boundary_diff(src, samp, size, c, r, offset, q);
+        } else {
+            d = src.read(uint2(iq)).rgb
+              - samp.sample(kHealSampler, (q + offset + 0.5) / size).rgb;
+        }
         sum += d;
         sumU += d * u.x;
         sumV += d * u.y;
@@ -232,8 +376,42 @@ kernel void s1_9_heal_stats(texture2d<float, access::read> src [[texture(0)]],
     float3 a0 = sum * (1.0 / float(kRingSamples));
     float3 a1 = sumU * (2.0 / float(kRingSamples));
     float3 b1 = sumV * (2.0 / float(kRingSamples));
-    float3 a2 = sumUU * (2.0 / float(kRingSamples));
-    float3 b2 = sumUV * (2.0 / float(kRingSamples));
+    float3 a2 = legacy ? float3(0.0) : sumUU * (2.0 / float(kRingSamples));
+    float3 b2 = legacy ? float3(0.0) : sumUV * (2.0 / float(kRingSamples));
+    // 607c ② — the source's fine detail is scaled so its median amplitude matches the detail around
+    // the spot (LightCraft `detail_gain`: median |log L − blur| in 1.05r…2r outside, within 0.9r of
+    // the source, clamp [0.5, 2]). A source with stronger/weaker grain than its new neighbourhood is
+    // exactly the 「糊块」 the frequency split alone leaves behind.
+    float gain = 1.0;
+    if (frequency) {
+        const int kDetailSamples = 72;
+        thread float around[kDetailSamples];
+        thread float within[kDetailSamples];
+        int na = 0;
+        for (int ring = 0; ring < 3; ++ring) {
+            float rr = r * (1.15 + 0.4 * float(ring));
+            for (int a = 0; a < 24; ++a) {
+                float th = 6.283185307179586 * (float(a) + 0.5) / 24.0;
+                float2 q = c + rr * float2(cos(th), sin(th));
+                around[na++] = heal_fine_read(src, size, q);
+            }
+        }
+        int nw = 0;
+        for (int ring = 0; ring < 3; ++ring) {
+            float rr = r * (0.2 + 0.325 * float(ring));
+            for (int a = 0; a < 24; ++a) {
+                float th = 6.283185307179586 * (float(a) + 0.5) / 24.0;
+                // Texel reads on both sides: the ratio must compare like with like. Reading the
+                // source through the bilinear sampler would low-pass pixel noise and invent a gain
+                // > 1 on a flat field (measured: 11.95 vs 8.47 code max error in `HealBoundaryTests`).
+                float2 q = c + rr * float2(cos(th), sin(th)) + offset;
+                within[nw++] = heal_fine_read(src, size, q);
+            }
+        }
+        float mt = heal_median(around, na);
+        float ms = heal_median(within, nw);
+        if (mt > 0.0 && ms > 0.0) { gain = clamp(mt / ms, 0.5, 2.0); }
+    }
     // `boundaryMatch == 0` is the **refutation** hook: the plane is zeroed, i.e. `heal` behaves as a
     // plain copy. `HealTests.testTheRefutationMakesTheBoundaryJumpFail` turns it on and shows the
     // acceptance's 「跳变 ≤ 2 码」 assertion going red — the proof the ring measurement is
@@ -246,63 +424,11 @@ kernel void s1_9_heal_stats(texture2d<float, access::read> src [[texture(0)]],
     out.c0 = float4(a0.r, a1.r, b1.r, 0.0);
     out.c1 = float4(a0.g, a1.g, b1.g, 0.0);
     out.c2 = float4(a0.b, a1.b, b1.b, 0.0);
-    out.d0 = float4(a2.r, b2.r, 0.0, 0.0);
-    out.d1 = float4(a2.g, b2.g, 0.0, 0.0);
-    out.d2 = float4(a2.b, b2.b, 0.0, 0.0);
+    // `w` carries the 607c detail gain to the apply pass (d0.w is unused by the harmonic itself).
+    out.d0 = float4(a2.r, b2.r, 0.0, gain);
+    out.d1 = float4(a2.g, b2.g, 0.0, gain);
+    out.d2 = float4(a2.b, b2.b, 0.0, gain);
     stats[sid] = out;
-}
-
-// MARK: - 257 C0: the horizontal half of the frequency-separation membrane
-//
-// Ported from LightCraft (MIT) — crates/pipeline/src/spots.rs, heal branch.
-//
-// `outside = (alpha < 0.02) ? 1 : 0`, and this pass writes the horizontal Gaussian of
-// `(target − source)·outside` (rgb) and of `outside` (a) into `hbuf`. The apply pass finishes the
-// vertical Gaussian and divides: `low = G(diff) / max(G(outside), 1e-4)`, `out = source + low`.
-// Two separable passes, no iteration, no convergence test. `spots[0]` is the current spot (the
-// Swift side passes a one-element array), so the same reduction order is used for every pixel.
-kernel void s1_9_heal_lowpass(texture2d<float, access::read> src [[texture(0)]],
-                              texture2d<float, access::sample> samp [[texture(1)]],
-                              texture2d<float, access::write> hbuf [[texture(2)]],
-                              constant HealSpotU *spots [[buffer(0)]],
-                              constant HealParamsU &p [[buffer(1)]],
-                              uint2 gid0 [[thread_position_in_grid]]) {
-    HealSpotU spot = spots[0];
-    float r = max(spot.a.z, 1e-3);
-    float sigma = max(p.c.y, 1.0);
-    int radius = int(ceil(3.0 * sigma));
-    float inv = 1.0 / (2.0 * sigma * sigma);
-    float2 size = float2(src.get_width(), src.get_height());
-    int2 origin = int2(round(p.c.zw));
-    int2 c = origin + int2(gid0);
-
-    float3 dsum = float3(0.0);
-    float msum = 0.0;
-    for (int k = -radius; k <= radius; ++k) {
-        int2 q = clamp(int2(c.x + k, c.y), int2(0), int2(size) - 1);
-        float2 qf = float2(q) + 0.5;
-        float3 target = src.read(uint2(q)).rgb;
-        float3 source = samp.sample(kHealSampler, (qf + spot.b.xy) / size).rgb;
-        float t = length(qf - spot.a.xy) / r;
-        // 607 — the seam ramp is capped at **3 source pixels**. A document's `feather` is a
-        // fraction of the radius, so the shipped 0.35 became a 35 %-of-the-spot transition: on a
-        // spot that is only a little larger than the blemish, the blemish itself stayed visible
-        // inside that band (the 「修复后还是能明显看出来」 report). Capping keeps the hard job —
-        // matching the destination at ∂Ω — while the full-strength copy reaches t = 1 − 3 px / r.
-        // `feather = 0` is still a hard edge, which is the setting the clone acceptance pins.
-        //
-        // 607 reverse gate — `feather > 1` is impossible for a document (the model clamps it to
-        // 0.999) and is read as "skip the cap, use `feather − 1`": the pre-607 wide ramp. A test
-        // sets it to show the acceptance going red; the app never writes it.
-        float feather = spot.a.w;
-        float band = feather > 1.0 ? feather - 1.0 : min(feather, 3.0 / r);
-        float alpha = spot.b.z * (1.0 - heal_smoothstep(1.0 - band, 1.0, t));
-        float outside = alpha < 0.02 ? 1.0 : 0.0;
-        float wgt = exp(-float(k * k) * inv);
-        dsum += (target - source) * outside * wgt;
-        msum += outside * wgt;
-    }
-    hbuf.write(float4(dsum, msum), gid0);
 }
 
 // MARK: - pass 2: every source pixel, every spot in order
@@ -337,10 +463,12 @@ kernel void s1_9_heal_apply(texture2d<float, access::read> src [[texture(0)]],
         float t = length(rel) / r;
         if (t >= 1.0) { continue; }
 
-        // 607 — same 3 px cap as `s1_9_heal_lowpass` (see the comment there), including the
-        // reverse-gate spelling `feather > 1`.
+        // 607 — the 3 px cap, except under the test-only 1792ae6a arithmetic (`p.d.y`), where the
+        // document feather is the ramp itself and the pre-607 wide transition must really return.
         float feather = spot.a.w;
-        float band = feather > 1.0 ? feather - 1.0 : min(feather, 3.0 / r);
+        float band = p.d.y > 0.5
+            ? feather
+            : (feather > 1.0 ? feather - 1.0 : min(feather, 3.0 / r));
         float w = spot.b.z * (1.0 - heal_smoothstep(1.0 - band, 1.0, t));
         if (w <= 0.0) { continue; }
         // 229 — red-eye is a **gated heal**: the disk decides *how much* of the repair can reach a
@@ -364,49 +492,34 @@ kernel void s1_9_heal_apply(texture2d<float, access::read> src [[texture(0)]],
         float3 s4 = samp.sample(kHealSampler, q / size).rgb;
 
         if (spot.b.w < 0.5 || redeye) {
-            bool frequency = (p.c.x > 0.5) && spot.b.w < 0.5;
+            bool frequency = (p.d.x > 0.5) && p.d.y < 0.5 && spot.b.w < 0.5;
+            HealStatU st = stats[s];
             if (frequency) {
-                // 257 C0 — frequency separation. `low` holds the **horizontal** half of
-                // gaussian((target − source)·outside) and gaussian(outside) (rgb = the first, a =
-                // the second), written by `s1_9_heal_lowpass`; this finishes the vertical half and
-                // divides (normalized convolution = the membrane interpolation).
-                //
-                // Ported from LightCraft (MIT) — crates/pipeline/src/spots.rs, heal branch.
-                // https://github.com/lightcraft/lightcraft — `low = gaussian(diff, σ) /
-                // max(gaussian(outside, σ), 1e-4); out = source + low`, σ = max(r·0.6, 1).
-                float sigma = max(p.c.y, 1.0);
-                int radius = int(ceil(3.0 * sigma));
-                int2 origin = int2(round(p.c.zw));
-                int2 l = int2(gid) - origin;
-                int lw = int(low.get_width()) - 1;
-                int lh = int(low.get_height()) - 1;
-                float3 dsum = float3(0.0);
-                float msum = 0.0;
-                float inv = 1.0 / (2.0 * sigma * sigma);
-                for (int j = -radius; j <= radius; ++j) {
-                    int yy = clamp(l.y + j, 0, lh);
-                    float4 h = low.read(uint2(uint(clamp(l.x, 0, lw)), uint(yy)));
-                    float wgt = exp(-float(j * j) * inv);
-                    dsum += h.rgb * wgt;
-                    msum += h.a * wgt;
+                // 607c ② — LightCraft's detail gain: the source keeps its own detail, but its finest
+                // amplitude is matched to the detail around the spot (the scalar is computed once per
+                // spot in `s1_9_heal_stats`). This is the step that keeps a textured blemish from
+                // landing as a flat block when the source's grain is stronger or weaker than its new
+                // surroundings.
+                float gain = st.d0.w;
+                if (!(gain > 0.0)) { gain = 1.0; }
+                if (abs(gain - 1.0) > 1e-3) {
+                    float3 base = heal_blur_sample(samp, size, q);
+                    s4 += (gain - 1.0) * (s4 - base);
                 }
-                s4 += dsum / max(msum, 1e-4);
-            } else {
-                // heal / redeye — add the plane. (u, v) is the offset **inside the disk**, in radii, so
-                // the plane reproduces the rim's own mean and gradient where the blend hands over.
-                // 607 — the second harmonic (n = 2) rides on top of it: `u² − v²` / `2uv` are the
-                // Poisson `t²` extension of the rim's cos 2θ / sin 2θ, so a curved boundary is
-                // followed instead of being cut at the first harmonic.
-                float2 uv = rel / r;
-                float2 uv2 = float2(uv.x * uv.x - uv.y * uv.y, 2.0 * uv.x * uv.y);
-                HealStatU st = stats[s];
-                s4.r += st.c0.x + st.c0.y * uv.x + st.c0.z * uv.y
-                      + st.d0.x * uv2.x + st.d0.y * uv2.y;
-                s4.g += st.c1.x + st.c1.y * uv.x + st.c1.z * uv.y
-                      + st.d1.x * uv2.x + st.d1.y * uv2.y;
-                s4.b += st.c2.x + st.c2.y * uv.x + st.c2.z * uv.y
-                      + st.d2.x * uv2.x + st.d2.y * uv2.y;
             }
+            // The smooth low frequency is the n ≤ 2 boundary harmonic (607), fitted on the blurred
+            // ring under 607c. (u, v) is the offset **inside the disk**, in radii, so the carrier
+            // reproduces the rim's own mean, gradient and cos 2θ / sin 2θ content where the blend
+            // hands over. The 1792ae6a test path writes zeros for the n = 2 fields, which is exactly
+            // that commit's `[1, u, v]` plane.
+            float2 uv = rel / r;
+            float2 uv2 = float2(uv.x * uv.x - uv.y * uv.y, 2.0 * uv.x * uv.y);
+            s4.r += st.c0.x + st.c0.y * uv.x + st.c0.z * uv.y
+                  + st.d0.x * uv2.x + st.d0.y * uv2.y;
+            s4.g += st.c1.x + st.c1.y * uv.x + st.c1.z * uv.y
+                  + st.d1.x * uv2.x + st.d1.y * uv2.y;
+            s4.b += st.c2.x + st.c2.y * uv.x + st.c2.z * uv.y
+                  + st.d2.x * uv2.x + st.d2.y * uv2.y;
         }
 
         if (redeye) {

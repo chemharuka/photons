@@ -252,6 +252,14 @@ public struct RenderOptions: Sendable {
     /// hardcoded. Never part of a key.
     public var healFrequencySeparation: Bool?
 
+    /// **Tests only.** Run S1.9 with the exact `1792ae6a` arithmetic — the true old baseline: an
+    /// `n ≤ 1` boundary plane, the document's `feather` used directly as the ramp (no 3 px cap), no
+    /// frequency split and no detail gain. `HealBrush607RealPhotoTests` renders the same six cells
+    /// through this path, so "better than the old implementation" is measured against the old kernel
+    /// rather than against a later build wearing the old name. Never set by the app, never part of a
+    /// key.
+    public var healLegacy1792: Bool
+
     /// **Tests only.** Read the 1 × 1 airlight texture back to the CPU after the frame, into
     /// `RenderGraph.lastDehazeAirlight` (117's acceptance needs to compare the estimated `A` with the
     /// synthetic veil). The shipped path never reads it back: `s1_9_dehaze_apply` samples the texture
@@ -325,6 +333,7 @@ public struct RenderOptions: Sendable {
                 healWithoutBoundaryMatch: Bool = false,
                 healFullCanvasDispatch: Bool = false,
                 healFrequencySeparation: Bool? = nil,
+                healLegacy1792: Bool = false,
                 probesDehazeAirlight: Bool = false,
                 legacyDehazePerChannel: Bool = false,
                 legacyDehazeBlockVeil: Bool = false,
@@ -350,6 +359,7 @@ public struct RenderOptions: Sendable {
         self.healWithoutBoundaryMatch = healWithoutBoundaryMatch
         self.healFullCanvasDispatch = healFullCanvasDispatch
         self.healFrequencySeparation = healFrequencySeparation
+        self.healLegacy1792 = healLegacy1792
         self.probesDehazeAirlight = probesDehazeAirlight
         self.legacyDehazePerChannel = legacyDehazePerChannel
         self.legacyDehazeBlockVeil = legacyDehazeBlockVeil
@@ -1176,6 +1186,8 @@ private struct HealParamsU {
     // 257 frequency separation: on (1/0), gaussian sigma (source px), lowpass origin.xy. All zero
     // when the switch is off, which is the pre-257 uniform byte for byte.
     var c: SIMD4<Float>
+    // 607c: x = frequency separation (1) / plane (0); y = the test-only 1792ae6a arithmetic.
+    var d: SIMD4<Float>
 }
 
 /// The fitted boundary correction, one record per spot (`HealStatU` in the kernel).
@@ -4195,14 +4207,16 @@ public final class RenderGraph {
 
     // MARK: - S1.9 — 修复 / 克隆 (078 P0-1, 249 source space)
 
-    /// 257 — the compile-time heal algorithm. `false` keeps S1.9's pre-257 **plane** correction
-    /// (mean + first harmonic on the rim); `true` runs the LightCraft-style **frequency separation**
-    /// (`Kernels/s1_9_heal.metal`, and the MIT note there). One place, so a test can A/B the two
-    /// paths through `RenderOptions.healFrequencySeparation` without a second copy of the decision.
+    /// 257 — the compile-time heal algorithm. `true` runs the LightCraft-style **frequency split**
+    /// (`Kernels/s1_9_heal.metal`, and the MIT note there): the source's detail (scale-matched to its
+    /// surroundings) plus the target ring's smooth n ≤ 2 low frequency. `false` keeps the pre-257
+    /// plane-only correction. One place, so a test can A/B the two paths through
+    /// `RenderOptions.healFrequencySeparation` without a second copy of the decision.
     ///
-    /// Default **off** until the boundary acceptance is measured on both paths; the switch moves the
-    /// pixels, so it is not in any cache key (a cached frame is only ever reused for the same graph).
-    public static let healFrequencySeparation = false
+    /// 607c — this ships **on**: the frequency split plus LightCraft V14's blurred boundary values
+    /// and detail gain is what removes a textured blemish's visible trace, and the six-cell real
+    /// photo gate in `HealBrush607RealPhotoTests` measures it against the true `1792ae6a` baseline.
+    public static let healFrequencySeparation = true
 
     /// The spot list as the kernel reads it, in **S1 source pixels** (249).
     ///
@@ -4295,10 +4309,17 @@ public final class RenderGraph {
         let canvas = sourceSize
         let spots = healSpotU(edit)
         let boundary: Float = options.healWithoutBoundaryMatch ? 0 : 1
-        let frequency = options.healFrequencySeparation ?? RenderGraph.healFrequencySeparation
+        let frequencyFlag = options.healFrequencySeparation ?? RenderGraph.healFrequencySeparation
+        // 607c — with the frequency split off the kernel runs the **true 1792ae6a** arithmetic
+        // (n ≤ 1 plane, the document feather, no detail gain), so the reverse gate measures the old
+        // implementation rather than a later build wearing its name. The explicit test flag forces
+        // the same path even if the compile-time default is on.
+        let legacy = options.healLegacy1792 || !frequencyFlag
+        let frequency = frequencyFlag && !legacy
         var params = HealParamsU(a: SIMD4(0, 0, Float(canvas.width), Float(canvas.height)),
                                  b: SIMD4(Float(spots.count), boundary, 0, 0),
-                                 c: SIMD4(0, 0, 0, 0))
+                                 c: SIMD4(0, 0, 0, 0),
+                                 d: SIMD4(frequency ? 1 : 0, legacy ? 1 : 0, 0, 0))
         let apply = try kernels.pipeline(file: "s1_9_heal", function: "s1_9_heal_apply")
         guard !spots.isEmpty else {
             // Not reachable through `pipeline(hasHeal:)` — a stage with no spot does not exist — but a
@@ -4384,50 +4405,21 @@ public final class RenderGraph {
             return
         }
 
-        // C0 — frequency separation, spots applied in document order to the output. The scratch
-        // holds the whole source so the apply pass can write the same source coordinates it reads;
-        // only the bbox is folded back after each spot.
+        // C0 — spots applied in document order to the output. The scratch holds the whole source so
+        // the apply pass can write the same source coordinates it reads; only the bbox is folded back
+        // after each spot.
         //
-        // Ported from LightCraft (MIT) — crates/pipeline/src/spots.rs, heal branch. σ = max(r·0.6, 1)
-        // is the one Swift constant; the two Gaussians and the division live in `s1_9_heal.metal`.
+        // 607c — the low frequency is the blurred n ≤ 2 boundary harmonic computed in
+        // `s1_9_heal_stats` (no second Gaussian pass); the high frequency is the source's, scaled by
+        // the per-spot detail gain. Both live in the apply pass now.
+        //
         // 588 — the scratch receives the apply pass's output and is blitted back into `out`, so it
         // must share `out`'s format for the same reason the frame seed does.
         let scratchTexture = try pool.obtain(canvas, format: out.pixelFormat)
-        let lowpass = try kernels.pipeline(file: "s1_9_heal", function: "s1_9_heal_lowpass")
         for (i, spot) in spots.enumerated() {
             guard let box = healBBox(spot, canvas: canvas) else { continue }
-            let isHeal = spot.b.w < 0.5
             var p = params
             p.b = SIMD4(1, boundary, Float(box.x), Float(box.y))
-            var low: MTLTexture?
-
-            if isHeal {
-                let sigma = max(Double(spot.a.z) * 0.6, 1)
-                let radius = Int((3 * sigma).rounded(.up))
-                // The horizontal pass needs a row above and below the bbox for the vertical one.
-                let hy0 = max(0, box.y - radius)
-                let hy1 = min(canvas.height, box.y + box.height + radius)
-                let hSize = ImageSize(width: box.width, height: max(1, hy1 - hy0))
-                let h = try scratch("heal-lowpass", width: hSize.width, height: hSize.height,
-                                    format: .rgba16Float)
-                var hp = p
-                hp.b = SIMD4(1, boundary, 0, 0)
-                hp.c = SIMD4(1, Float(sigma), Float(box.x), Float(hy0))
-                var one = spot
-                guard let e = cb.makeComputeCommandEncoder() else { throw RenderError.commandBufferFailed }
-                e.setComputePipelineState(lowpass)
-                e.setTexture(out, index: 0)   // target: the output as previous spots left it
-                e.setTexture(src, index: 1)   // source patch: always the input
-                e.setTexture(h, index: 2)
-                e.setBytes(&one, length: MemoryLayout<HealSpotU>.stride, index: 0)
-                e.setBytes(&hp, length: MemoryLayout<HealParamsU>.stride, index: 1)
-                dispatchThreads(e, lowpass, hSize)
-                e.endEncoding()
-                low = h
-                p.c = SIMD4(1, Float(sigma), Float(box.x), Float(hy0))
-            } else {
-                p.c = SIMD4(0, 0, 0, 0)
-            }
 
             var one = spot
             guard let e = cb.makeComputeCommandEncoder() else { throw RenderError.commandBufferFailed }
@@ -4435,7 +4427,7 @@ public final class RenderGraph {
             e.setTexture(out, index: 0)          // target
             e.setTexture(scratchTexture, index: 1)
             e.setTexture(src, index: 2)          // source
-            e.setTexture(low ?? src, index: 3)   // the lowpass, or the unused slot
+            e.setTexture(src, index: 3)          // the unused lowpass slot
             e.setBytes(&one, length: MemoryLayout<HealSpotU>.stride, index: 0)
             e.setBytes(&p, length: MemoryLayout<HealParamsU>.stride, index: 1)
             e.setBuffer(statBuffer, offset: i * stride, index: 2)
