@@ -613,9 +613,14 @@ extension HealSpot {
 
         let cx = center.x * Double(w)
         let cy = center.y * Double(h)
-        // The rim the kernel fits lives at `r`; if that circle is not on the picture there is nothing
-        // to fit and nothing to search.
-        guard cx - r >= 0, cx + r <= Double(w), cy - r >= 0, cy + r <= Double(h) else {
+        // The rim the kernel fits lives at `r`, but the measurement rings reach `1.47r` and the
+        // source patch spans `1.5r`. What the search cannot measure on the picture it must not
+        // pretend to have measured: a spot closer than that to any edge is refused by name (the
+        // clamped sample is already not a source, per the section comment above), never scored
+        // with an off-picture texel. `ringReach` is the single definition of that reach.
+        let ringReach = 1.5 * r
+        guard cx - ringReach >= 0, cx + ringReach <= Double(w),
+              cy - ringReach >= 0, cy + ringReach <= Double(h) else {
             return .skipped(radius: radius)
         }
 
@@ -630,8 +635,12 @@ extension HealSpot {
 
             /// Luminance of one texel, straight from the decoded buffer — the only way this function
             /// reads the picture, so the search cannot see a different picture than the renderer.
+            /// Returns `nil` off the picture: `rounded()` can still land on `x == w` / `y == h` even
+            /// when the centre and nominal radius are inside, so this guard is the last line, not a
+            /// decoration on the gates above.
             @inline(__always)
-            func luma(_ x: Int, _ y: Int) -> Double {
+            func luma(_ x: Int, _ y: Int) -> Double? {
+                guard x >= 0, x < w, y >= 0, y < h else { return nil }
                 let o = (y * w + x) * 4
                 return 0.2126 * Double(HealSpot.halfToFloat(buf[o].bitPattern))
                     + 0.7152 * Double(HealSpot.halfToFloat(buf[o + 1].bitPattern))
@@ -651,9 +660,8 @@ extension HealSpot {
                     let ay = Int(yBase + 0.3 * cellPx)
                     let bx = Int(xBase + 0.7 * cellPx)
                     let by = Int(yBase + 0.7 * cellPx)
-                    guard ax >= 0, ax < w, bx >= 0, bx < w,
-                          ay >= 0, ay < h, by >= 0, by < h else { continue }
-                    coarse[j * gw + i] = 0.5 * (luma(ax, ay) + luma(bx, by))
+                    guard let a = luma(ax, ay), let b = luma(bx, by) else { continue }
+                    coarse[j * gw + i] = 0.5 * (a + b)
                 }
             }
 
@@ -669,9 +677,9 @@ extension HealSpot {
             var dstRing: [Double] = []
             var seen = Set<Int>()
             for v in 0..<cells {
-                let oy = -1.5 * r + (Double(v) + 0.5) * cellPx
+                let oy = -ringReach + (Double(v) + 0.5) * cellPx
                 for u in 0..<cells {
-                    let ox = -1.5 * r + (Double(u) + 0.5) * cellPx
+                    let ox = -ringReach + (Double(u) + 0.5) * cellPx
                     let len = (ox * ox + oy * oy).squareRoot()
                     // The ring is the annulus just outside the disk: `r … 1.45r`, one cell wide.
                     guard len >= 1.00 * r, len <= 1.45 * r else { continue }
@@ -714,7 +722,7 @@ extension HealSpot {
             // 3. The 2r…4r band: 7 radii × 48 angles.
             let radialSteps = 7
             let angularSteps = 48
-            let patch = 1.5 * r
+            let patch = ringReach
             // 607 — the dc term (see `HealSourceSearchOptions.dcPenalty`). Squared so the candidate
             // score stays a variance, like the plane-corrected rms residual it is added to.
             //
@@ -772,7 +780,7 @@ extension HealSpot {
                 // Spec §3: a centre closer than 1.5r would put the source disk on the defect. With
                 // this schedule it is never true; kept as a hard condition so a change to the
                 // schedule cannot silently reintroduce the overlap.
-                guard d >= 1.5 * r else { continue }
+                guard d >= ringReach else { continue }
                 for angular in 0..<angularSteps {
                     let theta = 2.0 * Double.pi * Double(angular) / Double(angularSteps)
                     let px = cx + d * cos(theta)
@@ -889,8 +897,12 @@ extension HealSpot {
                         let theta = 2.0 * Double.pi * Double(a) / Double(angles)
                         let ux = cos(theta)
                         let vy = sin(theta)
-                        let dst = luma(Int((cx + rr * ux).rounded()), Int((cy + rr * vy).rounded()))
-                        let src = luma(Int((px + rr * ux).rounded()), Int((py + rr * vy).rounded()))
+                        guard let dst = luma(Int((cx + rr * ux).rounded()),
+                                             Int((cy + rr * vy).rounded())),
+                              let src = luma(Int((px + rr * ux).rounded()),
+                                             Int((py + rr * vy).rounded())) else {
+                            return .infinity
+                        }
                         let diff = dst - src
                         s0 += diff
                         s1 += diff * ux
@@ -923,7 +935,6 @@ extension HealSpot {
                     seedY = py - candidate.py
                 }
                 // A moved centre still has to hold the whole ring on the picture.
-                let ringReach = 1.5 * r
                 guard px - ringReach >= 0, px + ringReach <= Double(w),
                       py - ringReach >= 0, py + ringReach <= Double(h) else { continue }
 
@@ -950,8 +961,12 @@ extension HealSpot {
                         let theta = 2.0 * Double.pi * Double(a) / Double(angularCount)
                         let ux = cos(theta)
                         let vy = sin(theta)
-                        let dst = luma(Int((cx + rr * ux).rounded()), Int((cy + rr * vy).rounded()))
-                        let src = luma(Int((px + rr * ux).rounded()), Int((py + rr * vy).rounded()))
+                        guard let dst = luma(Int((cx + rr * ux).rounded()),
+                                             Int((cy + rr * vy).rounded())),
+                              let src = luma(Int((px + rr * ux).rounded()),
+                                             Int((py + rr * vy).rounded())) else {
+                            return (.infinity, 0)
+                        }
                         let diff = dst - src
                         s0 += diff
                         s1 += diff * ux

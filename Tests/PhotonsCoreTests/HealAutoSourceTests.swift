@@ -286,6 +286,13 @@ final class HealAutoSourceTests: XCTestCase {
     /// needs `2r` of distance plus its own `1.5r` patch, i.e. 280 px of room from a centre that is
     /// 100 px from every edge. Every candidate runs off the picture, the sampler would clamp, and a
     /// clamped source is not a source the user can see. Refused by name, `(2r, 0)` returned.
+    ///
+    /// **608 — the refusal now happens one step earlier, and for a stronger reason.** The measurement
+    /// ring reaches `1.47r` (the candidate guard is `1.5r`), so a centre 100 px from the edge cannot
+    /// be measured at all on an `r = 80 px` spot: `searchSource` refuses the whole band
+    /// (`.searchSkipped`) instead of scoring candidates that all run off the picture. The
+    /// intent of this case — 「放不下源就具名拒绝，绝不拿画面外的样本评分」 — is unchanged; only the
+    /// name of the refusal moved, and `examined == 0` still proves nothing was scored.
     func testCRejectsABandWithNowhereToPutASource() {
         let width = 200, height = 200
         let radius = 0.4
@@ -305,7 +312,8 @@ final class HealAutoSourceTests: XCTestCase {
         print("C2 search: status=\(result.status.rawValue) examined=\(result.examined) "
               + "accepted=\(result.accepted) offset=\(result.offset.x),\(result.offset.y)")
 
-        XCTAssertEqual(result.status, .noCandidateAccepted, "没有任何位置放得下整块源，必须具名拒绝")
+        XCTAssertEqual(result.status, .searchSkipped,
+                       "608: 1.5r 的测量环在 200×200/r=0.4 上本身就放不下，整带具名拒绝（比旧口径更早）")
         XCTAssertEqual(result.offset.x.bitPattern, legacy.x.bitPattern)
         XCTAssertEqual(result.offset.y.bitPattern, legacy.y.bitPattern)
         XCTAssertEqual(result.accepted, 0)
