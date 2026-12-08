@@ -175,7 +175,9 @@ public struct HealSpot: Sendable, Equatable, Codable, Hashable, Identifiable {
     /// turn does not move it: the spot is anchored to the pixels, not to the frame.
     public var center: NormalizedPoint
     /// Radius, in **S1 short-edge units** (`HealSpot.radiusRange`). `0.02` is 2 % of the short edge —
-    /// about 32 px on a 4.1 Mpx frame, which is a blemish and not a subject.
+    /// about 32 px on a 4.1 Mpx frame, which is a blemish and not a subject. 610 does not change this
+    /// stored unit: the card's default moved to 24 **points** (`CatalogSession.defaultHealRadiusPoints`)
+    /// and a document-side 150 px cap clamps the fraction for the ingested frame.
     public var radius: Double
     /// Where the texture comes from, as an S1 **pixel offset in short-edge units** (the same unit as
     /// `radius`, so 「偏移一个半径」 is `(radius, 0)`). Signed, and may leave the photograph — the
@@ -243,6 +245,10 @@ public struct HealSpot: Sendable, Equatable, Codable, Hashable, Identifiable {
     /// kernel's `t = |p − c| / r`), and `0.5` is the ceiling of "this is still a *spot*".
     public static let radiusRange: ClosedRange<Double> = 0.002 ... 0.5
 
+    /// The legacy document fallback (2 % of the short edge ≈ 32 px on a 4.1 Mpx frame). 610 keeps it:
+    /// old blobs already store their own fraction, and the UI default is a **view** number
+    /// (`CatalogSession.defaultHealRadiusPoints = 24 pt`), not this spelling. On a 4000-px short edge
+    /// at 100 % on a 2× screen 24 pt is 48 px, i.e. 0.012 of the short edge.
     public static let defaultRadius = 0.02
     public static let defaultFeather = 0.35
     public static let defaultOpacity = 1.0
