@@ -36,6 +36,9 @@ extension CatalogSession {
     /// the 90° turn). 249 moved this from frame-normalised coordinates; the caller
     /// (`LoupeController.addHealSpot`) performs the view → S1 inverse.
     ///
+    /// **611** — that inverse is `HealSourceMapping`, the same value the brush ring draws with
+    /// (`FrameTransform` + S0's DNG warp/CA), so a click and the circle over it cannot disagree.
+    ///
     /// One snapshot per spot: the click is one action, so ⌘Z takes the whole thing back in one press.
     /// Returns `nil` when the document is full or the point is outside S1, so a stray click on the
     /// letterbox does not mint a history row.
@@ -69,6 +72,11 @@ extension CatalogSession {
         guard let landed else { return nil }
         commitEdit(label: Loc.t("修复"), coalesce: false)
         selectedHealSpotID = landed.id
+        // 609 — the next click inherits this spot's **screen** size. This is placement state, not a
+        // camera-derived value: a later zoom neither rewrites it nor rewrites any spot's radius.
+        if let shortEdge = healPhotoShortEdgePoints?(), shortEdge.isFinite, shortEdge > 0 {
+            lastHealSizePoints = landed.clampedRadius * shortEdge
+        }
         setLastHealSource(source)
         return landed
     }
@@ -94,6 +102,11 @@ extension CatalogSession {
         // 610 — the card row and the canvas' wheel/keys both land here; the 150 px document cap is
         // what keeps a 25 % drag from writing a hundreds-of-pixels radius.
         let clamped = cappedHealRadius(radius)
+        // 609 — an explicit user size write (row slider / wheel / keys) also remembers the spot's
+        // screen size for the next placement. Camera/projection changes never call this door.
+        if let shortEdge = healPhotoShortEdgePoints?(), shortEdge.isFinite, shortEdge > 0 {
+            lastHealSizePoints = clamped * shortEdge
+        }
         guard commitSearch else {
             applyEdit { $0.healSpots[index].radius = clamped }
             if commit { commitEdit(label: Loc.t("修复 半径")) }
@@ -107,7 +120,7 @@ extension CatalogSession {
                                                center: edit.healSpots[index].center,
                                                radius: clamped)
             searched = result
-            // A failed search keeps the old offset — the same rule `setHealRadiusPoints` uses.
+            // A failed search keeps the old offset — the same rule the drag-tick path uses.
             if result.status == .found { offset = result.offset }
         }
         applyEdit {

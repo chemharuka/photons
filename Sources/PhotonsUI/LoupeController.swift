@@ -1557,11 +1557,14 @@ public final class LoupeController: NSViewController, HeadroomSource {
         // 247 — the ring is view state plus the selected spot's radius. It has its own signal so a
         // radius tick never reaches the render path; the picture only re-renders when the spot's own
         // document change bumps `editRevision`, exactly as it did before the ring existed.
+        // 609 — `lastHealSizePoints` is the next-click size; it is read so a placement/row-slider
+        // write refreshes the ring too.
         bridge.observe({ [weak self] in
             _ = self?.session?.healTool
             _ = self?.session?.selectedHealSpotID
             _ = self?.session?.healRadius
             _ = self?.session?.healRadiusPoints
+            _ = self?.session?.lastHealSizePoints
             _ = self?.session?.editRevision
         }, { [weak self] in
             self?.refreshHealRing()
