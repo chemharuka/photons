@@ -348,6 +348,12 @@ public enum HealBrush607 {
     /// 610 reverse gate — `true` removes the document-side 150 px radius cap, so the acceptance's
     /// `testTheRadiusIsCappedInDocumentSpace` goes red. **Never true in the app.**
     public static var noDocumentCap = false
+
+    /// 610 §6.2 reverse gate — `true` makes the ring read the screen preset (`lastHealSizePoints`)
+    /// instead of the selected spot's own `radius`. The ring then stays a constant number of points
+    /// while zoom changes, and `testAnExistingSpotKeepsItsSourceAreaAcrossZoom` goes red on the ring
+    /// proportionality half. **Never true in the app**: the shipped ring already follows the spot.
+    public static var ringUsesPreset = false
 }
 
 /// The one and only source of truth for the workspace.
