@@ -1287,13 +1287,33 @@ extension LoupeController {
     /// View point → normalised **uncropped source** coordinates, which is the space every mask
     /// parameter lives in (§2/§4): the crop, the straighten angle and the flips are undone here, so
     /// the same stroke is the same shape at fit, at 1:1 and at 8:1.
+    ///
+    /// **611 — one map for the landing point and the ring.** The walk is `HealSourceMapping`, i.e.
+    /// `FrameTransform.viewPointToSource` (crop · straighten · flip · quarter turn · keystone/include
+    /// shear/aspect) plus S0's two radial sample terms (DNG warp/CA). The old spelling is retained
+    /// only as a fallback for a projection built without a `FrameTransform` (a legacy test mapping).
     public func normalizedSourcePoint(forViewPoint point: CGPoint) -> NormalizedPoint? {
+        if let mapped = healSourceMapping()?.turnedSourcePoint(forViewPoint: point) {
+            return mapped
+        }
         guard let framing = framing() else { return nil }
         let p = framing.mapping(of: viewState)
             .sourcePoint(viewX: Double(point.x) * backingScale,
                          viewY: Double(point.y) * backingScale)
         guard p.x.isFinite, p.y.isFinite else { return nil }
         return NormalizedPoint(p.x / max(framing.sourceWidth, 1), p.y / max(framing.sourceHeight, 1))
+    }
+
+    /// 611 — the one source ↔ canvas map both the heal click and the brush ring read. `nil` only
+    /// when there is no projection yet (a legacy `LoupeMapping` without its `FrameTransform`).
+    func healSourceMapping() -> HealSourceMapping? {
+        guard let framing = framing(),
+              let transform = framing.mapping(of: viewState).transform else { return nil }
+        return HealSourceMapping(
+            transform: transform,
+            backingScale: backingScale,
+            lensProfile: frameState.graph?.lensProfileForSourceMapping,
+            optics: session?.edit.optics ?? .identity)
     }
 
     /// 2026-10-28 (078 P0-1) — one click, one spot. **249:** the click is mapped to **S1 source
@@ -1424,6 +1444,12 @@ extension LoupeController {
 
     /// Redraw the ring from the current radius and pointer. Pure overlay work: no render request,
     /// no decode, no history.
+    ///
+    /// **611 — the ring is the image of the source-space circle, not a screen circle.** The pointer
+    /// is mapped to the source with the same `HealSourceMapping` a click uses, 64 points around the
+    /// brush disk are pushed back through S0's forward walk, and the resulting polygon is what the
+    /// overlay strokes. A pure rotation/mirror/turn leaves that polygon a circle; a keystone, shear
+    /// or aspect makes it the ellipse the pixels actually follow.
     func refreshHealRing() {
         // 587 — `viewPoint → canvasPoint` is the event's `convert(_:from: nil)`, already applied when
         // `pointerMoved(to:)` stored `pointerCanvasPoint`: both sides are view points, y **down**.
@@ -1431,11 +1457,19 @@ extension LoupeController {
         // stored point is used as-is — one conversion, no `height - y`.
         guard session?.healTool == true,
               let point = pointerCanvasPoint,
-              let radius = healRingRadiusInPoints else {
+              let radius = healRingRadiusInPoints,
+              let mapping = healSourceMapping(),
+              let center = mapping.turnedSourcePoint(forViewPoint: point) else {
             canvasView.brushRing.hide()
             return
         }
-        canvasView.brushRing.show(center: point, diameter: CGFloat(radius * 2))
+        let fraction = selectedHealSpot?.clampedRadius ?? session?.healPresetRadius ?? 0
+        let polygon = mapping.ringPolygonInViewPoints(center: center, radius: fraction)
+        guard polygon.count >= 3 else {
+            canvasView.brushRing.hide()
+            return
+        }
+        canvasView.brushRing.show(center: point, diameter: CGFloat(radius * 2), polygon: polygon)
     }
 
     /// The card's 0.5…8 pt slider → short-edge units through the **live projection**, so 3 pt is
