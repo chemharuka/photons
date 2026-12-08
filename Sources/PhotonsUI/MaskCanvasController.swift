@@ -36,6 +36,9 @@ extension CatalogSession {
     /// the 90° turn). 249 moved this from frame-normalised coordinates; the caller
     /// (`LoupeController.addHealSpot`) performs the view → S1 inverse.
     ///
+    /// **611** — that inverse is `HealSourceMapping`, the same value the brush ring draws with
+    /// (`FrameTransform` + S0's DNG warp/CA), so a click and the circle over it cannot disagree.
+    ///
     /// One snapshot per spot: the click is one action, so ⌘Z takes the whole thing back in one press.
     /// Returns `nil` when the document is full or the point is outside S1, so a stray click on the
     /// letterbox does not mint a history row.

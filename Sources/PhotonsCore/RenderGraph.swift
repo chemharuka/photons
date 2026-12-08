@@ -1591,6 +1591,10 @@ public final class RenderGraph {
     /// aspect are all expressed in this frame, never in the stored-buffer frame. For `.up` — every
     /// file this build has ever decoded — `oriented()` is `self` and nothing is copied.
     public let sourceSize: ImageSize
+    /// 611 — the lens profile this graph's source was decoded with, for the canonical-source map
+    /// (`HealSourceMapping`). Read-only and intentionally narrow: the ring and the landing point
+    /// need the same 097 warp S0 applies, and the graph is the one object that already holds it.
+    public var lensProfileForSourceMapping: LensProfile? { input.lensProfile }
     /// The orientation that ingestion resolved, kept so the render key can name it.
     public let orientation: ImageOrientation
 
