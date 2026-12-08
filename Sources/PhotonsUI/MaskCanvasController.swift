@@ -70,6 +70,11 @@ extension CatalogSession {
         guard let landed else { return nil }
         commitEdit(label: Loc.t("修复"), coalesce: false)
         selectedHealSpotID = landed.id
+        // 609 — the next click inherits this spot's **screen** size. This is placement state, not a
+        // camera-derived value: a later zoom neither rewrites it nor rewrites any spot's radius.
+        if let shortEdge = healPhotoShortEdgePoints?(), shortEdge.isFinite, shortEdge > 0 {
+            lastHealSizePoints = landed.clampedRadius * shortEdge
+        }
         setLastHealSource(source)
         return landed
     }
@@ -94,6 +99,11 @@ extension CatalogSession {
         guard let index = edit.healSpots.firstIndex(where: { $0.id == id }) else { return }
         let clamped = min(max(radius, HealSpot.radiusRange.lowerBound),
                           HealSpot.radiusRange.upperBound)
+        // 609 — an explicit user size write (row slider / wheel / keys) also remembers the spot's
+        // screen size for the next placement. Camera/projection changes never call this door.
+        if let shortEdge = healPhotoShortEdgePoints?(), shortEdge.isFinite, shortEdge > 0 {
+            lastHealSizePoints = clamped * shortEdge
+        }
         guard commitSearch else {
             applyEdit { $0.healSpots[index].radius = clamped }
             if commit { commitEdit(label: Loc.t("修复 半径")) }
@@ -107,7 +117,7 @@ extension CatalogSession {
                                                center: edit.healSpots[index].center,
                                                radius: clamped)
             searched = result
-            // A failed search keeps the old offset — the same rule `setHealRadiusPoints` uses.
+            // A failed search keeps the old offset — the same rule the drag-tick path uses.
             if result.status == .found { offset = result.offset }
         }
         applyEdit {

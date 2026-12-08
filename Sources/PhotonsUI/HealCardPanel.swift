@@ -129,23 +129,6 @@ public struct HealCardPanel: View {
             }
             if session.healToolMode == .redeye {
                 redEyeControls
-            } else {
-                // 607 — the preset is in **points**, and it is the size the next click draws. Changing
-                // it with a spot selected refinds that spot's source at the new radius; with nothing
-                // selected it is view state only.
-                HStack(spacing: 6) {
-                    Text(Loc.t("大小"))
-                        .font(.system(size: 10))
-                        .foregroundStyle(.secondary)
-                    Slider(value: presetRadiusBinding,
-                           in: CatalogSession.healRadiusPointsRange)
-                        .controlSize(.mini)
-                        .accessibilityIdentifier("inspector.heal.radius")
-                    Text(String(format: "%.0f pt", session.healRadiusPoints))
-                        .font(.system(size: 9, design: .monospaced))
-                        .foregroundStyle(.secondary)
-                        .frame(width: 44, alignment: .trailing)
-                }
             }
             Toggle(Loc.t("自动取源"), isOn: Binding(get: { session.autoHealSource },
                                             set: { session.autoHealSource = $0 }))
@@ -278,6 +261,7 @@ public struct HealCardPanel: View {
                        if !editing { session.refindHealSource(for: spot.id) }
                    })
             .controlSize(.mini)
+            .accessibilityIdentifier("inspector.heal.spotRadius")
             Text(String(format: "%.0f pt", pointRadius(of: spot)))
                 .font(.system(size: 9, design: .monospaced))
                 .foregroundStyle(.secondary)
@@ -310,14 +294,11 @@ public struct HealCardPanel: View {
                           shortEdge.isFinite, shortEdge > 0 else { return }
                     // 607 §5.2 — a drag tick writes the radius only; `refindHealSource` on release
                     // does the one search + one history row.
+                    // 609 — the slider shows **view points**; `setHealRadius` converts to short-edge
+                    // units and remembers this screen size for the next placement.
                     session.setHealRadius(points / shortEdge, for: spot.id,
                                           commitSearch: false, commit: false)
                 })
-    }
-
-    private var presetRadiusBinding: Binding<Double> {
-        Binding(get: { session.healRadiusPoints },
-                set: { session.setHealRadiusPoints($0) })
     }
 
     /// One line of truth about where the last new spot's source came from — the search never
