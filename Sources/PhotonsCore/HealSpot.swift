@@ -723,6 +723,54 @@ extension HealSpot {
             let radialSteps = 7
             let angularSteps = 48
             let patch = ringReach
+            // 607 — the dc term (see `HealSourceSearchOptions.dcPenalty`). Squared so the candidate
+            // score stays a variance, like the plane-corrected rms residual it is added to.
+            //
+            // The mean is read on the **boundary ring itself** (radius `r`), not on the wider
+            // 1…1.45r rank ring: the kernel's `a₀` is the mean of `d − s` over `∂Ω`, so only a
+            // source whose mean at `r` matches the destination's leaves `a₀ ≈ 0`. It reads the
+            // already-built coarse grid, so the whole term is a few dozen array lookups per
+            // candidate rather than new texture samples — the search's stated cost budget does not
+            // move (`HealAutoSourceTests.testDCost`).
+            let dcWeight = max(0, options.dcPenalty)
+            let dcAngles = 48
+            var dcOffsets: [Int] = []
+            var dcSeen = Set<Int>()
+            var dstDCSum = 0.0, dstDCN = 0.0
+            for a in 0..<dcAngles {
+                let theta = 2.0 * Double.pi * Double(a) / Double(dcAngles)
+                let dx = Int((r * cos(theta) / cellPx).rounded())
+                let dy = Int((r * sin(theta) / cellPx).rounded())
+                let key = (dx + 512) * 1024 + (dy + 512)
+                guard dcSeen.insert(key).inserted else { continue }
+                let i = originX + dx
+                let j = originY + dy
+                guard i >= 0, i < gw, j >= 0, j < gw else { continue }
+                let value = coarse[j * gw + i]
+                guard !value.isNaN else { continue }
+                dcOffsets.append(dx + dy * gw)
+                dstDCSum += value
+                dstDCN += 1
+            }
+            let dstDC = dstDCN > 0 ? dstDCSum / dstDCN : dstMean
+            func boundaryDC(_ px: Double, _ py: Double) -> Double {
+                guard dcWeight > 0, !dcOffsets.isEmpty else { return 0 }
+                let ci = Int((px - gx) / cellPx)
+                let cj = Int((py - gy) / cellPx)
+                let base = ci + cj * gw
+                let last = gw * gw - 1
+                var sum = 0.0, count = 0.0
+                for offset in dcOffsets {
+                    let index = base + offset
+                    guard index >= 0, index <= last else { continue }
+                    let value = coarse[index]
+                    guard !value.isNaN else { continue }
+                    sum += value
+                    count += 1
+                }
+                guard count > 0 else { return 0 }
+                return dcWeight * abs(sum / count - dstDC)
+            }
             var ranked: [(px: Double, py: Double, d: Double, score: Double)] = []
             ranked.reserveCapacity(radialSteps * angularSteps)
             var examined = 0
@@ -775,6 +823,20 @@ extension HealSpot {
                     // ring's basis is orthogonal: Σu = Σv = Σuv = 0, Σu² = Σv² = N/2.
                     let residual = q2 - s0 * s0 / nD - 2 * s1 * s1 / nD - 2 * s2 * s2 / nD
                     ranked.append((px, py, d, max(0, residual) / nD))
+                }
+            }
+
+            // 607 — fold the dc term into the **rim contenders only**. Scoring every candidate
+            // would cost two thirds of a millisecond more (`HealAutoSourceTests.testDCost` is a
+            // calibrated budget), and a candidate whose rim is far off cannot become the source on
+            // mean alone anyway: the rim still has to be structurally plausible. The bound is the
+            // same order as `alignmentShortlist`, so the cost is flat whoever the picture is.
+            if dcWeight > 0, !ranked.isEmpty {
+                let dcTake = min(ranked.count, max(options.alignmentShortlist * 2, 16))
+                let byRim = ranked.indices.sorted { ranked[$0].score < ranked[$1].score }
+                for index in byRim.prefix(dcTake) {
+                    let dc = boundaryDC(ranked[index].px, ranked[index].py)
+                    ranked[index].score += dc * dc
                 }
             }
 
@@ -940,7 +1002,8 @@ extension HealSpot {
                 guard result.score.isFinite,
                       result.sigma >= HealSpot.contrastFloor,
                       result.sigma >= 0.4 * sigmaD else { continue }
-                let total = result.score + candidate.penalty
+                let dc = boundaryDC(candidate.px, candidate.py)
+                let total = result.score + dc * dc + candidate.penalty
                 survivors.append((candidate.px, candidate.py, candidate.d,
                                   total.squareRoot(), total, result.score))
             }

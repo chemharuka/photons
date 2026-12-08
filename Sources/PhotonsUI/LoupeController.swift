@@ -1265,6 +1265,10 @@ public final class LoupeController: NSViewController, HeadroomSource {
         // (not per frame) keeps this out of the frame path; the box's `image` is read when the user
         // clicks (333: a snapshot, not a bare field — the render queue writes it).
         session.healFrameProvider = { [weak self] in self?.frameState.image?.oriented() }
+        // 607 — the preset is in view points; the conversion to short-edge units needs the photo's
+        // short edge **in points**, which only the live `LoupeFraming` knows. One closure, read at
+        // placement/ring time (not per frame).
+        session.healPhotoShortEdgePoints = { [weak self] in self?.healPhotoShortEdgePoints }
 
         // 045 × 039: the histogram's whole-picture source **is** the backdrop cache — same render,
         // two purposes. `nil` when no backdrop for the current document exists, and always digest
@@ -1557,6 +1561,7 @@ public final class LoupeController: NSViewController, HeadroomSource {
             _ = self?.session?.healTool
             _ = self?.session?.selectedHealSpotID
             _ = self?.session?.healRadius
+            _ = self?.session?.healRadiusPoints
             _ = self?.session?.editRevision
         }, { [weak self] in
             self?.refreshHealRing()

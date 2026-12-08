@@ -1340,11 +1340,25 @@ extension LoupeController {
         return session.edit.healSpots.first { $0.id == id }
     }
 
+    /// 607 — the photo's short edge in **view points**, the divisor that turns the card's point
+    /// preset into the document's short-edge fraction. It is the same projection the ring and the
+    /// hit test use (`LoupeFraming.mapping`), not a second conversion: at fit the short edge is the
+    /// letterboxed picture's, at 400 % it is four times larger, so the fraction shrinks and the
+    /// circle keeps its point radius.
+    var healPhotoShortEdgePoints: Double? {
+        guard let framing = framing() else { return nil }
+        let mapping = framing.mapping(of: viewState)
+        let shortEdge = min(mapping.frameWidth, mapping.frameHeight)
+        let scale = backingScale > 0 ? backingScale : 1
+        let points = shortEdge * mapping.canvasPerSource / scale
+        return points.isFinite && points > 0 ? points : nil
+    }
+
     /// The ring's radius in **view points**, or `nil` when no ring should be drawn now: the tool is
     /// off, the pointer is not on the canvas, or there is no projection yet.
     ///
-    /// The fraction is the selected spot's radius when one is selected, otherwise the radius the next
-    /// click will use (`CatalogSession.healRadius`) — the same two sources the card shows.
+    /// The fraction is the selected spot's radius when one is selected, otherwise the preset the
+    /// next click will use (`CatalogSession.healPresetRadius`) — the same two sources the card shows.
     public var healRingRadiusInPoints: Double? {
         guard let session, session.healTool,
               pointerCanvasPoint != nil,
@@ -1352,7 +1366,7 @@ extension LoupeController {
         let mapping = framing.mapping(of: viewState)
         let frameSize = ImageSize(width: max(1, Int(mapping.frameWidth.rounded())),
                                   height: max(1, Int(mapping.frameHeight.rounded())))
-        let fraction = (selectedHealSpot?.clampedRadius ?? session.healRadius)
+        let fraction = (selectedHealSpot?.clampedRadius ?? session.healPresetRadius)
         let radius = BrushRing.radiusInPoints(shortEdgeFraction: fraction,
                                               frameSize: frameSize,
                                               mapping: mapping,
@@ -1377,17 +1391,20 @@ extension LoupeController {
     }
 
     /// The one radius write entry the canvas' three gestures share (⌥+wheel, `[`/`]`, and any future
-    /// one). Clamped to `HealSpot.radiusRange`.
+    /// one). `radius` is in **short-edge units** — the document's unit.
     ///
-    /// A selected spot is the document, so it is written through with `commit: false` — the gesture
-    /// decides when the one row lands (`adjustHealRadius` commits coalesced). With nothing selected
-    /// this is the **next** spot's default: view state only, no document write, no history.
+    /// 607 — the preset is stored in points; with a spot selected the write also refinds the source
+    /// at the new radius (one applyEdit, one history row labelled 「重新寻找源」). With nothing
+    /// selected it is view state only: no document write, no history.
     public func setHealRadius(_ radius: Double) {
         guard let session, radius.isFinite else { return }
         let clamped = min(max(radius, HealSpot.radiusRange.lowerBound),
                           HealSpot.radiusRange.upperBound)
-        if let spot = selectedHealSpot {
-            session.setHealRadius(clamped, for: spot.id, commit: false)
+        let points = session.healPhotoShortEdgePoints?()
+        if let points, points.isFinite, points > 0 {
+            _ = session.setHealRadiusPoints(clamped * points)
+        } else if let spot = selectedHealSpot {
+            session.setHealRadius(clamped, for: spot.id, commitSearch: true, commit: false)
         } else {
             session.healRadius = clamped
         }
@@ -1400,6 +1417,14 @@ extension LoupeController {
     /// run of wheel events is **one** history row, not one per event. Unselected it never commits.
     public func adjustHealRadius(by factor: Double) {
         guard factor.isFinite, factor > 0, let session else { return }
+        // 607 — convert through the projection so the factor multiplies the **point** radius. With
+        // no projection (headless), keep the pre-607 short-edge arithmetic.
+        if let points = session.healPhotoShortEdgePoints?(), points.isFinite, points > 0 {
+            let current = (selectedHealSpot?.clampedRadius ?? session.healPresetRadius) * points
+            _ = session.setHealRadiusPoints(current * factor)
+            refreshHealRing()
+            return
+        }
         let current = selectedHealSpot?.clampedRadius ?? session.healRadius
         let selected = selectedHealSpot != nil
         setHealRadius(current * factor)
