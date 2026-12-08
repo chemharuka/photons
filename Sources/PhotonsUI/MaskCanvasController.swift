@@ -53,7 +53,9 @@ extension CatalogSession {
               sourcePoint.y >= 0, sourcePoint.y <= 1 else { return nil }
         // 607 — the preset is in view points; `healPresetRadius` converts it through the live
         // `LoupeFraming` projection, so the same preset draws the same circle at every zoom.
-        let r = radius ?? healPresetRadius
+        // 610 — and the document-side 150 px cap is the last word, for an explicit `radius:` too:
+        // an oversized spot is visually off even when its centre is exactly the click.
+        let r = cappedHealRadius(radius ?? healPresetRadius)
         let source: HealSourceResult
         if autoHealSource, let image = healFrameProvider?() {
             // `healFrameProvider` is the raw decoded buffer (`decoded?.oriented()`), i.e. the same S1
@@ -97,8 +99,9 @@ extension CatalogSession {
     public func setHealRadius(_ radius: Double, for id: String,
                               commitSearch: Bool = false, commit: Bool = true) {
         guard let index = edit.healSpots.firstIndex(where: { $0.id == id }) else { return }
-        let clamped = min(max(radius, HealSpot.radiusRange.lowerBound),
-                          HealSpot.radiusRange.upperBound)
+        // 610 — the card row and the canvas' wheel/keys both land here; the 150 px document cap is
+        // what keeps a 25 % drag from writing a hundreds-of-pixels radius.
+        let clamped = cappedHealRadius(radius)
         // 609 — an explicit user size write (row slider / wheel / keys) also remembers the spot's
         // screen size for the next placement. Camera/projection changes never call this door.
         if let shortEdge = healPhotoShortEdgePoints?(), shortEdge.isFinite, shortEdge > 0 {

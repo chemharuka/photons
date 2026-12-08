@@ -1387,7 +1387,11 @@ extension LoupeController {
         let mapping = framing.mapping(of: viewState)
         let frameSize = ImageSize(width: max(1, Int(mapping.frameWidth.rounded())),
                                   height: max(1, Int(mapping.frameHeight.rounded())))
-        let fraction = (selectedHealSpot?.clampedRadius ?? session.healPresetRadius)
+        // 610 §6.2 — the selected spot's own radius first: the ring is the *source* circle of the
+        // spot on screen, so it grows/shrinks with zoom. The reverse gate reads the preset instead
+        // (a constant number of points) and is never true in the app.
+        let selectedFraction = HealBrush607.ringUsesPreset ? nil : selectedHealSpot?.clampedRadius
+        let fraction = (selectedFraction ?? session.healPresetRadius)
         let radius = BrushRing.radiusInPoints(shortEdgeFraction: fraction,
                                               frameSize: frameSize,
                                               mapping: mapping,

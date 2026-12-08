@@ -345,6 +345,15 @@ public struct DNGXPMAuditLog: Sendable {
 public enum HealBrush607 {
     public static var presetIsShortEdge = false
     public static var skipsSeamFeather = false
+    /// 610 reverse gate — `true` removes the document-side 150 px radius cap, so the acceptance's
+    /// `testTheRadiusIsCappedInDocumentSpace` goes red. **Never true in the app.**
+    public static var noDocumentCap = false
+
+    /// 610 §6.2 reverse gate — `true` makes the ring read the screen preset (`lastHealSizePoints`)
+    /// instead of the selected spot's own `radius`. The ring then stays a constant number of points
+    /// while zoom changes, and `testAnExistingSpotKeepsItsSourceAreaAcrossZoom` goes red on the ring
+    /// proportionality half. **Never true in the app**: the shipped ring already follows the spot.
+    public static var ringUsesPreset = false
 }
 
 /// The one and only source of truth for the workspace.
@@ -812,9 +821,22 @@ public final class CatalogSession {
     /// 607/609 — the screen size of the **next** heal spot, in view points: the circle the user sees
     /// is the same size at 25 %, 100 % and 400 %. The document still stores short-edge units (a spot
     /// is anchored to the pixels, not to the window), so this is converted at placement time with
-    /// the live projection (`LoupeFraming.mapping`). 40 pt is what `HealSpot.defaultRadius` measures
-    /// on the 100 % rung of a 4000-px-short-edge frame on a Retina screen (0.02 × 4000 / 2).
-    public static let defaultHealRadiusPoints: Double = 40
+    /// the live projection (`LoupeFraming.mapping`).
+    ///
+    /// 610 — **24 pt**, not the pre-610 40 pt (the user's 「默认的大小…现在的大小太大了」). On a
+    /// 4000-px-short-edge frame at 100 % on a Retina screen that is `24 × 2 / 4000 = 0.012` of the
+    /// short edge, i.e. 48 source-pixel radius — about 60 % of the old visual size. The document is
+    /// untouched by the change because a spot stores the fraction, never the points.
+    public static let defaultHealRadiusPoints: Double = 24
+
+    /// 610 — the **document-side** ceiling: a spot's radius may not cover more than this many pixels
+    /// on the photograph's short edge, whatever zoom the user drew it at. 607 made the preset
+    /// screen-constant, so at 25 % a 40 pt circle converted to a 320 px radius on a 60 MP frame; the
+    /// user's 「25% 比例下不至于出现几百 px 的修复点」 is exactly this number. 150 px is a large
+    /// blemish / small object at 1:1, and the cap is applied at every write door (placement, the
+    /// card's per-row slider, the legacy preset conversion), so the ring and the number in the card
+    /// are always the radius that will land.
+    public static let healMaxRadiusPixels: Double = 150
 
     /// The size travel, in points. It is deliberately wide enough to hold every short-edge fraction
     /// `HealSpot.radiusRange` can name on an ordinary frame; the fraction itself is clamped at the
@@ -832,9 +854,7 @@ public final class CatalogSession {
                 return
             }
             healRadiusIsSyncing = true
-            healSizePointsStorage = min(max(healRadius * shortEdge,
-                                            Self.healRadiusPointsRange.lowerBound),
-                                        Self.healRadiusPointsRange.upperBound)
+            healSizePointsStorage = healPointsClamped(healRadius * shortEdge)
             healRadiusIsSyncing = false
         }
     }
@@ -847,11 +867,63 @@ public final class CatalogSession {
     private var healSizePointsStorage: Double = CatalogSession.defaultHealRadiusPoints
     private var healRadiusIsSyncing = false
 
-    /// See `healSizePointsStorage`: the last placed/adjusted spot's screen size in view points.
-    /// Setting it is a pure view-state write; it never writes a spot, never edits the document and
-    /// never adds history.
+    /// 610 — the photograph's **full-resolution** short edge in pixels, from the frame the renderer
+    /// ingested (not the catalog row before a decode, and not the decode rung: the cap is a property
+    /// of the file). `nil` means the app has not decoded this photo yet, so nothing can be placed and
+    /// there is nothing to cap.
+    public var healDocumentShortEdgePixels: Double? {
+        guard let frame = ingestedSourceFrame else { return nil }
+        if let asset = anchorAsset, frame.assetID != asset.id { return nil }
+        let short = Double(min(max(frame.size.width, 1), max(frame.size.height, 1)))
+        return short.isFinite && short > 0 ? short : nil
+    }
+
+    /// 610 — the largest short-edge fraction a spot may store: `150 px / shortEdgePixels`. The
+    /// reverse gate makes it `nil`, which is the only way to produce the pre-610 hundreds-of-pixels
+    /// spot and is what the cap acceptance flips to prove the assertion is load-bearing.
+    public var healMaxRadiusFraction: Double? {
+        guard !HealBrush607.noDocumentCap,
+              let shortEdge = healDocumentShortEdgePixels else { return nil }
+        let fraction = Self.healMaxRadiusPixels / shortEdge
+        return min(max(fraction, HealSpot.radiusRange.lowerBound),
+                   HealSpot.radiusRange.upperBound)
+    }
+
+    /// The document-side cap in the card's points for the current projection. `nil` when there is no
+    /// ingested frame (or the reverse gate is on), in which case only `HealSpot.radiusRange` applies.
+    public var healMaxRadiusPoints: Double? {
+        guard let fraction = healMaxRadiusFraction,
+              let shortEdge = healPhotoShortEdgePoints?(),
+              shortEdge.isFinite, shortEdge > 0 else { return nil }
+        let points = fraction * shortEdge
+        return points.isFinite && points > 0 ? points : nil
+    }
+
+    /// Clamp a short-edge fraction to the model's travel **and** the 610 pixel cap. Every door that
+    /// writes `HealSpot.radius` goes through here, so the ring, the card's readout and the document
+    /// cannot disagree about what will land.
+    public func cappedHealRadius(_ radius: Double) -> Double {
+        let clamped = min(max(radius, HealSpot.radiusRange.lowerBound),
+                          HealSpot.radiusRange.upperBound)
+        guard let cap = healMaxRadiusFraction else { return clamped }
+        return min(clamped, max(cap, HealSpot.radiusRange.lowerBound))
+    }
+
+    /// Clamp a preset in points to the card's travel and the current document cap. Storage keeps the
+    /// clamped value so the numeric readout never shows a size the spot door would refuse.
+    private func healPointsClamped(_ points: Double) -> Double {
+        let lower = Self.healRadiusPointsRange.lowerBound
+        let upper = max(lower, min(Self.healRadiusPointsRange.upperBound,
+                                   healMaxRadiusPoints ?? Self.healRadiusPointsRange.upperBound))
+        return min(max(points, lower), upper)
+    }
+
+    /// 609 — the last placed/adjusted spot's screen size in view points. Setting it is a pure
+    /// view-state write; it never writes a spot, never edits the document and never adds history.
+    /// 610 — the getter applies the live document cap, so a zoom-out cannot leave the card showing a
+    /// size the next placement would refuse; storage itself is already clamped at write time.
     public var lastHealSizePoints: Double {
-        get { healSizePointsStorage }
+        get { healPointsClamped(healSizePointsStorage) }
         set { setLastHealSizePoints(newValue) }
     }
 
@@ -873,15 +945,15 @@ public final class CatalogSession {
     ///
     /// 609 reverse gate: `HealBrush607.presetIsShortEdge` returns the legacy short-edge value
     /// unchanged, so the second placement after a zoom reuses the old fraction and the second-click
-    /// assertion goes red.
+    /// assertion goes red. 610 caps the result in document pixels, so the same screen circle can
+    /// never become a hundreds-of-pixels repair at 25 %.
     public var healPresetRadius: Double {
-        if HealBrush607.presetIsShortEdge { return healRadius }
+        if HealBrush607.presetIsShortEdge { return cappedHealRadius(healRadius) }
         guard let shortEdge = healPhotoShortEdgePoints?(), shortEdge.isFinite, shortEdge > 0 else {
-            return healRadius
+            return cappedHealRadius(healRadius)
         }
         let fraction = healSizePointsStorage / shortEdge
-        return min(max(fraction, HealSpot.radiusRange.lowerBound),
-                   HealSpot.radiusRange.upperBound)
+        return cappedHealRadius(fraction)
     }
 
     /// Set the next spot's screen size, in view points. A pure view-state write: no document edit, no
@@ -889,8 +961,7 @@ public final class CatalogSession {
     @discardableResult
     public func setLastHealSizePoints(_ points: Double) -> Bool {
         guard points.isFinite else { return false }
-        let clamped = min(max(points, Self.healRadiusPointsRange.lowerBound),
-                          Self.healRadiusPointsRange.upperBound)
+        let clamped = healPointsClamped(points)
         guard clamped != healSizePointsStorage else { return false }
         healSizePointsStorage = clamped
         syncLegacyHealRadius()
@@ -913,8 +984,7 @@ public final class CatalogSession {
             return
         }
         healRadiusIsSyncing = true
-        healRadius = min(max(healSizePointsStorage / shortEdge, HealSpot.radiusRange.lowerBound),
-                         HealSpot.radiusRange.upperBound)
+        healRadius = cappedHealRadius(healSizePointsStorage / shortEdge)
         healRadiusIsSyncing = false
     }
 
