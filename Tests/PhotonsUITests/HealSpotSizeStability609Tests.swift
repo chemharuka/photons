@@ -184,18 +184,29 @@ final class HealSpotSizeStability609Tests: XCTestCase {
         XCTAssertTrue(source.contains("session.setHealRadius("), "行滑杆仍写这个 spot")
 
         // The row slider shows view points and converts them with the current projection: 60 pt at a
-        // 1000 pt short edge is 0.06 in the document, and 60 pt is also what the next click remembers.
+        // 1000 pt short edge is 0.06 in the document.
+        //
+        // 612 — the row writes **that spot only**. It no longer becomes the next placement's screen
+        // size: a new spot is the constant 24 pt default at the current zoom, whatever A's slider
+        // says. This is the rewritten 609 case (it used to assert the inheritance that caused
+        // 「新建点的大小会随着调整之前的点而改变」).
         let session = CatalogSession()
         session.healPhotoShortEdgePoints = { 1000 }
         let spot = try XCTUnwrap(session.addHealSpot(at: NormalizedPoint(0.5, 0.5),
                                                     radius: 0.03))
         let points = 60.0
+        let presetBefore = session.lastHealSizePoints
         session.setHealRadius(points / 1000, for: spot.id, commitSearch: false, commit: false)
         XCTAssertEqual(try radius(of: spot.id, in: session), points / 1000, accuracy: 1e-12,
                        "行滑杆写的是屏幕点，落地换成短边比例")
-        XCTAssertEqual(session.lastHealSizePoints, points, accuracy: 1e-9,
-                       "行滑杆的屏幕点成为下一次放置的尺寸")
-        print("609 CARD rowPoints=\(points) fraction=\(try radius(of: spot.id, in: session))")
+        XCTAssertEqual(session.lastHealSizePoints, presetBefore, accuracy: 1e-9,
+                       "行滑杆只改自己那个点，不得改写下一次放置的尺寸")
+
+        let next = try XCTUnwrap(session.addHealSpot(at: NormalizedPoint(0.2, 0.2)))
+        XCTAssertEqual(next.radius * 1000, CatalogSession.defaultHealRadiusPoints, accuracy: 0.5,
+                       "调整 A 之后，下一次放置仍是 24 pt 默认尺寸")
+        print("609 CARD rowPoints=\(points) fraction=\(try radius(of: spot.id, in: session)) "
+              + "next=\(next.radius * 1000) pt")
     }
 
     // MARK: - helpers

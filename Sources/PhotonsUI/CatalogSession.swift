@@ -356,6 +356,18 @@ public enum HealBrush607 {
     public static var ringUsesPreset = false
 }
 
+/// 612 — the two reverse gates for the display-stability contract. Both are **off in the app**.
+///
+/// · `hoverUsesSelectedSpot` — restores the pre-612 hover rule (a selected spot always wins, even
+///   when the pointer is over empty canvas), so the hover ring shows the *old* spot's adjusted size
+///   while the click lands a 24 pt spot. `testTheHoverRingMatchesTheSpotTheClickWillCreate` goes red.
+/// · `remembersLastSize` — restores 609's per-spot write of `lastHealSizePoints`, so adjusting spot A
+///   changes the size of the next placed spot. `testANewSpotOnlyDependsOnTheZoomLevel` goes red.
+public enum HealBrush612 {
+    public static var hoverUsesSelectedSpot = false
+    public static var remembersLastSize = false
+}
+
 /// The one and only source of truth for the workspace.
 ///
 /// Research `ui-stack.md` F5: the projects that mixed AppKit + SwiftUI did **not** keep two state
@@ -859,11 +871,11 @@ public final class CatalogSession {
         }
     }
 
-    /// 609 — the screen size (**view points**) of the last spot the user placed or sized. This is
-    /// the one source for the next click's size. It is written by placement, the row slider and the
-    /// explicit wheel/key size commands — never by a camera/projection change, which is what keeps
-    /// the second click after a zoom at the same screen size. A spot's own `radius` stays in
-    /// short-edge units and is untouched by zooming.
+    /// 612 — the next click's screen size (**view points**). It defaults to the constant 24 pt and,
+    /// unlike 609, is **not** written by placement or by a per-spot size command: those doors now
+    /// change one spot only, so the next spot's size depends solely on the zoom level. Only an
+    /// explicit preset write (`healRadius` / `setHealRadiusPoints`, no longer reachable from the UI)
+    /// changes it. A spot's own `radius` stays in short-edge units and is untouched by zooming.
     private var healSizePointsStorage: Double = CatalogSession.defaultHealRadiusPoints
     private var healRadiusIsSyncing = false
 
