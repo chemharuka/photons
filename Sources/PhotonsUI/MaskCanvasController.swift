@@ -55,6 +55,10 @@ extension CatalogSession {
         // `LoupeFraming` projection, so the same preset draws the same circle at every zoom.
         // 610 — and the document-side 150 px cap is the last word, for an explicit `radius:` too:
         // an oversized spot is visually off even when its centre is exactly the click.
+        // 612 — the preset is the **next-click** size only. Placement never writes it back (the
+        // `lastHealSizePoints` write that used to sit below is gone), so a new spot's screen size is
+        // the 24 pt default converted at the current zoom and is independent of every earlier spot's
+        // radius. Adjusting spot A must not resize the circle that becomes spot B.
         let r = cappedHealRadius(radius ?? healPresetRadius)
         let source: HealSourceResult
         if autoHealSource, let image = healFrameProvider?() {
@@ -72,11 +76,9 @@ extension CatalogSession {
         guard let landed else { return nil }
         commitEdit(label: Loc.t("修复"), coalesce: false)
         selectedHealSpotID = landed.id
-        // 609 — the next click inherits this spot's **screen** size. This is placement state, not a
-        // camera-derived value: a later zoom neither rewrites it nor rewrites any spot's radius.
-        if let shortEdge = healPhotoShortEdgePoints?(), shortEdge.isFinite, shortEdge > 0 {
-            lastHealSizePoints = landed.clampedRadius * shortEdge
-        }
+        // 612 — deliberately **no** `lastHealSizePoints` write here. 609's "next click inherits this
+        // spot's screen size" is superseded: the next click is the constant 24 pt default at the
+        // current zoom (§0.5), so placing B can never resize the ring that A would draw.
         setLastHealSource(source)
         return landed
     }
@@ -102,9 +104,12 @@ extension CatalogSession {
         // 610 — the card row and the canvas' wheel/keys both land here; the 150 px document cap is
         // what keeps a 25 % drag from writing a hundreds-of-pixels radius.
         let clamped = cappedHealRadius(radius)
-        // 609 — an explicit user size write (row slider / wheel / keys) also remembers the spot's
-        // screen size for the next placement. Camera/projection changes never call this door.
-        if let shortEdge = healPhotoShortEdgePoints?(), shortEdge.isFinite, shortEdge > 0 {
+        // 612 — a per-spot size write (row slider / wheel / keys) changes **that spot only**. It no
+        // longer remembers a screen size for the next placement: doing so is exactly the report
+        // 「新建点的大小会随着调整之前的点而改变」. `HealBrush612.remembersLastSize` is the test-only
+        // reverse gate that puts the old write back.
+        if HealBrush612.remembersLastSize,
+           let shortEdge = healPhotoShortEdgePoints?(), shortEdge.isFinite, shortEdge > 0 {
             lastHealSizePoints = clamped * shortEdge
         }
         guard commitSearch else {

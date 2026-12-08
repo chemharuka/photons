@@ -285,13 +285,36 @@ public final class BrushRingView: NSView {
     /// Centre in **view points** (y down, the canvas' own space).
     public var ringCenter: CGPoint { storedCenter }
 
-    /// Diameter in **view points**. Live when the controller can answer (so a value written by the
-    /// card's slider is visible without waiting for a draw), otherwise the last `show(...)` value.
+    /// Diameter in **view points**, nominally `2 × radius`. Live when the controller can answer (so
+    /// a value written by the card's slider is visible without waiting for a draw), otherwise the
+    /// last `show(...)` value.
+    ///
+    /// 612 — the **drawn** shape's own reading is `drawnDiameter` below (the value `show(...)` was
+    /// handed, which `refreshHealRing` derives from the polygon). This getter stays the nominal brush
+    /// size the old ring tests and the card describe.
     public var ringDiameter: CGFloat {
         if let live = controller?.liveHealRingDiameterInPoints, live.isFinite, live > 0 {
             return CGFloat(live)
         }
         return storedDiameter
+    }
+
+    /// 612 — the diameter `show(...)` was actually given. `refreshHealRing` passes the polygon's
+    /// bounding-box diagonal, so this is the drawn shape's one reading.
+    var drawnDiameter: CGFloat { storedDiameter }
+
+    /// 612 — the diagonal of a polygon's axis-aligned bounding box, in view points. `refreshHealRing`
+    /// hands this to `show(...)`, so the drawn shape and `drawnDiameter` come from one arithmetic.
+    static func boundingBoxDiagonal(of polygon: [CGPoint]) -> CGFloat {
+        guard let first = polygon.first else { return 0 }
+        var minX = first.x, maxX = first.x, minY = first.y, maxY = first.y
+        for point in polygon.dropFirst() {
+            minX = min(minX, point.x); maxX = max(maxX, point.x)
+            minY = min(minY, point.y); maxY = max(maxY, point.y)
+        }
+        let dx = maxX - minX, dy = maxY - minY
+        let diagonal = (dx * dx + dy * dy).squareRoot()
+        return diagonal.isFinite ? diagonal : 0
     }
 
     public var isRingVisible: Bool { !isHidden && ringDiameter > 0 }

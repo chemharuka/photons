@@ -691,6 +691,9 @@ extension LoupeController {
         // already on the canvas never re-triggers it, however many move events arrive.
         let entered = pointerCanvasPoint == nil
         pointerCanvasPoint = point
+        // 612 — a move is the user hovering for the next placement. Stop showing the selected spot's
+        // size; the ring goes back to the next-click preview (or the spot actually under the pointer).
+        healRingFollowsSelectedSpot = false
         if entered { notePointerEnteredCanvas() }
         refreshPointerReadout()
         // A move is the moment before a grab: the selected mask's grips are re-projected here (and
@@ -706,6 +709,7 @@ extension LoupeController {
     public func pointerExited() {
         let had = pointerCanvasPoint != nil || pointerReadout != nil
         pointerCanvasPoint = nil
+        healRingFollowsSelectedSpot = false
         pointerSampleTexel = nil
         pointerSampleFrame = -1
         if pointerReadout != nil { pointerReadout = nil }
@@ -1374,27 +1378,83 @@ extension LoupeController {
         return points.isFinite && points > 0 ? points : nil
     }
 
-    /// The ring's radius in **view points**, or `nil` when no ring should be drawn now: the tool is
-    /// off, the pointer is not on the canvas, or there is no projection yet.
-    ///
-    /// The fraction is the selected spot's radius when one is selected, otherwise the next-click
-    /// preset (`CatalogSession.healPresetRadius`). The selected spot's fraction is fixed in the
-    /// document, so the ring only follows the **projection** as the camera zooms.
-    public var healRingRadiusInPoints: Double? {
-        guard let session, session.healTool,
-              pointerCanvasPoint != nil,
-              let framing = framing() else { return nil }
+    /// The projection the ring and its hit test share: the same `LoupeMapping` the click uses, the
+    /// S1 frame size, and the photograph's short edge in view points.
+    private func healRingProjection() -> (mapping: LoupeMapping, frameSize: ImageSize,
+                                          shortEdgePoints: Double)? {
+        guard let framing = framing() else { return nil }
         let mapping = framing.mapping(of: viewState)
         let frameSize = ImageSize(width: max(1, Int(mapping.frameWidth.rounded())),
                                   height: max(1, Int(mapping.frameHeight.rounded())))
-        // 610 §6.2 — the selected spot's own radius first: the ring is the *source* circle of the
-        // spot on screen, so it grows/shrinks with zoom. The reverse gate reads the preset instead
-        // (a constant number of points) and is never true in the app.
-        let selectedFraction = HealBrush607.ringUsesPreset ? nil : selectedHealSpot?.clampedRadius
-        let fraction = (selectedFraction ?? session.healPresetRadius)
+        let scale = backingScale > 0 ? backingScale : 1
+        let shortEdgePoints = min(mapping.frameWidth, mapping.frameHeight)
+            * mapping.canvasPerSource / scale
+        guard shortEdgePoints.isFinite, shortEdgePoints > 0 else { return nil }
+        return (mapping, frameSize, shortEdgePoints)
+    }
+
+    /// 612 — the spot whose **screen circle** contains `point`, if any. A click there selects/drags
+    /// that spot, so the hover ring must show its own radius, not the next click's size. The nearest
+    /// centre wins when two circles overlap.
+    private func healSpot(under point: CGPoint, mapping: HealSourceMapping,
+                          shortEdgePoints: Double) -> HealSpot? {
+        guard let session else { return nil }
+        let turns = session.edit.geometry.quarterTurns
+        var best: (spot: HealSpot, distance: Double)?
+        for spot in session.edit.healSpots {
+            let turned = HealSpot.turnedPoint(fromSource: spot.center, quarterTurns: turns)
+            guard let centre = mapping.viewPoint(forTurnedSourcePoint: turned) else { continue }
+            let dx = centre.x - point.x
+            let dy = centre.y - point.y
+            let distance = (dx * dx + dy * dy).squareRoot()
+            let radius = spot.clampedRadius * shortEdgePoints
+            guard radius.isFinite, radius > 0, distance <= radius + 0.5 else { continue }
+            if best == nil || distance < best!.distance { best = (spot, distance) }
+        }
+        return best?.spot
+    }
+
+    /// 612 — **one fraction for the ring's diameter and its polygon.** The rule, in order:
+    ///
+    /// 1. the 610 reverse gate forces the next-click preset;
+    /// 2. the 612 reverse gate restores "selected spot always wins";
+    /// 3. a pointer over an existing spot shows **that spot's** radius (a click there selects/drags
+    ///    it, not creates a new one);
+    /// 4. a spot whose size was just changed by the wheel/keys keeps its own radius on screen;
+    /// 5. otherwise the hover ring is the **next click's** size — the constant 24 pt converted at the
+    ///    current zoom, which is exactly what `addHealSpot` will write.
+    private func healRingFraction(at point: CGPoint, mapping: HealSourceMapping,
+                                  shortEdgePoints: Double) -> Double {
+        guard let session else { return 0 }
+        if HealBrush607.ringUsesPreset { return session.healPresetRadius }
+        if HealBrush612.hoverUsesSelectedSpot, let spot = selectedHealSpot {
+            return spot.clampedRadius
+        }
+        if let spot = healSpot(under: point, mapping: mapping, shortEdgePoints: shortEdgePoints) {
+            return spot.clampedRadius
+        }
+        if healRingFollowsSelectedSpot, let spot = selectedHealSpot {
+            return spot.clampedRadius
+        }
+        return session.healPresetRadius
+    }
+
+    /// The ring's radius in **view points**, or `nil` when no ring should be drawn now: the tool is
+    /// off, the pointer is not on the canvas, or there is no projection yet.
+    ///
+    /// 612 — the fraction is the one `refreshHealRing` draws with (`healRingFraction`), so the
+    /// getter, the drawn polygon and the card cannot disagree. A selected spot is **not** used just
+    /// because it is selected: only when the pointer is over it or it is being adjusted.
+    public var healRingRadiusInPoints: Double? {
+        guard let session, session.healTool,
+              let point = pointerCanvasPoint,
+              let projection = healRingProjection(),
+              let mapping = healSourceMapping() else { return nil }
+        let fraction = healRingFraction(at: point, mapping: mapping,
+                                        shortEdgePoints: projection.shortEdgePoints)
         let radius = BrushRing.radiusInPoints(shortEdgeFraction: fraction,
-                                              frameSize: frameSize,
-                                              mapping: mapping,
+                                              frameSize: projection.frameSize,
+                                              mapping: projection.mapping,
                                               backingScale: CGFloat(backingScale))
         return radius.isFinite && radius > 0 ? radius : nil
     }
@@ -1403,6 +1463,13 @@ extension LoupeController {
     /// through `session.setHealRadius` without waiting for an observation turn.
     var liveHealRingDiameterInPoints: Double? {
         healRingRadiusInPoints.map { $0 * 2 }
+    }
+
+    /// 612 — the **drawn** ring's diameter: the diagonal of the polygon's bounding box, i.e. the same
+    /// value `refreshHealRing` handed to `show(...)`. `nil` while no ring is on screen.
+    public var healRingDiameter: Double? {
+        let diameter = Double(canvasView.brushRing.drawnDiameter)
+        return diameter.isFinite && diameter > 0 ? diameter : nil
     }
 
     /// §3.4 — the ring exists only while the tool is armed and the pointer is over the canvas. Reading
@@ -1427,6 +1494,9 @@ extension LoupeController {
         let clamped = min(max(radius, HealSpot.radiusRange.lowerBound),
                           HealSpot.radiusRange.upperBound)
         if let spot = selectedHealSpot {
+            // 612 — this is a size adjustment of *that* spot, so the ring keeps showing its radius
+            // until the next pointer move (the hover preview takes over again).
+            healRingFollowsSelectedSpot = true
             session.setHealRadius(clamped, for: spot.id, commitSearch: true)
         } else {
             session.healRadius = clamped
@@ -1461,19 +1531,25 @@ extension LoupeController {
         // stored point is used as-is — one conversion, no `height - y`.
         guard session?.healTool == true,
               let point = pointerCanvasPoint,
-              let radius = healRingRadiusInPoints,
+              let projection = healRingProjection(),
               let mapping = healSourceMapping(),
               let center = mapping.turnedSourcePoint(forViewPoint: point) else {
             canvasView.brushRing.hide()
             return
         }
-        let fraction = selectedHealSpot?.clampedRadius ?? session?.healPresetRadius ?? 0
+        // 612 — the polygon and the diameter are **one truth**: both come from this fraction, and
+        // the diameter handed to the view is the polygon's own bounding-box diagonal, not a second
+        // `radius × 2` that could disagree with the shape the user sees under a keystone/shear.
+        let fraction = healRingFraction(at: point, mapping: mapping,
+                                        shortEdgePoints: projection.shortEdgePoints)
         let polygon = mapping.ringPolygonInViewPoints(center: center, radius: fraction)
         guard polygon.count >= 3 else {
             canvasView.brushRing.hide()
             return
         }
-        canvasView.brushRing.show(center: point, diameter: CGFloat(radius * 2), polygon: polygon)
+        canvasView.brushRing.show(center: point,
+                                  diameter: BrushRingView.boundingBoxDiagonal(of: polygon),
+                                  polygon: polygon)
     }
 
     /// The card's 0.5…8 pt slider → short-edge units through the **live projection**, so 3 pt is

@@ -281,8 +281,18 @@ public struct HealCardPanel: View {
 
     /// One spot's radius in view points, for the rows. The document keeps short-edge units, so this
     /// is the same projection conversion the ring uses (never a second constant).
+    ///
+    /// 612 — a row reads **its own** `spot.radius`. It must never read `healPresetRadius` /
+    /// `lastHealSizePoints`: those describe the *next* spot, and reading them here is exactly how
+    /// adjusting A made B's row show A's size.
     private func pointRadius(of spot: HealSpot) -> Double {
-        let points = session.healPhotoShortEdgePoints?()
+        Self.pointRadius(of: spot, shortEdgePoints: session.healPhotoShortEdgePoints?())
+    }
+
+    /// The row's arithmetic, reachable from the tests so the "row reads its own spot" assertion
+    /// measures the view's own formula rather than a copy.
+    static func pointRadius(of spot: HealSpot, shortEdgePoints: Double?) -> Double {
+        let points = shortEdgePoints
             ?? (CatalogSession.defaultHealRadiusPoints / HealSpot.defaultRadius)
         return spot.radius * points
     }

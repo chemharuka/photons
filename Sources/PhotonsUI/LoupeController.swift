@@ -2648,6 +2648,9 @@ public final class LoupeController: NSViewController, HeadroomSource {
     /// The last pointer position the tracking area reported, in canvas points (y down), or `nil` when
     /// the pointer is not over the canvas. **The** current mouse position, as far as the loupe goes.
     public internal(set) var pointerCanvasPoint: CGPoint?
+    /// 612 — while the selected spot's size is being adjusted (row slider / wheel / keys) the ring
+    /// keeps showing **that** spot; the next pointer move returns to the next-click preview.
+    var healRingFollowsSelectedSpot = false
     /// The pixel the row is currently reporting, `nil` when nothing is painted.
     public internal(set) var pointerReadout: PointerPixel?
     /// Which source the current reading came from — the readback the acceptance numbers are about
