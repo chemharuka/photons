@@ -125,7 +125,10 @@ final class HealBrush607Tests: XCTestCase {
                            colorSpace: "extendedLinearSRGB", decoderVersion: "synthetic-607-refind")
     }
 
-    func testChangingThePresetRefindsTheSelectedSpotsSource() throws {
+    /// 609 — changing the (now slider-less) preset is view state only: it must **not** rewrite the
+    /// selected spot's radius or refind its source. Before 609 this was the feedback loop that let a
+    /// camera change resize a placed spot. The row slider / wheel remain the user size doors.
+    func testChangingThePresetDoesNotTouchTheSelectedSpot() throws {
         let session = CatalogSession()
         let frame = refindFrame()
         session.healFrameProvider = { frame }
@@ -136,17 +139,17 @@ final class HealBrush607Tests: XCTestCase {
         XCTAssertEqual(session.selectedHealSpotID, spot.id)
         let oldOffset = try XCTUnwrap(session.edit.healSpots.first?.sourceOffset)
         let historyBefore = session.history.count
+        let bytes = CropUITestSupport.documentBytes(session)
 
-        session.healRadiusPoints = 90   // 90 / 1000 = 0.09, three times the radius the spot was made at
-        let updated = try XCTUnwrap(session.edit.healSpots.first)
-        XCTAssertNotEqual(updated.sourceOffset, oldOffset,
-                          "改大小后同一个 spot 的源偏移必须改变")
-        XCTAssertEqual(updated.radius, 0.09, accuracy: 1e-9, "半径也走同一个点上")
-        XCTAssertEqual(session.history.count, historyBefore + 1,
-                       "一次改大小 + 重找源 = 一行历史")
-        XCTAssertEqual(session.lastHealSource?.status, .found)
-        print("607 REFIND old=\(oldOffset) new=\(updated.sourceOffset) "
-              + "history \(historyBefore) → \(session.history.count)")
+        session.healRadiusPoints = 90   // 90 / 1000 = 0.09 — the next click's size, not this spot's
+        let unchanged = try XCTUnwrap(session.edit.healSpots.first)
+        XCTAssertEqual(unchanged.radius, 0.03, accuracy: 1e-12,
+                       "改预设不得改写已选中 spot 的半径")
+        XCTAssertEqual(unchanged.sourceOffset, oldOffset, "改预设不得重找源")
+        XCTAssertEqual(CropUITestSupport.documentBytes(session), bytes, "文档逐字节不变")
+        XCTAssertEqual(session.history.count, historyBefore, "改预设不写历史")
+        XCTAssertEqual(session.healRadiusPoints, 90)
+        print("609 PRESET decoupled radius=\(unchanged.radius) history=\(session.history.count)")
     }
 
     func testChangingThePresetWithNothingSelectedWritesNothing() throws {

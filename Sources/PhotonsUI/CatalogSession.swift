@@ -809,22 +809,22 @@ public final class CatalogSession {
     /// The spot the panel's rows are about.
     public var selectedHealSpotID: String?
 
-    /// 607 — the preset's radius in **view points**: the circle the user sees is the same size at
-    /// 25 %, 100 % and 400 %. The document still stores short-edge units (a spot is anchored to the
-    /// pixels, not to the window), so this is converted at placement/ring time with the live
-    /// projection (`LoupeFraming.mapping`). 40 pt is what `HealSpot.defaultRadius` measures on the
-    /// 100 % rung of a 4000-px-short-edge frame on a Retina screen (0.02 × 4000 / 2).
+    /// 607/609 — the screen size of the **next** heal spot, in view points: the circle the user sees
+    /// is the same size at 25 %, 100 % and 400 %. The document still stores short-edge units (a spot
+    /// is anchored to the pixels, not to the window), so this is converted at placement time with
+    /// the live projection (`LoupeFraming.mapping`). 40 pt is what `HealSpot.defaultRadius` measures
+    /// on the 100 % rung of a 4000-px-short-edge frame on a Retina screen (0.02 × 4000 / 2).
     public static let defaultHealRadiusPoints: Double = 40
 
-    /// The card's preset travel, in points. It is deliberately wide enough to hold every short-edge
-    /// fraction `HealSpot.radiusRange` can name on an ordinary fit frame; the fraction itself is
-    /// clamped at the placement door, so a preset outside the useful range can never write a spot the
-    /// renderer refuses.
+    /// The size travel, in points. It is deliberately wide enough to hold every short-edge fraction
+    /// `HealSpot.radiusRange` can name on an ordinary frame; the fraction itself is clamped at the
+    /// placement door, so a size outside the useful range can never write a spot the renderer
+    /// refuses.
     public static let healRadiusPointsRange: ClosedRange<Double> = 4 ... 800
 
     /// The legacy short-edge preset, kept for documents/tests that name a fraction directly. Writing
-    /// it synchronises `healRadiusPoints` through the live projection when one is installed;
-    /// reading the preset goes through `healPresetRadius`.
+    /// it synchronises `lastHealSizePoints` through the live projection when one is installed;
+    /// reading the next-click fraction goes through `healPresetRadius`.
     public var healRadius: Double = HealSpot.defaultRadius {
         didSet {
             guard !healRadiusIsSyncing else { return }
@@ -832,22 +832,33 @@ public final class CatalogSession {
                 return
             }
             healRadiusIsSyncing = true
-            healRadiusPointsStorage = min(max(healRadius * shortEdge,
-                                              Self.healRadiusPointsRange.lowerBound),
-                                          Self.healRadiusPointsRange.upperBound)
+            healSizePointsStorage = min(max(healRadius * shortEdge,
+                                            Self.healRadiusPointsRange.lowerBound),
+                                        Self.healRadiusPointsRange.upperBound)
             healRadiusIsSyncing = false
         }
     }
 
-    private var healRadiusPointsStorage: Double = CatalogSession.defaultHealRadiusPoints
+    /// 609 — the screen size (**view points**) of the last spot the user placed or sized. This is
+    /// the one source for the next click's size. It is written by placement, the row slider and the
+    /// explicit wheel/key size commands — never by a camera/projection change, which is what keeps
+    /// the second click after a zoom at the same screen size. A spot's own `radius` stays in
+    /// short-edge units and is untouched by zooming.
+    private var healSizePointsStorage: Double = CatalogSession.defaultHealRadiusPoints
     private var healRadiusIsSyncing = false
 
-    /// 607 — the screen-constant preset, in points. Setting it is the one door the slider, the menu
-    /// and ⌘[ / ⌘] share: it converts to short-edge units for **this** projection, and — when a spot
-    /// is selected — re-runs `searchSource` at the new radius and writes the new offset in one
-    /// history row (「重新寻找源」).
+    /// See `healSizePointsStorage`: the last placed/adjusted spot's screen size in view points.
+    /// Setting it is a pure view-state write; it never writes a spot, never edits the document and
+    /// never adds history.
+    public var lastHealSizePoints: Double {
+        get { healSizePointsStorage }
+        set { setLastHealSizePoints(newValue) }
+    }
+
+    /// The removed preset slider's public value, kept for old callers/tests. It is the same value as
+    /// `lastHealSizePoints` — neither follows zoom or selection.
     public var healRadiusPoints: Double {
-        get { healRadiusPointsStorage }
+        get { lastHealSizePoints }
         set { setHealRadiusPoints(newValue) }
     }
 
@@ -857,64 +868,54 @@ public final class CatalogSession {
     public var healPhotoShortEdgePoints: (() -> Double?)?
 
     /// The radius the next click will use, in **short-edge units** — the unit `HealSpot.radius` and
-    /// every renderer path use.
+    /// every renderer path use. `lastHealSizePoints` is converted through the **current** projection,
+    /// so the same screen size is written at every zoom.
     ///
-    /// 607 reverse gate: `HealBrush607.presetIsShortEdge` returns the legacy value unchanged, which
-    /// makes the same preset ring change size with zoom (acceptance §2.1 goes red).
+    /// 609 reverse gate: `HealBrush607.presetIsShortEdge` returns the legacy short-edge value
+    /// unchanged, so the second placement after a zoom reuses the old fraction and the second-click
+    /// assertion goes red.
     public var healPresetRadius: Double {
         if HealBrush607.presetIsShortEdge { return healRadius }
         guard let shortEdge = healPhotoShortEdgePoints?(), shortEdge.isFinite, shortEdge > 0 else {
             return healRadius
         }
-        let fraction = healRadiusPointsStorage / shortEdge
+        let fraction = healSizePointsStorage / shortEdge
         return min(max(fraction, HealSpot.radiusRange.lowerBound),
                    HealSpot.radiusRange.upperBound)
     }
 
-    /// 607 — change the screen preset and, when a spot is selected, refind its source at the new
-    /// radius. `reselectSource: false` is for a caller that is about to write its own offset (none
-    /// today) and for tests that want the view-state half alone.
+    /// Set the next spot's screen size, in view points. A pure view-state write: no document edit, no
+    /// history, no source search, and — by design — no write to any existing spot's `radius`.
     @discardableResult
-    public func setHealRadiusPoints(_ points: Double, reselectSource: Bool = true) -> Bool {
+    public func setLastHealSizePoints(_ points: Double) -> Bool {
         guard points.isFinite else { return false }
         let clamped = min(max(points, Self.healRadiusPointsRange.lowerBound),
                           Self.healRadiusPointsRange.upperBound)
-        let changed = clamped != healRadiusPointsStorage
-        if changed {
-            healRadiusPointsStorage = clamped
-            // Keep the legacy mirror honest so an old reader (and the panel's numeric readout) sees
-            // the short-edge value the next click would actually write.
-            if let shortEdge = healPhotoShortEdgePoints?(), shortEdge.isFinite, shortEdge > 0 {
-                healRadiusIsSyncing = true
-                healRadius = min(max(clamped / shortEdge, HealSpot.radiusRange.lowerBound),
-                                 HealSpot.radiusRange.upperBound)
-                healRadiusIsSyncing = false
-            }
-        }
-        guard reselectSource, let id = selectedHealSpotID,
-              let index = edit.healSpots.firstIndex(where: { $0.id == id }) else { return changed }
-        let spot = edit.healSpots[index]
-        let radius = healPresetRadius
-        // A caller may set the preset back to a point value it already held (a slider drag that
-        // returned, or a direct per-spot write between two ticks). The spot's own radius is still a
-        // different document value, so it must be written — a preset comparison alone would swallow
-        // the wheel tick.
-        guard changed || abs(spot.radius - radius) > 1e-12 else { return false }
-        var offset = spot.sourceOffset
-        var searched: HealSourceResult?
-        if autoHealSource, let image = healFrameProvider?() {
-            healSourceSearchCount += 1
-            let result = HealSpot.searchSource(in: image, center: spot.center, radius: radius)
-            searched = result
-            if result.status == .found { offset = result.offset }
-        }
-        applyEdit {
-            $0.healSpots[index].radius = radius
-            $0.healSpots[index].sourceOffset = offset
-        }
-        if let searched { setLastHealSource(searched) }
-        commitEdit(label: Loc.t("重新寻找源"))
+        guard clamped != healSizePointsStorage else { return false }
+        healSizePointsStorage = clamped
+        syncLegacyHealRadius()
         return true
+    }
+
+    /// 609 — setting the (now slider-less) preset is view state only. It deliberately does **not**
+    /// rewrite the selected spot: a spot's `radius` is short-edge units written only when the user
+    /// places it, drags its row slider, or uses the explicit wheel/key command. `reselectSource` is
+    /// retained for source compatibility and ignored.
+    @discardableResult
+    public func setHealRadiusPoints(_ points: Double, reselectSource: Bool = true) -> Bool {
+        _ = reselectSource
+        return setLastHealSizePoints(points)
+    }
+
+    /// Keep the legacy short-edge mirror honest for the reverse gate and old readers.
+    private func syncLegacyHealRadius() {
+        guard let shortEdge = healPhotoShortEdgePoints?(), shortEdge.isFinite, shortEdge > 0 else {
+            return
+        }
+        healRadiusIsSyncing = true
+        healRadius = min(max(healSizePointsStorage / shortEdge, HealSpot.radiusRange.lowerBound),
+                         HealSpot.radiusRange.upperBound)
+        healRadiusIsSyncing = false
     }
 
     /// Mode of the next spot.
