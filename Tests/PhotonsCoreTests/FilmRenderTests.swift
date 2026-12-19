@@ -149,3 +149,50 @@ extension FilmRenderTests {
         XCTAssertEqual(Array(boxed.rgba.prefix(3)), [0,0,0])
     }
 }
+
+extension FilmRenderTests {
+    func testGrainIsStableWhenPanningAndWithMTF() throws {
+        let g = try graph(2400, 48) { _,_ in RGB(repeating: 0.18) }
+        var edit = EditModel(film: .init(stock: .vision5219))
+        edit.sharpen.amount = 0
+        for mtf in [false, true] {
+            edit.film.mtf = mtf
+            edit.film.grain = false
+            let plain = try pixels(g, edit)
+            edit.film.grain = true
+            let full = try pixels(g, edit)
+            XCTAssertNotEqual(full, plain)
+            XCTAssertEqual(full, try pixels(g, edit, cache: false))
+            let window = try pixels(g, edit, window: .init(x: 365, y: 0, width: 512, height: 48))
+            for y in 0..<48 {
+                let i = (2400*y+365)*4
+                let j = 512*y*4
+                XCTAssertEqual(full[i..<(i+2048)], window[j..<(j+2048)])
+            }
+        }
+    }
+
+    func testGrainEnergyTracksStockSpeedAndFilmExposure() throws {
+        let g = try graph(6000, 12) { _,_ in RGB(repeating: 0.18) }
+        func energy(_ stock: FilmStock, _ shift: Double) throws -> Double {
+            var e = EditModel(film: .init(stock: stock, exposure: shift))
+            e.sharpen.amount = 0
+            let plain = try pixels(g, e)
+            e.film.grain = true
+            let grained = try pixels(g, e)
+            var sum = 0.0, squares = 0.0
+            for i in stride(from: 1, to: plain.count, by: 4) {
+                let d = Double(grained[i]) - Double(plain[i])
+                sum += d
+                squares += d * d
+            }
+            let count = Double(plain.count / 4)
+            XCTAssertEqual(sum / count, 0, accuracy: 0.001)
+            return squares / count
+        }
+        let normal = try energy(.portra400, 0)
+        XCTAssertGreaterThan(normal, try energy(.vision5203, 0))
+        XCTAssertGreaterThan(try energy(.portra400, -2), normal)
+        XCTAssertLessThan(try energy(.portra400, 2), normal)
+    }
+}

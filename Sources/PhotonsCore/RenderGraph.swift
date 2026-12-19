@@ -5034,6 +5034,15 @@ public final class RenderGraph {
             // is a model choice; the supplied curves describe nominal exposure.
             let edge = max(plan.frameSize.x, plan.frameSize.y) * Float(exp2(-0.15 * edit.film.exposure))
             let useMTF = edit.film.mtf && edge > 384
+            // FilmLab does not supply granularity measurements. Use a seeded
+            // texture whose correlation length follows ISO and effective frame size.
+            // The last two components are spacing (px) and amplitude (sRGB).
+            let speed = Float(stock.iso) / 100
+            let pitch = edge / 6000 * 1.2 * pow(speed, 0.28)
+            let amplitude = 0.043 * pow(speed, 0.26) * Float(exp2(-0.13 * edit.film.exposure))
+            let origin = plan.frameOrigin - plan.origin
+            var grain = SIMD4<Float>(origin.x, origin.y, max(1, pitch),
+                                     edit.film.grain ? amplitude * min(1, pitch) : 0)
             let color = useMTF ? try pool.obtain(plan.canvas) : out
             defer { if useMTF { pool.recycle(color) } }
             var controls = SIMD2<Float>(Float(exp2(edit.film.exposure)), useMTF ? 1 : 0)
@@ -5042,10 +5051,11 @@ public final class RenderGraph {
             enc.setBytes(&toRGB, length: MemoryLayout<simd_float4x4>.stride, index: 0)
             enc.setBytes(&fromRGB, length: MemoryLayout<simd_float4x4>.stride, index: 1)
             enc.setBytes(&controls, length: MemoryLayout<SIMD2<Float>>.stride, index: 2)
+            enc.setBytes(&grain, length: MemoryLayout<SIMD4<Float>>.stride, index: 3)
             dispatch(enc, p, plan.canvas)
             enc.endEncoding()
             if useMTF {
-                try encodeFilmMTF(cb, stock: stock, edge: edge,
+                try encodeFilmMTF(cb, stock: stock, edge: edge, grain: &grain,
                                   plan: plan, from: color, into: out)
             }
 
@@ -5369,7 +5379,7 @@ public final class RenderGraph {
     }
 
     private func encodeFilmMTF(_ cb: MTLCommandBuffer, stock: FilmStock, edge: Float,
-                               plan: Plan, from color: MTLTexture, into out: MTLTexture) throws {
+                               grain: inout SIMD4<Float>, plan: Plan, from color: MTLTexture, into out: MTLTexture) throws {
         let filter = try FilmMTF.load(stock: stock, edge: edge)
         // The fitted low-frequency term and centre tap become ill-conditioned
         // on thumbnails. Crossfade the combined operator from identity.
@@ -5426,6 +5436,7 @@ public final class RenderGraph {
         enc.setBytes(&bounds, length: MemoryLayout<SIMD4<Int32>>.stride, index: 1)
         enc.setBytes(&wide, length: MemoryLayout<SIMD4<Float>>.stride, index: 2)
         enc.setBytes(&fromRGB, length: MemoryLayout<simd_float4x4>.stride, index: 3)
+        enc.setBytes(&grain, length: MemoryLayout<SIMD4<Float>>.stride, index: 4)
         // 16×16 output tile with up to 9 neighbouring texels on all sides.
         let groups = MTLSize(width: (plan.canvas.width + 15) / 16,
                              height: (plan.canvas.height + 15) / 16, depth: 1)

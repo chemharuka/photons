@@ -240,6 +240,7 @@ extension EditHistory {
             .text(after.film.stock?.rawValue ?? ""))
         num("film.exposure", .color, before.film.exposure, after.film.exposure)
         flag("film.mtf", .color, before.film.mtf, after.film.mtf)
+        flag("film.grain", .color, before.film.grain, after.film.grain)
 
         // S1.7 — the curve. Structure first: a point added or removed is one row ("点数 2 → 3"),
         // not a coordinate that happens to land where the new point is.
@@ -681,6 +682,7 @@ extension EditHistory {
         "film.stock": Loc.t("胶片预设"),
         "film.exposure": Loc.t("胶片曝光基准"),
         "film.mtf": Loc.t("空间频率模拟"),
+        "film.grain": Loc.t("颗粒模拟"),
         "color.vibrance": Loc.t("自然饱和"),
         "color.saturation": Loc.t("饱和"),
         "color.global.hue": Loc.t("HSL[全局] 色相"),

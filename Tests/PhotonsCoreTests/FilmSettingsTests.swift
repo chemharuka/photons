@@ -134,8 +134,51 @@ final class FilmSettingsTests: XCTestCase {
         XCTAssertEqual(history.revert(at: 1)?.edit, edit)
     }
 
+    func testFilmGrainAvailableOnAllStocksAndOffByDefault() throws {
+        let old = Data(#"{"stock":"E100","exposure":-1,"mtf":true}"#.utf8)
+        let legacy = try JSONDecoder().decode(FilmSettings.self, from: old)
+        XCTAssertTrue(legacy.mtf)
+        XCTAssertFalse(legacy.grain)
+        let encoded = try JSONEncoder().encode(legacy)
+        let values = try XCTUnwrap(JSONSerialization.jsonObject(with: encoded) as? [String: Any])
+        XCTAssertNil(values["grain"])
+        XCTAssertEqual(FilmSettings(grain: true), .identity)
+        var film = FilmSettings(stock: .portra400, mtf: true, grain: true)
+        for stock in FilmStock.allCases {
+            film.stock = stock
+            XCTAssertTrue(film.grain)
+            XCTAssertEqual(try roundTrip(film), film)
+        }
+        film.stock = nil
+        film.grain = true
+        XCTAssertEqual(film, .identity)
+        let noStock = Data(#"{"grain":true}"#.utf8)
+        XCTAssertEqual(try JSONDecoder().decode(FilmSettings.self, from: noStock), .identity)
+    }
+
+    func testFilmGrainRevertsIndependentlyOfEffectsGrain() throws {
+        var edit = EditModel(film: .init(stock: .e100, exposure: 1, mtf: true))
+        let before = edit
+        var history = EditHistory(baseline: before)
+        edit.film.grain = true
+        XCTAssertFalse(edit.hasGrain)
+        XCTAssertEqual(edit.changedStages(from: before), [.film])
+        XCTAssertNotEqual(edit.keyMaterial(.film), before.keyMaterial(.film))
+        XCTAssertEqual(edit.keyMaterial(.grain), before.keyMaterial(.grain))
+        let enabled = try XCTUnwrap(history.commit(edit))
+        XCTAssertEqual(enabled.changes.map(\.field.key), ["film.grain"])
+        XCTAssertEqual(enabled.changes.first?.to, .flag(true))
+        edit.effects.grain = 34
+        history.commit(edit)
+        history = try roundTrip(history)
+        XCTAssertEqual(history.current, edit)
+        let reverted = try XCTUnwrap(history.revert(at: 1))
+        XCTAssertEqual(reverted.edit.film, before.film)
+        XCTAssertEqual(reverted.edit.effects, edit.effects)
+    }
+
     func testClipboardAndPresetsKeepFilmSeparateFromToneAndColor() throws {
-        var source = EditModel(film: .init(stock: .rvp50, exposure: 0.75, mtf: true))
+        var source = EditModel(film: .init(stock: .rvp50, exposure: 0.75, mtf: true, grain: true))
         source.light.exposure = -2
         source.color.saturation = 10
         var target = EditModel(film: .init(stock: .portra160, exposure: -1))

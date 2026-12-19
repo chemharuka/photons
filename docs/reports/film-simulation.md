@@ -25,3 +25,11 @@
 本次 swift test --filter 'FilmSettingsTests|FilmRenderTests|FilmMTFTests|LocalizationTableTests' 26 项通过，零跳过。另运行 python3.11 scripts/generate-film-tables.py /path/to/FilmLab-Python --check，前序 12 份色表逐字节通过。
 
 未测完整实拍对照。MTF 仅为模型近似，后续颗粒和画幅依赖本步。
+
+## PR-01c 让胶片颗粒随片种、曝光和原片坐标变化
+
+来源为个人分支 2792f607，依赖 PR-01b 46437098。在 FilmSettings、RenderGraph、Metal、历史、中文和英文资源中接入独立颗粒开关，缩放或移动窗口时使用全幅坐标，避免颗粒随窗口移动。
+
+本次 swift build --target PhotonsCoreTests 成功。对新测试包运行 xcrun xctest，FilmMTFTests、FilmSettingsTests、FilmRenderTests 和锐化版本断言共 22 项通过。
+
+未使用实拍胶片标定颗粒。撤销需先回退基于此项的曝光及画幅改动。

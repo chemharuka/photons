@@ -316,6 +316,7 @@ enum EditParameters {
         t.field("stock") { $0.stock == $1.stock }
         t.field("exposure") { areEqual($0.exposure, $1.exposure) }
         t.field("mtf") { $0.mtf == $1.mtf }
+        t.field("grain") { $0.grain == $1.grain }
         return t
     }()
 

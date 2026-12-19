@@ -805,6 +805,8 @@ private extension EditHistory {
             if let v = number(change.from) { doc.film.exposure = v }
         case "film.mtf":
             if let v = flag(change.from) { doc.film.mtf = v }
+        case "film.grain":
+            if let v = flag(change.from) { doc.film.grain = v }
         case "color.vibrance":
             if let v = number(change.from) { doc.color.vibrance = v }
         case "color.saturation":

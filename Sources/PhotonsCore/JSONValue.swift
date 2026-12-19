@@ -57,7 +57,7 @@ extension EditModel {
         m.light.temperature = 5600
         m.light.tint = 7
         m.light.blackOffset = 0.001
-        m.film = FilmSettings(stock: .portra400, exposure: 1, mtf: true)
+        m.film = FilmSettings(stock: .portra400, exposure: 1, mtf: true, grain: true)
         m.color.blackAndWhite = true
         m.color.bands[0].mix = 12
         m.color.global = HSLBand(hue: 1, saturation: 2, luminance: 3)

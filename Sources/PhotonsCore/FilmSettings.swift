@@ -54,7 +54,10 @@ public struct FilmSettings: Equatable, Codable, Sendable {
 
     public var stock: FilmStock? {
         didSet {
-            if stock == nil { exposure = 0 }
+            if stock == nil {
+                exposure = 0
+                grain = false
+            }
             if stock?.supportsMTF != true { mtf = false }
         }
     }
@@ -71,18 +74,26 @@ public struct FilmSettings: Equatable, Codable, Sendable {
         }
     }
 
+    /// Stock-dependent grain. The global Effects card retains its own grain settings.
+    public var grain: Bool {
+        didSet {
+            if stock == nil { grain = false }
+        }
+    }
+
     public var isIdentity: Bool { stock == nil }
 
-    public init(stock: FilmStock? = nil, exposure: Double = 0, mtf: Bool = false) {
+    public init(stock: FilmStock? = nil, exposure: Double = 0, mtf: Bool = false, grain: Bool = false) {
         self.stock = stock
         self.exposure = stock == nil ? 0 : Self.clamped(exposure)
         self.mtf = mtf && stock?.supportsMTF == true
+        self.grain = grain && stock != nil
     }
 
     public init(from decoder: any Decoder) throws {
         let c = try decoder.container(keyedBy: AnyCodingKey.self)
         self.init(stock: c.val("stock", FilmStock?.none), exposure: c.val("exposure", 0.0),
-                  mtf: c.val("mtf", false))
+                  mtf: c.val("mtf", false), grain: c.val("grain", false))
     }
 
     public func encode(to encoder: any Encoder) throws {
@@ -90,6 +101,7 @@ public struct FilmSettings: Equatable, Codable, Sendable {
         try c.encodeIfPresent(stock, forKey: AnyCodingKey("stock"))
         try c.encode(exposure, forKey: AnyCodingKey("exposure"))
         if mtf { try c.encode(true, forKey: AnyCodingKey("mtf")) }
+        if grain { try c.encode(true, forKey: AnyCodingKey("grain")) }
     }
 
     private static func clamped(_ value: Double) -> Double {
