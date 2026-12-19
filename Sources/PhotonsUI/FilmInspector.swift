@@ -9,27 +9,15 @@ extension InspectorView {
         return InspectorCardShell(title: Section.film.title,
                                   reset: { selectFilm(nil) },
                                   accessory: { EmptyView() }) {
-            HStack(spacing: 6) {
-                Text(Loc.t("胶片预设"))
-                    .font(.system(size: 10, weight: .medium))
-                    .foregroundStyle(.secondary)
-                    .fixedSize()
-                Spacer(minLength: 0)
-                Picker(Loc.t("胶片预设"), selection: Binding(
-                    get: { session.edit.film.stock }, set: { selectFilm($0) })) {
-                    Text(Loc.t("无")).tag(FilmStock?.none)
-                    Divider()
-                    ForEach(FilmStock.allCases, id: \.self) { item in
-                        Text(item.displayName).tag(Optional(item))
-                    }
+            filmPicker(Loc.t("胶片预设"), id: "film.stock", selection: Binding(
+                get: { session.edit.film.stock }, set: { selectFilm($0) })) {
+                Text(Loc.t("无")).tag(FilmStock?.none)
+                Divider()
+                ForEach(FilmStock.allCases, id: \.self) { item in
+                    Text(item.displayName).tag(Optional(item))
                 }
-                .labelsHidden()
-                .controlSize(.mini)
-                .pickerStyle(.menu)
-                .frame(maxWidth: 186)
-                .help(stock?.displayName ?? Loc.t("无"))
-                .accessibilityIdentifier("inspector.film.stock")
             }
+            .help(stock?.displayName ?? Loc.t("无"))
             sliderRow(Loc.t("胶片曝光基准"), filmExposure, FilmSettings.exposureRange,
                       "%.2f EV", decimals: 2, enabled: stock != nil,
                       accessibilityID: "inspector.film.exposure",
@@ -37,6 +25,14 @@ extension InspectorView {
                 if !$0 { commitFilmExposure() }
             }
             .help(Loc.t("先调整胶片曝光基准，显色后自动反向补偿相同档数。影调、色彩、空间频率和颗粒随之变化。“明暗”里的曝光可独立调整。"))
+
+            filmPicker(Loc.t("画幅"), id: "film.format", selection: filmFormat) {
+                ForEach(FilmFormat.allCases, id: \.self) { format in
+                    Text("\(format.displayName) · \(format.longEdgeMM.formatted()) mm").tag(format)
+                }
+            }
+            .disabled(stock == nil)
+            .help(Loc.t("把成片长边映射到所选画幅的长边，换算空间频率和颗粒大小。"))
 
             ViewThatFits(in: .horizontal) {
                 HStack(spacing: 18) { filmSwitches(supported) }
@@ -48,6 +44,24 @@ extension InspectorView {
                     .foregroundStyle(.secondary)
                     .fixedSize(horizontal: false, vertical: true)
             }
+        }
+    }
+
+    private func filmPicker<Value: Hashable, Content: View>(
+        _ label: String, id: String, selection: Binding<Value>, @ViewBuilder content: () -> Content
+    ) -> some View {
+        HStack(spacing: 6) {
+            Text(label)
+                .font(.system(size: 10, weight: .medium))
+                .foregroundStyle(.secondary)
+                .fixedSize()
+            Spacer(minLength: 0)
+            Picker(label, selection: selection, content: content)
+                .labelsHidden()
+                .controlSize(.mini)
+                .pickerStyle(.menu)
+                .frame(maxWidth: 186, alignment: .trailing)
+                .accessibilityIdentifier("inspector." + id)
         }
     }
 
@@ -86,6 +100,13 @@ extension InspectorView {
     func commitFilmExposure() {
         // Save each release, even if the user has dragged back to the previous value.
         session.commitEdit(label: Loc.t("胶片曝光基准"), coalesce: false)
+    }
+
+    var filmFormat: Binding<FilmFormat> {
+        Binding(get: { session.edit.film.format }, set: { value in
+            session.applyEdit { $0.film.format = value }
+            session.commitEdit(label: Loc.t("画幅"), coalesce: false)
+        })
     }
 
     func filmSwitch(_ key: WritableKeyPath<FilmSettings, Bool>, label: String) -> Binding<Bool> {

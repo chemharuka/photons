@@ -19,8 +19,8 @@ final class FilmInspectorTests: XCTestCase {
         XCTAssertEqual(session.edit.film.exposure, 1.24)
         XCTAssertEqual(session.history.count, history + 1)
         view.commitFilmExposure()
-        view.filmSwitch(\.mtf, label: "film.mtf").wrappedValue = true
-        view.filmSwitch(\.grain, label: "film.grain").wrappedValue = true
+        view.filmSwitch(\.mtf, label: "空间频率模拟").wrappedValue = true
+        view.filmSwitch(\.grain, label: "颗粒模拟").wrappedValue = true
         XCTAssertEqual(session.history.count, history + 4)
         let before = session.edit
         XCTAssertEqual(before.film, FilmSettings(stock: .portra400, exposure: 1.24, mtf: true, grain: true))
@@ -34,6 +34,33 @@ final class FilmInspectorTests: XCTestCase {
         view.selectFilm(.proImage100)
         XCTAssertFalse(session.edit.film.mtf)
         XCTAssertTrue(session.edit.film.grain)
+    }
+
+    func testFormatSelectionCommitsIndependentlyAndSurvivesStockChanges() {
+        let session = CatalogSession()
+        let panel = InspectorView(session: session)
+        panel.selectFilm(.portra400)
+        panel.filmExposure.wrappedValue = -1.25
+        panel.commitFilmExposure()
+        let initial = session.history.count
+        XCTAssertEqual(panel.filmFormat.wrappedValue, .film135)
+        panel.filmFormat.wrappedValue = .aps
+        panel.filmFormat.wrappedValue = .fourByFive
+        XCTAssertEqual(session.history.count, initial + 2)
+        XCTAssertEqual(session.edit.film, FilmSettings(stock: .portra400, exposure: -1.25, format: .fourByFive))
+        XCTAssertTrue(session.undo())
+        XCTAssertEqual(panel.filmFormat.wrappedValue, .aps)
+        XCTAssertTrue(session.redo())
+        panel.filmSwitch(\.grain, label: "颗粒模拟").wrappedValue = true
+        panel.selectFilm(.ultraMax400)
+        XCTAssertEqual(panel.filmFormat.wrappedValue, .fourByFive)
+        panel.filmFormat.wrappedValue = .sixByNine
+        XCTAssertTrue(session.edit.film.grain)
+        XCTAssertFalse(session.edit.film.mtf)
+        panel.selectFilm(nil)
+        XCTAssertEqual(panel.filmFormat.wrappedValue, .film135)
+        XCTAssertTrue(session.undo())
+        XCTAssertEqual(panel.filmFormat.wrappedValue, .sixByNine)
     }
 
     func testReturningToZeroIsASeparateSavedStep() {
@@ -61,6 +88,7 @@ final class FilmInspectorTests: XCTestCase {
         XCTAssertEqual(sections[i+1], .light)
         for stock: FilmStock? in [nil, .vision5207, .ultraMax400] {
             panel.selectFilm(stock)
+            if stock == .vision5207 { panel.filmFormat.wrappedValue = .fourByFive }
             let root = panel.filmCard.frame(width: 276).fixedSize(horizontal: false, vertical: true)
             let view = NSHostingView(rootView: root)
             let size = view.fittingSize

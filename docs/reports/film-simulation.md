@@ -57,3 +57,24 @@
 本次 swift test --filter 覆盖 FilmInspectorTests、InspectorWorkspaceTests、BlackLevelCardTests、CopySheetCardTests、CurvePanelTests 和 LocalizationTableTests，62 项通过，缺 L1030415 的黑电平用例跳过。另以 generate-film-mtf.py --check 复核十份扩展数据通过。
 
 限 macOS，未做其他语言人工检查或全套测试。回退前先撤销后续画幅入口，已有参数仍由核心解释。
+
+## 提交索引
+
+| 追踪编号 | 提交 | 行为 |
+| --- | --- | --- |
+| PR-01a | 8b03355a | 片种和显色 |
+| PR-01b | 46437098 | 空间频率响应 |
+| PR-01c | 44d6ab26 | 颗粒 |
+| PR-01d | e8b849ce | 反向曝光补偿 |
+| PR-01e | b08f10fe | 画幅与尺寸计算 |
+| PR-01f | 08294196 | Mac 面板 |
+| PR-01g | 本节所在提交 | 画幅菜单 |
+
+
+## PR-01g 在胶片面板显示画幅菜单和成片长边毫米数
+
+来源为个人分支 82179045，依赖 PR-01e b08f10fe、PR-01f 08294196。此前画幅只能通过底层设置修改。FilmInspector 加入五档画幅、长边毫米数与帮助文字，更新两套本地化及 FilmInspectorTests，覆盖撤销和重置。
+
+本次 swift test --filter 定向回归含胶片、历史、预设、缓存、复制、界面、本地化等共 243 项通过，缺 L1030415 的黑电平用例跳过。检查中英文截图，英文 4 项 FilmInspectorTests 通过。python3 scripts/check-metal-abi.py 检查 29 个结构体通过。
+
+另以 PHOTONS_LANGUAGE=en 跑面板与本地化合计 12 项通过，原有 testPlaceholdersAndFormatSpecifiers 硬编码中文“档”，英文返回“stops”，1 项失败。该断言与原有译文未改，默认语言下通过。未运行完整 make verify。回退本项只撤去画幅入口。
