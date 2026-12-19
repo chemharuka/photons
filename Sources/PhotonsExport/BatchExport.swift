@@ -181,7 +181,8 @@ public enum BatchExporter {
         try? FileManager.default.createDirectory(at: outputDirectory, withIntermediateDirectories: true)
 
         let collector = Collector(count: items.count)
-        let allocator = OutputNameAllocator()
+        let allocator = OutputNameAllocator(protecting: preset.conflict == .overwrite
+            ? items.compactMap(\.sourceURL) : [])
         let queue = OperationQueue()
         queue.name = "photons.batch-export"
         queue.maxConcurrentOperationCount = limit
@@ -531,7 +532,13 @@ final class OutputNameAllocator {
     private let fm = FileManager.default
     private var used: Set<String> = []
 
-    init() {}
+    init(protecting originals: [URL] = []) {
+        used = Set(originals.map(Self.key))
+    }
+
+    private static func key(_ url: URL) -> String {
+        url.resolvingSymlinksInPath().standardizedFileURL.path.lowercased()
+    }
 
     /// `nil` means "skip": the caller must not write anything for this item.
     func reserve(base: String, ext: String, in directory: URL,
@@ -539,22 +546,24 @@ final class OutputNameAllocator {
         lock.lock(); defer { lock.unlock() }
         let suffix = ext.isEmpty ? "" : "." + ext
         let first = directory.appendingPathComponent(base + suffix)
-        let firstKey = first.standardizedFileURL.path.lowercased()
+        let firstKey = Self.key(first)
 
         switch policy {
-        case .overwrite:
-            used.insert(firstKey)
-            return first
         case .skip:
             guard !used.contains(firstKey), !fm.fileExists(atPath: first.path) else { return nil }
             used.insert(firstKey)
             return first
+        case .overwrite:
+            // Only a pre-existing output may be replaced. Protect every
+            // original and every name already reserved in this batch.
+            if used.insert(firstKey).inserted { return first }
+            fallthrough
         case .rename:
             var n = 0
             while n < 10_000 {
                 let name = base + (n == 0 ? "" : "-\(n)") + suffix
                 let url = directory.appendingPathComponent(name)
-                let key = url.standardizedFileURL.path.lowercased()
+                let key = Self.key(url)
                 if !used.contains(key) && !fm.fileExists(atPath: url.path) {
                     used.insert(key)
                     return url
@@ -563,7 +572,7 @@ final class OutputNameAllocator {
             }
             let fallback = directory.appendingPathComponent(base + "-" + UUID().uuidString.prefix(8)
                                                             + suffix)
-            used.insert(fallback.standardizedFileURL.path.lowercased())
+            used.insert(Self.key(fallback))
             return fallback
         }
     }
