@@ -15,6 +15,9 @@ public enum FilmStock: String, Codable, CaseIterable, Sendable {
     case proImage100 = "ProImage100"
     case ultraMax400 = "UltraMax400"
 
+    /// FilmLab includes spatial response curves for ten of the twelve stocks.
+    public var supportsMTF: Bool { self != .proImage100 && self != .ultraMax400 }
+
     public var displayName: String {
         switch self {
         case .portra160: return "Kodak Portra 160"
@@ -52,6 +55,7 @@ public struct FilmSettings: Equatable, Codable, Sendable {
     public var stock: FilmStock? {
         didSet {
             if stock == nil { exposure = 0 }
+            if stock?.supportsMTF != true { mtf = false }
         }
     }
 
@@ -61,16 +65,31 @@ public struct FilmSettings: Equatable, Codable, Sendable {
         didSet { exposure = stock == nil ? 0 : Self.clamped(exposure) }
     }
 
+    public var mtf: Bool {
+        didSet {
+            if stock?.supportsMTF != true { mtf = false }
+        }
+    }
+
     public var isIdentity: Bool { stock == nil }
 
-    public init(stock: FilmStock? = nil, exposure: Double = 0) {
+    public init(stock: FilmStock? = nil, exposure: Double = 0, mtf: Bool = false) {
         self.stock = stock
         self.exposure = stock == nil ? 0 : Self.clamped(exposure)
+        self.mtf = mtf && stock?.supportsMTF == true
     }
 
     public init(from decoder: any Decoder) throws {
         let c = try decoder.container(keyedBy: AnyCodingKey.self)
-        self.init(stock: c.val("stock", FilmStock?.none), exposure: c.val("exposure", 0.0))
+        self.init(stock: c.val("stock", FilmStock?.none), exposure: c.val("exposure", 0.0),
+                  mtf: c.val("mtf", false))
+    }
+
+    public func encode(to encoder: any Encoder) throws {
+        var c = encoder.container(keyedBy: AnyCodingKey.self)
+        try c.encodeIfPresent(stock, forKey: AnyCodingKey("stock"))
+        try c.encode(exposure, forKey: AnyCodingKey("exposure"))
+        if mtf { try c.encode(true, forKey: AnyCodingKey("mtf")) }
     }
 
     private static func clamped(_ value: Double) -> Double {

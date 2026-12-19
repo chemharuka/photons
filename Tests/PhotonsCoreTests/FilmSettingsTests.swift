@@ -81,8 +81,61 @@ final class FilmSettingsTests: XCTestCase {
         XCTAssertEqual(history.revert(at: 1)?.edit.film, .identity)
     }
 
+    func testMTFRequiresAStockWithResponseCurves() throws {
+        let old = Data(#"{"stock":"Portra400","exposure":1}"#.utf8)
+        let legacy = try JSONDecoder().decode(FilmSettings.self, from: old)
+        XCTAssertFalse(legacy.mtf)
+        let encoded = try JSONEncoder().encode(legacy)
+        let values = try XCTUnwrap(JSONSerialization.jsonObject(with: encoded) as? [String: Any])
+        XCTAssertNil(values["mtf"])
+        XCTAssertEqual(FilmStock.allCases.filter { !$0.supportsMTF }, [.proImage100, .ultraMax400])
+        for stock in FilmStock.allCases {
+            let film = FilmSettings(stock: stock, mtf: true)
+            XCTAssertEqual(film.mtf, stock.supportsMTF)
+            XCTAssertEqual(try roundTrip(film), film)
+        }
+        let invalid = Data(#"{"stock":"UltraMax400","mtf":true}"#.utf8)
+        XCTAssertFalse(try JSONDecoder().decode(FilmSettings.self, from: invalid).mtf)
+        var film = FilmSettings(stock: .portra400, exposure: 1, mtf: true)
+        film.stock = .e100
+        XCTAssertTrue(film.mtf)
+        film.stock = .proImage100
+        XCTAssertFalse(film.mtf)
+        XCTAssertEqual(film.exposure, 1)
+        film.mtf = true
+        XCTAssertFalse(film.mtf)
+        film.stock = .rvp50
+        XCTAssertFalse(film.mtf)
+        film.mtf = true
+        film.stock = nil
+        film.mtf = true
+        XCTAssertEqual(film, .identity)
+    }
+
+    func testMTFHistoryRevertsToggleAndUnsupportedStockSwitch() throws {
+        let old = EditModel(film: .init(stock: .portra400, exposure: 0.5))
+        var edit = old
+        var history = EditHistory(baseline: old)
+        edit.film.mtf = true
+        XCTAssertEqual(edit.changedStages(from: old), [.film])
+        XCTAssertNotEqual(edit.keyMaterial(.film), old.keyMaterial(.film))
+        XCTAssertFalse(edit.decodesDifferently(from: old))
+        let enabled = try XCTUnwrap(history.commit(edit))
+        XCTAssertEqual(enabled.changes.map(\.field.key), ["film.mtf"])
+        XCTAssertEqual(enabled.changes.first?.to, .flag(true))
+        history = try roundTrip(history)
+        XCTAssertEqual(history.current, edit)
+        XCTAssertEqual(history.revert(at: 1)?.edit, old)
+        history = EditHistory(baseline: edit)
+        var switched = edit
+        switched.film.stock = .ultraMax400
+        let change = try XCTUnwrap(history.commit(switched))
+        XCTAssertEqual(change.changes.map(\.field.key), ["film.stock", "film.mtf"])
+        XCTAssertEqual(history.revert(at: 1)?.edit, edit)
+    }
+
     func testClipboardAndPresetsKeepFilmSeparateFromToneAndColor() throws {
-        var source = EditModel(film: .init(stock: .rvp50, exposure: 0.75))
+        var source = EditModel(film: .init(stock: .rvp50, exposure: 0.75, mtf: true))
         source.light.exposure = -2
         source.color.saturation = 10
         var target = EditModel(film: .init(stock: .portra160, exposure: -1))

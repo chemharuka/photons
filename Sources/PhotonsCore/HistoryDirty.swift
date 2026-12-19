@@ -315,6 +315,7 @@ enum EditParameters {
         var t = FieldTable<FilmSettings>()
         t.field("stock") { $0.stock == $1.stock }
         t.field("exposure") { areEqual($0.exposure, $1.exposure) }
+        t.field("mtf") { $0.mtf == $1.mtf }
         return t
     }()
 

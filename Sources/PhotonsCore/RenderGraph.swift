@@ -5029,14 +5029,25 @@ public final class RenderGraph {
             let p = try kernels.pipeline(file: "film", function: "film_color")
             var toRGB = Self.primariesMatrix(from: .working, to: .sRGB)
             var fromRGB = Self.primariesMatrix(from: .sRGB, to: .working)
-            var shift = Float(exp2(edit.film.exposure))
-            let enc = try encoder(cb, p, in: src, out: out)
+            // FilmLab measures line pairs/mm on a 36 mm frame. Use the entire
+            // frame even when panning a 1:1 window. The exposure dependence
+            // is a model choice; the supplied curves describe nominal exposure.
+            let edge = max(plan.frameSize.x, plan.frameSize.y) * Float(exp2(-0.15 * edit.film.exposure))
+            let useMTF = edit.film.mtf && edge > 384
+            let color = useMTF ? try pool.obtain(plan.canvas) : out
+            defer { if useMTF { pool.recycle(color) } }
+            var controls = SIMD2<Float>(Float(exp2(edit.film.exposure)), useMTF ? 1 : 0)
+            let enc = try encoder(cb, p, in: src, out: color)
             enc.setTexture(lut, index: 2)
             enc.setBytes(&toRGB, length: MemoryLayout<simd_float4x4>.stride, index: 0)
             enc.setBytes(&fromRGB, length: MemoryLayout<simd_float4x4>.stride, index: 1)
-            enc.setBytes(&shift, length: MemoryLayout<Float>.size, index: 2)
+            enc.setBytes(&controls, length: MemoryLayout<SIMD2<Float>>.stride, index: 2)
             dispatch(enc, p, plan.canvas)
             enc.endEncoding()
+            if useMTF {
+                try encodeFilmMTF(cb, stock: stock, edge: edge,
+                                  plan: plan, from: color, into: out)
+            }
 
         case .toneMap:
             // 098: contrast moved to S1.8, so this stage is one entry point again: the three region
@@ -5355,6 +5366,71 @@ public final class RenderGraph {
             dispatch(enc, p, plan.canvas)
             enc.endEncoding()
         }
+    }
+
+    private func encodeFilmMTF(_ cb: MTLCommandBuffer, stock: FilmStock, edge: Float,
+                               plan: Plan, from color: MTLTexture, into out: MTLTexture) throws {
+        let filter = try FilmMTF.load(stock: stock, edge: edge)
+        // The fitted low-frequency term and centre tap become ill-conditioned
+        // on thumbnails. Crossfade the combined operator from identity.
+        let t = min(1, max(0, (edge - 384) / 128))
+        let strength = t * t * (3 - 2 * t)
+        var kernel = filter.kernel
+        if strength < 1 {
+            for i in kernel.indices { kernel[i] *= strength }
+            kernel[kernel.count / 2] += SIMD4<Float>(repeating: 1 - strength)
+        }
+        let rect = plan.drawnRect
+        var bounds = SIMD4<Int32>(Int32(rect.x), Int32(rect.y),
+                                  Int32(max(1, rect.width)), Int32(max(1, rect.height)))
+        let size = ImageSize(width: max(1, (rect.width + 3) / 4), height: max(1, (rect.height + 3) / 4))
+        let low = try scratch("film-low", width: size.width, height: size.height, format: .rgba16Float)
+        let tmp = try scratch("film-blur", width: size.width, height: size.height, format: .rgba16Float)
+        let down = try kernels.pipeline(file: "film", function: "film_downsample")
+        let reduce = try encoder(cb, down, in: color, out: low)
+        reduce.setBytes(&bounds, length: MemoryLayout<SIMD4<Int32>>.stride, index: 0)
+        dispatch(reduce, down, size)
+        reduce.endEncoding()
+
+        // Quarter-scale low frequency compensation from mtf.py. Normalize in
+        // Float before either pass so the high and low terms sum to unity.
+        let sigma = max(0.1, 2.85 * min(edge, 32768) / 2160)
+        let radius = Int(ceil(4 * sigma))
+        let weights = (0...radius).map { x -> Float in
+            let t = Float(x) / sigma
+            return exp(-0.5 * t * t)
+        }
+        let sum = 2 * weights.reduce(0, +) - weights[0]
+        let gaussian = weights.map { $0 / sum }
+        let blur = try kernels.pipeline(file: "film", function: "film_blur")
+        for horizontal in [true, false] {
+            let enc = try encoder(cb, blur, in: horizontal ? low : tmp, out: horizontal ? tmp : low)
+            var axis = SIMD2<Int32>(horizontal ? 1 : 0, Int32(radius))
+            enc.setBytes(&axis, length: MemoryLayout<SIMD2<Int32>>.stride, index: 0)
+            gaussian.withUnsafeBytes { enc.setBytes($0.baseAddress!, length: $0.count, index: 1) }
+            dispatch(enc, blur, size)
+            enc.endEncoding()
+        }
+
+        let taps = kernel.withUnsafeBytes { ptr in
+            device.makeBuffer(bytes: ptr.baseAddress!, length: ptr.count, options: .storageModeShared)
+        }
+        guard let taps else { throw RenderError.allocationFailed("film MTF taps") }
+        let apply = try kernels.pipeline(file: "film", function: "film_mtf")
+        let enc = try encoder(cb, apply, in: color, out: out)
+        var fromRGB = Self.primariesMatrix(from: .sRGB, to: .working)
+        var wide = filter.wide * strength
+        wide.w = Float(filter.radius)
+        enc.setTexture(low, index: 2)
+        enc.setBuffer(taps, offset: 0, index: 0)
+        enc.setBytes(&bounds, length: MemoryLayout<SIMD4<Int32>>.stride, index: 1)
+        enc.setBytes(&wide, length: MemoryLayout<SIMD4<Float>>.stride, index: 2)
+        enc.setBytes(&fromRGB, length: MemoryLayout<simd_float4x4>.stride, index: 3)
+        // 16×16 output tile with up to 9 neighbouring texels on all sides.
+        let groups = MTLSize(width: (plan.canvas.width + 15) / 16,
+                             height: (plan.canvas.height + 15) / 16, depth: 1)
+        enc.dispatchThreadgroups(groups, threadsPerThreadgroup: MTLSize(width: 16, height: 16, depth: 1))
+        enc.endEncoding()
     }
 
     // MARK: - S2.5 contrast (228; 098's file, display-referred)

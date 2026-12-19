@@ -17,3 +17,11 @@
 本次 swift test 核心回归 130 项通过，无跳过，含 FilmRenderTests、CopyDefaults442Tests、PresetTests、LocalizationTableTests 和缓存断言。git diff --cached --check 通过。
 
 未跑全量测试。这里为基础显色，后续参数和控制面板依赖本项。
+
+## PR-01b 按片种和曝光模拟胶片空间频率响应
+
+来源为个人分支 4f98c2c9，依赖 PR-01a 8b03355a。为有数据的十种片种增加可选 MTF 滤波，接入 FilmMTF、显影图、Metal、历史记录、本地化、测试及生成脚本。没有数据时保持关闭。
+
+本次 swift test --filter 'FilmSettingsTests|FilmRenderTests|FilmMTFTests|LocalizationTableTests' 26 项通过，零跳过。另运行 python3.11 scripts/generate-film-tables.py /path/to/FilmLab-Python --check，前序 12 份色表逐字节通过。
+
+未测完整实拍对照。MTF 仅为模型近似，后续颗粒和画幅依赖本步。

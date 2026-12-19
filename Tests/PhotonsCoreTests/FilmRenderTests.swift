@@ -93,3 +93,59 @@ final class FilmRenderTests: XCTestCase {
         XCTAssertEqual(Array(boxed.rgba.prefix(3)), [0,0,0])
     }
 }
+
+extension FilmRenderTests {
+    func testMTFRespectsFlatFieldsAndChangesWithExposureAndFrameScale() throws {
+        // Odd sizes also exercise the last partial threadgroup and downsample cell.
+        for width in [961, 2401] {
+            let g = try graph(width, 33) { x, _ in
+                RGB(repeating: x < width/2 ? 0.18 : (x.isMultiple(of: 2) ? 0.08 : 0.45))
+            }
+            var edit = EditModel(film: .init(stock: .portra400))
+            edit.sharpen.amount = 0
+            let base = try pixels(g, edit)
+            edit.film.mtf = true
+            let filtered = try pixels(g, edit)
+            XCTAssertTrue(filtered.allSatisfy { $0.isFinite })
+            for c in 0..<3 {
+                XCTAssertEqual(Float(filtered[c]), Float(base[c]), accuracy: 0.001)
+            }
+            let i = 4 * (width - 50)
+            XCTAssertGreaterThan(abs(Float(filtered[i]) - Float(base[i])), 0.001)
+            // Measure the effect of the filter separately from the color response.
+            edit.film.exposure = -2
+            let under = try pixels(g, edit)
+            edit.film.mtf = false
+            let plain = try pixels(g, edit)
+            let first = Float(filtered[i]) - Float(base[i])
+            let second = Float(under[i]) - Float(plain[i])
+            XCTAssertGreaterThan(abs(first - second), 0.001)
+        }
+    }
+
+    func testTinyPreviewBypassesUnstableMTFFit() throws {
+        let g = try graph(224, 40) { x,_ in RGB(repeating: Float(x%10) / 10) }
+        var edit = EditModel(film: .init(stock: .rdpIII))
+        let unfiltered = try pixels(g, edit)
+        edit.film.mtf = true
+        XCTAssertEqual(try pixels(g, edit), unfiltered)
+    }
+
+    func testMTFWindowUsesWholeFrameScaleAndLeavesMatteAlone() throws {
+        let g = try graph(3000, 48) { x, _ in RGB(repeating: x.isMultiple(of: 2) ? 0.1 : 0.4) }
+        var edit = EditModel(film: .init(stock: .vision5207, mtf: true))
+        edit.sharpen.amount = 0
+        let full = try pixels(g, edit)
+        // Python apply_mtf on alternating .1 / .4 scene grey at 3000 px.
+        let expected: [Float] = [114,105,101,145,155,159]
+        for i in expected.indices {
+            XCTAssertEqual(Float(full[1400*4 + (i/3)*4 + i%3])*255, expected[i], accuracy: 1.5)
+        }
+        let crop = try pixels(g, edit, window: .init(x: 1200, y: 0, width: 400, height: 48))
+        for i in 0..<24 {
+            XCTAssertEqual(Float(full[1400*4+i]), Float(crop[200*4+i]), accuracy: 0.002)
+        }
+        let boxed = try XCTUnwrap(g.render(edit, options: .init(canvas: .init(width: 640, height: 160))).display)
+        XCTAssertEqual(Array(boxed.rgba.prefix(3)), [0,0,0])
+    }
+}
