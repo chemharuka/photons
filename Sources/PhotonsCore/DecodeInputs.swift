@@ -202,7 +202,7 @@ public struct RenderInputs: Sendable, Equatable {
     /// without it keeps this key byte for byte — the same discipline the mask stages would need if
     /// they were ever conditional.
     public var key: String {
-        RenderStage.order
+        let stages = RenderStage.order
             .filter { $0 != .localColor || edit.hasLocalColor }
             .filter { $0 != .hsl || edit.hasHSL }
             // 140: and S3.6b is the seventh. A document without a sampled-and-adjusted point keeps
@@ -228,6 +228,7 @@ public struct RenderInputs: Sendable, Equatable {
             // 117: and S1.9 (去雾) is the sixth. Its link lives in the linear chain and must not add a
             // segment to a document that has never touched the slider.
             .filter { $0 != .dehaze || edit.hasDehaze }
+        return stages.filter { $0 != .film || edit.hasFilm }
             .map { "\($0.rawValue)=\(edit.keyMaterial($0))" }
             .joined(separator: "|")
     }

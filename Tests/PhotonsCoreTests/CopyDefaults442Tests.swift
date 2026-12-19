@@ -4,7 +4,7 @@ import Foundation
 
 /// 442 — 复制设置带默认值，粘贴把对应 key 写回默认。
 ///
-/// The audit table is executable here: `leaves()` lists every copyable leaf exactly once (102 rows,
+/// The audit table is executable here: `leaves()` lists every copyable leaf exactly once (103 rows,
 /// the same number as `EditSnapshot.fullDocumentFieldCount`), with a writer and a reader. The two
 /// table-driven tests then ask each row the two questions the ticket is about:
 ///
@@ -25,8 +25,8 @@ final class CopyDefaults442Tests: XCTestCase {
         let read: (EditModel) -> String
     }
 
-    /// 102 rows. Groups, in `fullDocumentFieldCount` order:
-    /// geometry 14, light 10, curve 4, color 38, 色彩分级 9, detail 5, 校正 2, 校准 7, effects 13.
+    /// 103 rows. Groups, in `fullDocumentFieldCount` order:
+    /// geometry 14, light 10, curve 4, color 38, 色彩分级 9, detail 5, 校正 2, 校准 7, effects 13, film 1.
     private func leaves() -> [LeafCase] {
         var out: [LeafCase] = []
         func add(_ key: String,
@@ -216,6 +216,11 @@ final class CopyDefaults442Tests: XCTestCase {
         addDouble("effects.sharpenDetail", { $0.sharpen.detail = $1 }, { $0.sharpen.detail })
         addDouble("effects.sharpenMasking", { $0.sharpen.masking = $1 }, { $0.sharpen.masking })
 
+        // Film stock and exposure travel together.
+        add("film", { m, n in m.film = FilmSettings(stock: .portra400, exposure: Double(n) / 4) }, {
+            "\($0.film.stock?.rawValue ?? "none")|\($0.film.exposure)"
+        })
+
         return out
     }
 
@@ -237,6 +242,7 @@ final class CopyDefaults442Tests: XCTestCase {
         XCTAssertEqual(snapshot.optics?.fieldCount, OpticsPatch.fullFieldCount)
         XCTAssertEqual(snapshot.calibration?.fieldCount, CalibrationPatch.fullFieldCount)
         XCTAssertEqual(snapshot.effects?.fieldCount, EffectsPatch.fullFieldCount)
+        XCTAssertEqual(snapshot.film, .identity)
         XCTAssertTrue(snapshot.isEmpty == false)
     }
 

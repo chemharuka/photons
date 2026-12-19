@@ -23,6 +23,7 @@ final class FieldCoverageTests: XCTestCase {
         [
             ("GeometryGroup", stored(GeometryGroup()), EditParameters.geometryFields.names),
             ("LightGroup", stored(LightGroup()), EditParameters.lightFields.names),
+            ("FilmSettings", stored(FilmSettings()), EditParameters.filmFields.names),
             ("CurveGroup", stored(CurveGroup()), EditParameters.curveFields.names),
             ("ColorGroup", stored(ColorGroup()), EditParameters.colorFields.names),
             ("ColorGradingGroup", stored(ColorGradingGroup()), EditParameters.colorGradingFields.names),

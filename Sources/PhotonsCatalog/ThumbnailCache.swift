@@ -129,7 +129,7 @@ public enum ThumbSpec: String, Sendable, CaseIterable, Codable {
 public enum ThumbFingerprintBaseline {
     static let version: [RenderStage: Int] = [
         .heal: 2, .geometry: 5, .sceneLinear: 10, .maskAtlas: 6, .localApply: 6,
-        .curve: 3, .dehaze: 11, .vignette: 3, .toneMap: 7, .contrast: 3,
+        .curve: 3, .dehaze: 11, .vignette: 3, .film: 1, .toneMap: 7, .contrast: 3,
         .color: 1, .bw: 1, .localColor: 1, .hsl: 1, .pointColour: 3, .grade: 1,
         .detailFX: 4, .sharpen: 3, .grain: 1, .display: 1,
     ]
@@ -234,10 +234,12 @@ public enum ThumbRecipe {
         }
         // `algorithmVersion: false` drops `keyMaterial`'s own live token; `v(s)` re-adds it here so
         // the two halves cannot disagree about which version this key names.
-        let stageKeys = RenderStage.order
+        // Keep existing photo fingerprints stable when FilmLab is off.
+        let stages = RenderStage.order.filter { $0 != .film || document.hasFilm }
+        let stageKeys = stages
             .map { document.keyMaterial($0, algorithmVersion: false) + ";alg=\(v($0))" }
             .joined(separator: "|")
-        let versionSegment = RenderStage.order.map { "\($0.rawValue)=\(v($0))" }.joined(separator: ";")
+        let versionSegment = stages.map { "\($0.rawValue)=\(v($0))" }.joined(separator: ";")
         var material = "\(stageKeys)|\(versionSegment)|\(spec.rawValue)"
             + "|sv\(spec.schemaVersion)"
         // 506-C: the decode version the grid actually ran is a **policy**, not the document's

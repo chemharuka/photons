@@ -251,8 +251,17 @@ final class PresetTests: XCTestCase {
         // *rendered* groups a preset can reach is therefore still everything except masks and heal.
         XCTAssertEqual(mapped, Set(RenderGroup.allCases).subtracting([.masks, .heal]),
                        "every document group is presetable except masks and heal")
-        // 6 → 7 with 2026-10-28's 色彩分级 (S3.8); 7 → 8 with 179's 校准.
-        XCTAssertEqual(PresetGroup.allCases.count, 8)
+        // Film is independently selectable so a color preset leaves the stock untouched.
+        XCTAssertEqual(PresetGroup.allCases.count, 9)
+    }
+
+    func testSectionPresetLeavesDefaultFilmUntouchedWhileWholeGroupResetsIt() throws {
+        let target = EditModel(film: .init(stock: .e100, exposure: -0.5))
+        let section = Preset(name: "Section", fromSections: [.film], of: .neutral)
+        let decoded = try JSONDecoder().decode(Preset.self, from: JSONEncoder().encode(section))
+        XCTAssertEqual(decoded.apply(to: target), target)
+        let whole = Preset(name: "Group", from: .neutral, groups: [.film])
+        XCTAssertEqual(whole.apply(to: target).film, .identity)
     }
 
     func testPresetGroupParsingAcceptsTokensAndReportsUnknown() {

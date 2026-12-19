@@ -286,6 +286,24 @@ final class CopySettingsSectionsTests: XCTestCase {
 
     // MARK: - the checklist model (全选 / 全不选 / 预设组合)
 
+    func testFilmClipboardDistinguishesAResetFromALegacyPayload() throws {
+        var target = EditModel(film: .init(stock: .portra400, exposure: 0.75))
+        target.light.exposure = -1
+        let clear = EditSnapshot.capture(.neutral).filtered(to: [.film])
+        let decoded = try JSONDecoder().decode(EditSnapshot.self, from: JSONEncoder().encode(clear))
+        XCTAssertEqual(decoded.fieldCount, 1)
+        XCTAssertEqual(decoded.sections, [.film])
+        XCTAssertFalse(decoded.requiresDecode)
+        var expected = target
+        expected.film = .identity
+        XCTAssertEqual(decoded.applied(to: target), expected)
+
+        let legacy = Data(#"{"schemaVersion":3,"light":{"exposure":0.5}}"#.utf8)
+        let old = try JSONDecoder().decode(EditSnapshot.self, from: legacy)
+        XCTAssertNil(old.film)
+        XCTAssertEqual(old.applied(to: target).film, target.film)
+    }
+
     func testTheChecklistHasTheThreeAnswersAndCountsMasksIn() {
         var selection = CopySettingsSelection.all
         XCTAssertEqual(selection.sections, Set(EditSnapshotSection.copyable))
@@ -294,12 +312,15 @@ final class CopySettingsSectionsTests: XCTestCase {
         XCTAssertTrue(selection.contains(.masks))
         // 081: the summary names the **cards**, in the panel's order (164 added 细节/开发).
         XCTAssertEqual(selection.summary,
-                       "将复制：白平衡 · 黑电平 · 明暗 · 色彩 · 黑白 · HSL · 色彩分级 · 校准 · 曲线 · 开发 · 校正 · 细节 · 效果 · 裁切 · 蒙版")
+                       "将复制：白平衡 · 黑电平 · 胶片模拟 · 明暗 · 色彩 · 黑白 · HSL · 色彩分级 · 校准 · 曲线 · 开发 · 校正 · 细节 · 效果 · 裁切 · 蒙版")
 
         selection.selectNone()
         XCTAssertTrue(selection.isEmpty)
         XCTAssertEqual(selection.matchingPreset, .none)
         XCTAssertEqual(selection.summary, "未选任何组：粘贴什么也不会发生")
+
+        selection.select(.color)
+        XCTAssertTrue(selection.contains(.film))
 
         // 081: 黑电平 joined 基本 (see `CopySettingsSelection.Preset.basic`).
         selection.select(.basic)
