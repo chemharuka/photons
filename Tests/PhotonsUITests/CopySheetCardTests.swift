@@ -197,7 +197,7 @@ final class CopySheetCardTests: XCTestCase {
                             InspectorView.cardTitles(in: .transform),
                             InspectorView.cardTitles(in: .masks)].flatMap { $0 })
                            // 334: 变换工作区的第三张卡改名为「变换」（原「旋转」），裁切/校正都有复制行.
-                           .subtracting(["变换", "点颜色"]).union([EditSnapshotSection.film.title]))
+                           .subtracting(["变换", "点颜色"]))
         // 319: 子项默认展开，所以「默认」的这张表就是 16 卡 + 每个参数一行（§2.1）。
         XCTAssertEqual(view.rows.count, 16 + EditSnapshotChild.allCases.count,
                        "319：默认画 16 张卡和它们的全部参数")

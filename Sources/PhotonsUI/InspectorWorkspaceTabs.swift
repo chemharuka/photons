@@ -89,7 +89,7 @@ public enum InspectorWorkspace: String, CaseIterable, Identifiable, Hashable, Se
             // Membership is listed in the panel's own render order (`Section.allCases`: 曲线 above
             // 开发 since 2026-10-28), because `UISmokeWorkspaceSwitchTests` compares titles to this.
             // 164: 开发 (was 细节) → 校正 → 细节 (new) → 效果.
-            return [.whiteBalance, .blackLevel, .light, .color, .curve, .detail, .correction,
+            return [.whiteBalance, .blackLevel, .film, .light, .color, .curve, .detail, .correction,
                     .detailFX, .effects]
         case .transform:
             // 2026-10-27 — 裁切. The user's ask: 「点开变换窗口，**第一个卡片是裁切**」. 087 added the

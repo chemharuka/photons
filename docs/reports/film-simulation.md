@@ -49,3 +49,11 @@
 本次 swift build --target PhotonsCoreTests 成功。xcrun xctest 运行 FilmRenderTests、FilmMTFTests、FilmSettingsTests 和锐化版本断言共 30 项通过。
 
 没有数据的片种无法开启频率模拟。面板的画幅菜单依赖此项，尚未跑全套。
+
+## PR-01f 在 Mac 调整面板加入胶片选择、曝光基准与空间效果开关
+
+来源为个人分支 ecb16a51、9fd11833（中文参数名），依赖 PR-01e b08f10fe。原面板没有编辑胶片的入口。FilmInspector、InspectorWorkspaceTabs 和 InspectorView 接入调整与撤销，并采用上游中英文字符串表和固定的辅助功能标识。更新面板测试。
+
+本次 swift test --filter 覆盖 FilmInspectorTests、InspectorWorkspaceTests、BlackLevelCardTests、CopySheetCardTests、CurvePanelTests 和 LocalizationTableTests，62 项通过，缺 L1030415 的黑电平用例跳过。另以 generate-film-mtf.py --check 复核十份扩展数据通过。
+
+限 macOS，未做其他语言人工检查或全套测试。回退前先撤销后续画幅入口，已有参数仍由核心解释。
