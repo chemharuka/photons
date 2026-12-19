@@ -33,3 +33,11 @@
 本次 swift build --target PhotonsCoreTests 成功。对新测试包运行 xcrun xctest，FilmMTFTests、FilmSettingsTests、FilmRenderTests 和锐化版本断言共 22 项通过。
 
 未使用实拍胶片标定颗粒。撤销需先回退基于此项的曝光及画幅改动。
+
+## PR-01d 胶片显色后按相反档数补偿线性曝光
+
+来源为个人分支 0bfb1e50，依赖 PR-01c 44d6ab26。初始逐像素亮度匹配会抹去非线性影调。调整 FilmSettings、EditModel、RenderGraph、Metal 及胶片专属缓存版本，保留上游其他显影参数和锐化版本。同步维护算法版本断言。
+
+本次 swift build --target PhotonsCoreTests 成功。xcrun xctest 选择三组胶片测试与锐化版本断言，24 项通过。前一步的十份频响表使用 python3.11 scripts/generate-film-mtf.py /path/to/FilmLab-Python --check 重算通过。
+
+未跑全量测试，补偿不保证显色后的每个像素亮度不变。画幅计算依赖此项。

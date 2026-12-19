@@ -62,8 +62,8 @@ public struct FilmSettings: Equatable, Codable, Sendable {
         }
     }
 
-    /// Selects the part of the emulsion response to sample, in stops.
-    /// Scene exposure belongs to LightGroup.exposure.
+    /// Expose the film by this many stops, then compensate by the opposite
+    /// amount in linear light. The user's Light exposure remains independent.
     public var exposure: Double {
         didSet { exposure = stock == nil ? 0 : Self.clamped(exposure) }
     }

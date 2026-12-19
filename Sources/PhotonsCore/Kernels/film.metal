@@ -67,20 +67,9 @@ kernel void film_color(texture2d<float, access::read> src [[texture(0)]],
     float4 px = src.read(gid);
     if (px.a == 0.0) { dst.write(px, gid); return; }
     float3 scene = max((toRGB * float4(px.rgb, 0)).rgb, 0.0);
-    float3 result = film_read(grid, scene);
-    float shift = controls.x;
-    if (shift != 1.0) {
-        // Sample another density range. Keep this stock's zero-shift luminance
-        // at each pixel, including any exposure adjustment made by Light.
-        float Y = dot(result, kDisplayRec709LumaWeights);
-        float3 shifted = film_read(grid, scene * shift);
-        float Y2 = dot(shifted, kDisplayRec709LumaWeights);
-        if (Y2 > 1e-7) {
-            float3 chroma = shifted * (Y / Y2) - Y;
-            float peak = max(chroma.r, max(chroma.g, chroma.b));
-            result = Y + chroma * saturate((1.0 - Y) / max(peak, 1e-7));
-        }
-    }
+    // FilmLab exposes the incoming scene before the nonlinear stock response.
+    // Both paths apply the opposite gain once, in the final fromRGB transform.
+    float3 result = film_read(grid, scene * controls.x);
     // MTF is measured on the rendered image. Keep display codes for the
     // spatial pass and postpone the return to working primaries until then.
     if (controls.y < 0.5 && grain.w > 0.0) {

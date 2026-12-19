@@ -2147,8 +2147,10 @@ public struct LightGroup: Sendable, Equatable, Codable {
                    LightGroup.blackOffsetRange.upperBound)
     }
 
-    /// S1 exposure gain. 1.0 at 0 EV.
-    public var exposureGain: Float { Float(pow(2.0, exposure)) }
+    /// Linear-light gain shared by S1 and film's internal exposure compensation.
+    static func exposureGain(for stops: Double) -> Float { Float(pow(2.0, stops)) }
+
+    public var exposureGain: Float { Self.exposureGain(for: exposure) }
 
     /// The decoder-side white balance this document asks for. `.asShot` when both are `nil`.
     public var whiteBalance: WhiteBalance {
