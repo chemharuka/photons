@@ -4687,7 +4687,9 @@ public final class CatalogSession {
         // 555 Phase 3 — the frame's read-back is the strongest fact there is: whatever the resolver
         // predicted, these pixels were shaped by `effectiveVersion`. Stamping it makes a silent
         // downgrade move the key instead of leaving it naming a spelling no buffer had.
-        if edit.decoderVersionPolicy == .auto, edit.decoderVersion == nil,
+        // A standalone preview has no catalog edit to stamp. It must still
+        // publish the frame's capabilities and as-shot pair below.
+        if loadedEditAssetID != nil, edit.decoderVersionPolicy == .auto, edit.decoderVersion == nil,
            !c.effectiveVersion.isEmpty,
            DecoderCapabilities.knownVersions.contains(c.effectiveVersion) {
             if var facts = decoderFacts, decoderFactsAssetID == loadedEditAssetID {

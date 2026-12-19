@@ -68,6 +68,23 @@ final class WhiteBalancePreviewTests: XCTestCase {
 
     // MARK: - 1. a drag is a render of the scene buffer, never a decode or a document write
 
+    func testPreviewStaysOnResidentImageUntilNewDecoderSettingsLand() throws {
+        let url = try fixtureURL()
+        let session = CatalogSession()
+        let loupe = makeLoupe(session)
+        let first = try develop(loupe, url, session.edit)
+        loupe.presentForTesting(first, state: .fit)
+        XCTAssertNil(session.edit.resolvedDecoderVersion)
+        let count = decodeTotal()
+        session.applyEdit {
+            $0.decoderVersion = "8"
+            $0.detailSettings = DetailSettings(luminanceNR: 35)
+        }
+        _ = try loupe.renderWhiteBalancePreview(WhiteBalance(temperature: 4650, tint: 10))
+        XCTAssertEqual(decodeTotal(), count)
+        XCTAssertEqual(session.edit.decoderVersion, "8")
+    }
+
     func testTwentyDragTicksDecodeNothingAndReRunTheRenderGraph() throws {
         let url = try fixtureURL()
         let session = CatalogSession()
