@@ -317,6 +317,7 @@ enum EditParameters {
         t.field("exposure") { areEqual($0.exposure, $1.exposure) }
         t.field("mtf") { $0.mtf == $1.mtf }
         t.field("grain") { $0.grain == $1.grain }
+        t.field("format") { $0.format == $1.format }
         return t
     }()
 

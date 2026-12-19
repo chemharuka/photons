@@ -1117,6 +1117,7 @@ public struct EditModel: Sendable, Equatable, Codable {
             return "film=\(stock.rawValue);exposure=\(k(film.exposure))"
                 + (film.mtf ? ";mtf=1" : "")
                 + (film.grain ? ";grain=1" : "")
+                + (film.format == .film135 ? "" : ";format=\(film.format.rawValue)")
 
         case .toneMap:
             // 098: contrast left this stage for S1.8, so its material is the three region lifts only.

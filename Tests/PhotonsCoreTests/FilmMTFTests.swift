@@ -2,6 +2,24 @@ import XCTest
 @testable import PhotonsCore
 
 final class FilmMTFTests: XCTestCase {
+    func testVirtualFilmScaleUsesTheFinishedLongEdgeInEitherOrientation() {
+        let sizes: [(FilmFormat, Double)] = [(.aps, 23.6), (.film135, 36), (.sixByNine, 84),
+                                              (.fourByFive, 127), (.eightByTen, 254)]
+        for (format, mm) in sizes {
+            let scale = FilmSpatialScale(frameSize: [10000, 7500], format: format, exposure: 0)
+            let portrait = FilmSpatialScale(frameSize: [3200, 10000], format: format, exposure: 0)
+            XCTAssertEqual(scale.pixelsPerMillimetre, 10000 / mm, accuracy: 1e-7)
+            XCTAssertEqual(scale.equivalentEdge, Float(360000 / mm), accuracy: 0.001)
+            XCTAssertEqual(scale.grainPitch(iso: 100), Float(72 / mm), accuracy: 1e-6)
+            XCTAssertEqual(scale.equivalentEdge, portrait.equivalentEdge)
+            let under = FilmSpatialScale(frameSize: [10000, 800], format: format, exposure: -1)
+            XCTAssertEqual(under.grainPitch(iso: 400) / scale.grainPitch(iso: 400),
+                           Float(exp2(0.15)), accuracy: 1e-6)
+        }
+        let panorama = FilmSpatialScale(frameSize: [60000, 6000], format: .aps, exposure: -3)
+        XCTAssertLessThan(panorama.equivalentEdge, FilmMTF.maximumEdge)
+    }
+
     private func assertRGB(_ actual: SIMD4<Float>, _ expected: SIMD3<Float>,
                            file: StaticString = #filePath, line: UInt = #line) {
         for channel in 0..<3 {
@@ -32,7 +50,8 @@ final class FilmMTFTests: XCTestCase {
         let available = FilmStock.allCases.filter(\.supportsMTF)
         XCTAssertEqual(available.count, 10)
         for stock in available {
-            for edge: Float in [1, 224, 384, 448.5, 512, 999.2, 2160, 2160.5, 2161, 4000, 6000, 14204, 32768] {
+            for edge: Float in [1, 224, 384, 448.5, 512, 999.2, 2160, 2160.5, 2161, 4000, 6000,
+                                14204, 32768, 50000, FilmMTF.maximumEdge] {
                 let mtf = try FilmMTF.load(stock: stock, edge: edge)
                 let width = mtf.radius * 2 + 1
                 XCTAssertEqual(mtf.kernel.count, width * width)
@@ -62,9 +81,11 @@ final class FilmMTFTests: XCTestCase {
                 }
             }
         }
-        let maxSize = try FilmMTF.load(stock: .e100, edge: 32768)
-        assertRGB(maxSize.wide, SIMD3(0.19722134, 0.10051968, 0.06425009))
-        XCTAssertEqual(try FilmMTF.load(stock: .e100, edge: 50000).kernel, maxSize.kernel)
+        let previousLimit = try FilmMTF.load(stock: .e100, edge: 32768)
+        assertRGB(previousLimit.wide, SIMD3(0.19722134, 0.10051968, 0.06425009))
+        XCTAssertNotEqual(try FilmMTF.load(stock: .e100, edge: 50000).kernel, previousLimit.kernel)
+        let maxSize = try FilmMTF.load(stock: .e100, edge: FilmMTF.maximumEdge)
+        XCTAssertEqual(try FilmMTF.load(stock: .e100, edge: 140000).kernel, maxSize.kernel)
         XCTAssertThrowsError(try FilmMTF.load(stock: .e100, edge: .nan))
         XCTAssertThrowsError(try FilmMTF.load(stock: .proImage100, edge: 512))
         XCTAssertThrowsError(try FilmMTF.load(stock: .ultraMax400, edge: 512))

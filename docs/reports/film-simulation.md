@@ -41,3 +41,11 @@
 本次 swift build --target PhotonsCoreTests 成功。xcrun xctest 选择三组胶片测试与锐化版本断言，24 项通过。前一步的十份频响表使用 python3.11 scripts/generate-film-mtf.py /path/to/FilmLab-Python --check 重算通过。
 
 未跑全量测试，补偿不保证显色后的每个像素亮度不变。画幅计算依赖此项。
+
+## PR-01e 用虚拟画幅和成片尺寸计算空间频率与颗粒
+
+来源为个人分支 c4564c4d，依赖 PR-01d e8b849ce。固定 36 mm 无法匹配不同画幅的频率和颗粒。FilmFormat、FilmSettings、FilmMTF、RenderGraph、历史与缓存键按所选长边换算，扩充十个片种的频率采样表，保留无胶片时的旧键。
+
+本次 swift build --target PhotonsCoreTests 成功。xcrun xctest 运行 FilmRenderTests、FilmMTFTests、FilmSettingsTests 和锐化版本断言共 30 项通过。
+
+没有数据的片种无法开启频率模拟。面板的画幅菜单依赖此项，尚未跑全套。

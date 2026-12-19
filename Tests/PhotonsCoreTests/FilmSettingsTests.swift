@@ -177,8 +177,83 @@ final class FilmSettingsTests: XCTestCase {
         XCTAssertEqual(reverted.edit.effects, edit.effects)
     }
 
+    func testFormatIdentifiersPhysicalSizesAndLegacyDefault() throws {
+        XCTAssertEqual(FilmFormat.allCases.map(\.rawValue), ["APS", "135", "6x9", "4x5", "8x10"])
+        XCTAssertEqual(FilmFormat.allCases.map(\.displayName), ["APS", "135", "6×9", "4×5", "8×10"])
+        XCTAssertEqual(FilmFormat.allCases.map(\.longEdgeMM), [23.6, 36, 84, 127, 254])
+        for input in [#"{"stock":"E100"}"#, #"{"stock":"E100","format":"unknown"}"#] {
+            let film = try JSONDecoder().decode(FilmSettings.self, from: Data(input.utf8))
+            XCTAssertEqual(film.stock, .e100)
+            XCTAssertEqual(film.format, .film135)
+            let data = try JSONEncoder().encode(film)
+            let fields = try XCTUnwrap(JSONSerialization.jsonObject(with: data) as? [String: Any])
+            XCTAssertNil(fields["format"])
+        }
+        XCTAssertEqual(FilmSettings(format: .aps), .identity)
+        var film = FilmSettings(stock: .e100, format: .eightByTen)
+        film.stock = .ultraMax400
+        XCTAssertEqual(film.format, .eightByTen)
+        film.stock = nil
+        XCTAssertEqual(film, .identity)
+        film.format = .sixByNine
+        XCTAssertEqual(film, .identity)
+    }
+
+    func testFormatSurvivesPersistenceCopyAndPresetsBeforeEnablingSpatialEffects() throws {
+        let base = EditModel(film: .init(stock: .portra400))
+        let key = base.keyMaterial(.film)
+        XCTAssertFalse(key.contains("format="))
+        for format in FilmFormat.allCases {
+            var edit = base
+            edit.film.format = format
+            let decoded = try roundTrip(edit)
+            XCTAssertEqual(decoded, edit)
+            XCTAssertNil(decoded.forwardExtras)
+            XCTAssertFalse(decoded.decodesDifferently(from: base))
+            if format != .film135 {
+                XCTAssertEqual(decoded.changedStages(from: base), [.film])
+                let marker = ";format=" + format.rawValue
+                XCTAssertNotEqual(decoded.keyMaterial(.film), key)
+                XCTAssertEqual(decoded.keyMaterial(.film).replacingOccurrences(of: marker, with: ""), key)
+            }
+            let copy = try roundTrip(EditSnapshot.capture(decoded).filtered(to: [.film]))
+            XCTAssertEqual(copy.applied(to: .neutral), edit)
+            let preset = try roundTrip(Preset(name: "Format", fromSections: [.film], of: decoded))
+            XCTAssertEqual(preset.apply(to: .neutral), edit)
+            var cleared = decoded
+            cleared.film.stock = nil
+            XCTAssertEqual(try roundTrip(cleared), .neutral)
+        }
+    }
+
+    func testFormatHistoryRevertsWithoutAffectingGrainAndRestoresAfterStockClear() throws {
+        let base = EditModel(film: .init(stock: .portra400))
+        var edit = base
+        edit.film.format = .sixByNine
+        var history = EditHistory(baseline: base)
+        let row = try XCTUnwrap(history.commit(edit))
+        XCTAssertEqual(row.changes.map(\.field.key), ["film.format"])
+        XCTAssertEqual(row.changes.first?.to, .text("6x9"))
+        XCTAssertTrue(row.changes[0].summary.contains("135 → 6×9"))
+        history = try roundTrip(history)
+        XCTAssertEqual(history.undo(), base)
+        XCTAssertEqual(history.redo(), edit)
+        edit.film.grain = true
+        history.commit(edit)
+        var expected = base
+        expected.film.grain = true
+        XCTAssertEqual(history.revert(at: 1)?.edit, expected)
+
+        history = EditHistory(baseline: edit)
+        var cleared = edit
+        cleared.film.stock = nil
+        history.commit(cleared)
+        XCTAssertEqual(history.revert(at: 1)?.edit, edit)
+    }
+
     func testClipboardAndPresetsKeepFilmSeparateFromToneAndColor() throws {
-        var source = EditModel(film: .init(stock: .rvp50, exposure: 0.75, mtf: true, grain: true))
+        var source = EditModel(film: .init(stock: .rvp50, exposure: 0.75, mtf: true,
+                                           grain: true, format: .fourByFive))
         source.light.exposure = -2
         source.color.saturation = 10
         var target = EditModel(film: .init(stock: .portra160, exposure: -1))

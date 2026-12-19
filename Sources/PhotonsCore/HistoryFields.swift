@@ -136,6 +136,12 @@ public struct FieldChange: Equatable, Codable, Sendable {
             }
             return "\(field.displayName) \(label(a)) → \(label(b))"
         }
+        if field.key == "film.format", case .text(let a) = from, case .text(let b) = to {
+            func label(_ raw: String) -> String {
+                (FilmFormat(rawValue: raw) ?? .film135).displayName
+            }
+            return "\(field.displayName) \(label(a)) → \(label(b))"
+        }
         let structural = field.isStructural
         return "\(field.displayName) \(from.display(structural: structural)) → "
             + "\(to.display(structural: structural))"
@@ -241,6 +247,7 @@ extension EditHistory {
         num("film.exposure", .color, before.film.exposure, after.film.exposure)
         flag("film.mtf", .color, before.film.mtf, after.film.mtf)
         flag("film.grain", .color, before.film.grain, after.film.grain)
+        add("film.format", .color, .text(before.film.format.rawValue), .text(after.film.format.rawValue))
 
         // S1.7 — the curve. Structure first: a point added or removed is one row ("点数 2 → 3"),
         // not a coordinate that happens to land where the new point is.
@@ -683,6 +690,7 @@ extension EditHistory {
         "film.exposure": Loc.t("胶片曝光基准"),
         "film.mtf": Loc.t("空间频率模拟"),
         "film.grain": Loc.t("颗粒模拟"),
+        "film.format": Loc.t("画幅"),
         "color.vibrance": Loc.t("自然饱和"),
         "color.saturation": Loc.t("饱和"),
         "color.global.hue": Loc.t("HSL[全局] 色相"),

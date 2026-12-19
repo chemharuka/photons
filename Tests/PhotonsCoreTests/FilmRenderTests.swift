@@ -174,6 +174,44 @@ extension FilmRenderTests {
         XCTAssertEqual(try pixels(g, edit), unfiltered)
     }
 
+    func testEqualPixelDensityGivesTheSameMTFAndGrainAcrossFilmFormats() throws {
+        // Different panoramas, all sampled at 60 pixels per millimetre.
+        let widths: [(FilmFormat, Int)] = [(.aps, 1416), (.film135, 2160), (.sixByNine, 5040),
+                                            (.fourByFive, 7620), (.eightByTen, 15240)]
+        var reference: [Float16]?
+        for (format, width) in widths {
+            let g = try graph(width, 16) { x, _ in RGB(repeating: x.isMultiple(of: 2) ? 0.1 : 0.4) }
+            var edit = EditModel(film: .init(stock: .portra400, mtf: true, grain: true, format: format))
+            edit.sharpen.amount = 0
+            let full = try pixels(g, edit)
+            let patch = Array(full[512*4 ..< 576*4])
+            if let reference {
+                XCTAssertEqual(patch, reference, format.rawValue)
+            } else {
+                reference = patch
+            }
+        }
+    }
+
+    func testFormatControlsEachSpatialEffectWithoutChangingFilmColour() throws {
+        let g = try graph(6000, 24) { x, _ in RGB(repeating: x.isMultiple(of: 2) ? 0.1 : 0.4) }
+        var edit = EditModel(film: .init(stock: .portra400))
+        edit.sharpen.amount = 0
+        for (mtf, grain) in [(false, false), (true, false), (false, true), (true, true)] {
+            edit.film.mtf = mtf
+            edit.film.grain = grain
+            edit.film.format = .film135
+            let small = try pixels(g, edit)
+            edit.film.format = .fourByFive
+            let large = try pixels(g, edit)
+            XCTAssertEqual(small != large, mtf || grain)
+            let window = try pixels(g, edit, window: .init(x: 1200, y: 0, width: 400, height: 24), cache: false)
+            for i in 0..<48 {
+                XCTAssertEqual(Float(large[1400*4+i]), Float(window[200*4+i]), accuracy: 0.002)
+            }
+        }
+    }
+
     func testMTFWindowUsesWholeFrameScaleAndLeavesMatteAlone() throws {
         let g = try graph(3000, 48) { x, _ in RGB(repeating: x.isMultiple(of: 2) ? 0.1 : 0.4) }
         var edit = EditModel(film: .init(stock: .vision5207, mtf: true))

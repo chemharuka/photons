@@ -27,6 +27,9 @@ SMALL = sorted({
 })
 LARGE = sorted({
     2161, *range(2176, 8193, 64), *range(8320, 16385, 128), *range(16640, 32769, 256),
+    # APS can exceed 32768 equivalent pixels even on a 21K panorama.
+    # Cover the 36 mm equivalents of 60K APS images down to -3 EV.
+    *range(33280, 65537, 512), *range(66560, 131073, 1024),
     3000, 4000, 5976, 6000, 8000, 10000, 12000, 14204, 16000, 20000, 24000, 30000
 })
 

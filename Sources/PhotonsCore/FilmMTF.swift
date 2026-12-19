@@ -1,14 +1,38 @@
 import Foundation
 
+/// Map the whole rendered photo onto the selected virtual film. A zoomed-in
+/// window samples this same surface, with its own origin but the same pitch.
+struct FilmSpatialScale {
+    let pixelsPerMillimetre: Double
+    let equivalentEdge: Float
+
+    init(frameSize: SIMD2<Float>, format: FilmFormat, exposure: Double) {
+        let longEdge = Double(max(frameSize.x, frameSize.y))
+        pixelsPerMillimetre = longEdge / format.longEdgeMM
+        // FilmLab's kernels and grain calibration use a 36 mm long edge.
+        // Apply the existing exposure dependence after the physical mapping.
+        let referencePixels = Float(pixelsPerMillimetre * FilmFormat.film135.longEdgeMM)
+        equivalentEdge = referencePixels * Float(exp2(-0.15 * exposure))
+    }
+
+    func grainPitch(iso: Int) -> Float {
+        // The reference pitch at ISO 100 is 1.2 px on 6000 px / 36 mm.
+        equivalentEdge / 6000 * 1.2 * pow(Float(iso) / 100, 0.28)
+    }
+}
+
 /// FilmLab's small-signal spatial response. The square kernel and the
 /// low-frequency correction together have unit gain on constant colours.
 struct FilmMTF {
+    /// Last calibrated equivalent edge in generate-film-mtf.py. Match the
+    /// Gaussian to the FIR limit without clamping the physical grain pitch.
+    static let maximumEdge: Float = 131072
     let kernel: [SIMD4<Float>]
     let radius: Int
     let wide: SIMD4<Float>
 
     // Keep the compact octants mapped across preview frames and batch exports.
-    // The ten banks together are ~2 MB. Swift initializes this once on first use.
+    // The ten banks together are ~3 MB. Swift initializes this once on first use.
     private static let banks: [FilmStock: Data] = {
         var result = [FilmStock: Data]()
         for stock in FilmStock.allCases where stock.supportsMTF {

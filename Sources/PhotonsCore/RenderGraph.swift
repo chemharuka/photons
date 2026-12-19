@@ -5034,16 +5034,15 @@ public final class RenderGraph {
             let filmGain = LightGroup.exposureGain(for: edit.film.exposure)
             let compensation = LightGroup.exposureGain(for: -edit.film.exposure)
             var fromRGB = Self.primariesMatrix(from: .sRGB, to: .working) * compensation
-            // FilmLab measures line pairs/mm on a 36 mm frame. Use the entire
-            // frame even when panning a 1:1 window. The exposure dependence
-            // is a model choice; the supplied curves describe nominal exposure.
-            let edge = max(plan.frameSize.x, plan.frameSize.y) * Float(exp2(-0.15 * edit.film.exposure))
+            let spatial = FilmSpatialScale(frameSize: plan.frameSize, format: edit.film.format,
+                                           exposure: edit.film.exposure)
+            let edge = spatial.equivalentEdge
             let useMTF = edit.film.mtf && edge > 384
             // FilmLab does not supply granularity measurements. Use a seeded
             // texture whose correlation length follows ISO and effective frame size.
             // The last two components are spacing (px) and amplitude (sRGB).
             let speed = Float(stock.iso) / 100
-            let pitch = edge / 6000 * 1.2 * pow(speed, 0.28)
+            let pitch = spatial.grainPitch(iso: stock.iso)
             let amplitude = 0.043 * pow(speed, 0.26) * Float(exp2(-0.13 * edit.film.exposure))
             let origin = plan.frameOrigin - plan.origin
             var grain = SIMD4<Float>(origin.x, origin.y, max(1, pitch),
@@ -5410,7 +5409,7 @@ public final class RenderGraph {
 
         // Quarter-scale low frequency compensation from mtf.py. Normalize in
         // Float before either pass so the high and low terms sum to unity.
-        let sigma = max(0.1, 2.85 * min(edge, 32768) / 2160)
+        let sigma = max(0.1, 2.85 * min(edge, FilmMTF.maximumEdge) / 2160)
         let radius = Int(ceil(4 * sigma))
         let weights = (0...radius).map { x -> Float in
             let t = Float(x) / sigma
