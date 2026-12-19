@@ -27,6 +27,7 @@ extension EditHistory {
         }
         var dirty: Set<RenderGroup> = []
         if !EditParameters.areEqual(before.light, after.light) { dirty.insert(.light) }
+        if !EditParameters.filmFields.allEqual(before.film, after.film) { dirty.insert(.color) }
         if !EditParameters.areEqual(before.curve, after.curve) { dirty.insert(.curve) }
         if !EditParameters.areEqual(before.color, after.color) { dirty.insert(.color) }
         // 2026-10-28 (P0 色彩分级): the nine numbers are a group of their own, so a grade drag reports
@@ -309,6 +310,13 @@ enum EditParameters {
     static func areEqual(_ a: ColorGradingGroup, _ b: ColorGradingGroup) -> Bool {
         colorGradingFields.allEqual(a, b)
     }
+
+    static let filmFields: FieldTable<FilmSettings> = {
+        var t = FieldTable<FilmSettings>()
+        t.field("stock") { $0.stock == $1.stock }
+        t.field("exposure") { areEqual($0.exposure, $1.exposure) }
+        return t
+    }()
 
     static let colorGradingFields: FieldTable<ColorGradingGroup> = {
         var t = FieldTable<ColorGradingGroup>()

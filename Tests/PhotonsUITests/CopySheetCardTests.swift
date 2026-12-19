@@ -166,7 +166,7 @@ final class CopySheetCardTests: XCTestCase {
         _ = session
     }
 
-    // MARK: - ② 15 card rows, titles == the panel's card names
+    // MARK: - ② 16 card rows, titles == the panel's card names
 
     func testTheSheetHasThirteenCardRowsInPanelOrderAndTheirTitlesAreTheCards() throws {
         let view = CopySettingsAccessoryView(selection: .all, purpose: .copy)
@@ -174,9 +174,9 @@ final class CopySheetCardTests: XCTestCase {
 
         let cardRows = view.rows.filter(\.isCard)
         print("156 rows: \(cardRows.count) cards · titles \(cardRows.map(\.title))")
-        XCTAssertEqual(cardRows.count, 15, "十五张卡：白平衡…蒙版（156 校正，164 细节，179 校准）")
+        XCTAssertEqual(cardRows.count, 16, "十六张卡：白平衡…蒙版（156 校正，164 细节，179 校准）")
         XCTAssertEqual(cardRows.map(\.title),
-                       ["白平衡", "黑电平", "明暗", "色彩", "黑白", "HSL", "色彩分级",
+                       ["白平衡", "黑电平", "胶片模拟", "明暗", "色彩", "黑白", "HSL", "色彩分级",
                         "校准", "曲线", "开发", "校正", "细节", "效果", "裁切", "蒙版"])
         // The row order *is* the inspector's render order — not a second list (曲线 above 开发 since
         // 2026-10-28; 校正 between 开发 and 细节 since 096/164). 调整's cards are compared in full: 156
@@ -197,10 +197,10 @@ final class CopySheetCardTests: XCTestCase {
                             InspectorView.cardTitles(in: .transform),
                             InspectorView.cardTitles(in: .masks)].flatMap { $0 })
                            // 334: 变换工作区的第三张卡改名为「变换」（原「旋转」），裁切/校正都有复制行.
-                           .subtracting(["变换", "点颜色"]))
-        // 319: 子项默认展开，所以「默认」的这张表就是 15 卡 + 每个参数一行（§2.1）。
-        XCTAssertEqual(view.rows.count, 15 + EditSnapshotChild.allCases.count,
-                       "319：默认画 15 张卡和它们的全部参数")
+                           .subtracting(["变换", "点颜色"]).union([EditSnapshotSection.film.title]))
+        // 319: 子项默认展开，所以「默认」的这张表就是 16 卡 + 每个参数一行（§2.1）。
+        XCTAssertEqual(view.rows.count, 16 + EditSnapshotChild.allCases.count,
+                       "319：默认画 16 张卡和它们的全部参数")
 
     }
 
@@ -281,14 +281,14 @@ final class CopySheetCardTests: XCTestCase {
 
         let childCount = EditSnapshotChild.allCases.count
         let rows = CopySettingsAccessoryView.rows(showsChildren: true)
-        print("156 rows with children: \(rows.count) = 15 + \(childCount)")
-        XCTAssertEqual(rows.count, 15 + childCount)
+        print("156 rows with children: \(rows.count) = 16 + \(childCount)")
+        XCTAssertEqual(rows.count, 16 + childCount)
         XCTAssertEqual(rows.filter { !$0.isCard }.count, childCount)
         XCTAssertEqual(EditSnapshotSection.panelOrder.flatMap(\.children).count, childCount)
 
         let view = CopySettingsAccessoryView(selection: .none, purpose: .copy, showsChildren: true)
         view.layoutSubtreeIfNeeded()
-        XCTAssertEqual(view.rows.count, 15 + childCount, "打开开关后子项真的画出来了")
+        XCTAssertEqual(view.rows.count, 16 + childCount, "打开开关后子项真的画出来了")
         XCTAssertEqual(view.childCheckboxes.count, childCount)
         XCTAssertEqual(view.childCheckboxes[.exposure]?.title, "曝光")
 

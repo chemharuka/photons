@@ -55,7 +55,7 @@ public enum RenderGroup: String, CaseIterable, Sendable, Codable, Hashable {
         switch self {
         case .light: return [.sceneLinear, .toneMap]
         case .curve: return [.curve]
-        case .color: return [.color, .bw, .hsl, .pointColour]
+        case .color: return [.film, .color, .bw, .hsl, .pointColour]
         // 2026-10-28 (P0 色彩分级): one stage — S3.8.
         case .colorGrading: return [.grade]
         case .detail: return []
@@ -799,6 +799,10 @@ private extension EditHistory {
         case "light.blackOffset":
             if let v = number(change.from) { doc.light.blackOffset = v }
 
+        case "film.stock":
+            if let v = text(change.from) { doc.film.stock = FilmStock(rawValue: v) }
+        case "film.exposure":
+            if let v = number(change.from) { doc.film.exposure = v }
         case "color.vibrance":
             if let v = number(change.from) { doc.color.vibrance = v }
         case "color.saturation":

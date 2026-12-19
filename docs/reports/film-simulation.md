@@ -1,0 +1,19 @@
+# Mac 胶片模拟移植记录
+
+上游起点 3c5ae665。各项保留独立提交，按标题中的编号可用 `git log --oneline --grep='^PR-01'` 查阅。来源提交位于贡献者的独立开发分支。回退时按依赖逆序处理。除另有说明外，下列验证都在本次移植中运行，未使用指定实拍素材执行完整的 make verify。
+
+## 色表来源
+
+贡献者授权发布由 FilmLab-Python 1.0.0 生成的表和 Photons 的生成脚本。原始目录、源码、CSV 和照片均未包含在提交中。生成器读取另外提供的模型及数据，运行时不依赖 Python。原模型的 spectral.py SHA-256 为 `eacbde164b3daee126933e03933b3b97a878cde2c4045e7260be152ce61d243d`。有该版本的读者可按 scripts/generate-film-tables.py 的文件头准备环境并运行 `python3.11 scripts/generate-film-tables.py /path/to/FilmLab-Python --check`。这些表用于模拟，未用实拍胶片对照标定。
+
+## 核心回归
+
+本次在 macOS 上用仓库的 Tests/Fixtures/small-rggb.dng 设置 PHOTONS_TEST_RAW 和 PHOTONS_LANGUAGE=zh-Hans。首轮执行 `swift test --disable-automatic-resolution --filter 'FilmRenderTests|FilmSettingsTests|StageChainShapeTests|ThumbFingerprintScope405Tests|CopySettingsSectionsTests|CopyDefaults442Tests|PresetSnapshotTests|PresetTests|CopyPasteSettingsTests|CopySheetCardTests|CopySheetLightroomTests|SharpenScaleTests.testTheSharpenGenerationMovedAndNoOtherStageDid|LocalizationTableTests|FieldCoverageTests|VignetteCacheKey630Tests'`。
+
+## PR-01a 为显影和预设增加十二种可选胶片响应
+
+来源为个人分支 b1ea044a、9fd11833（参数名称），依赖 上游 3c5ae665。此前无法持久化胶片选择或在预览和导出中显色。PhotonsCore、PhotonsCatalog、双语资源、SwiftPM、生成脚本和测试接入独立显色阶段，未启用时跳过。适配上游的显式清空、旧剪贴板、稀疏预设、锐化高光和 3D 纹理统计及释放。
+
+本次 swift test 核心回归 130 项通过，无跳过，含 FilmRenderTests、CopyDefaults442Tests、PresetTests、LocalizationTableTests 和缓存断言。git diff --cached --check 通过。
+
+未跑全量测试。这里为基础显色，后续参数和控制面板依赖本项。

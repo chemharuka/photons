@@ -130,6 +130,12 @@ public struct FieldChange: Equatable, Codable, Sendable {
 
     /// `曝光 0 → +1.2` — the row's text. One wording, shared by the panel, the CLI and the tests.
     public var summary: String {
+        if field.key == "film.stock", case .text(let a) = from, case .text(let b) = to {
+            func label(_ raw: String) -> String {
+                FilmStock(rawValue: raw)?.displayName ?? Loc.t("无")
+            }
+            return "\(field.displayName) \(label(a)) → \(label(b))"
+        }
         let structural = field.isStructural
         return "\(field.displayName) \(from.display(structural: structural)) → "
             + "\(to.display(structural: structural))"
@@ -228,6 +234,11 @@ extension EditHistory {
         num("light.highlightRecovery", .light,
             before.light.highlightRecovery, after.light.highlightRecovery)
         num("light.blackOffset", .light, before.light.blackOffset, after.light.blackOffset)
+
+        // Keep stable identifiers in persisted history so switching languages cannot affect undo.
+        add("film.stock", .color, .text(before.film.stock?.rawValue ?? ""),
+            .text(after.film.stock?.rawValue ?? ""))
+        num("film.exposure", .color, before.film.exposure, after.film.exposure)
 
         // S1.7 — the curve. Structure first: a point added or removed is one row ("点数 2 → 3"),
         // not a coordinate that happens to land where the new point is.
@@ -666,6 +677,8 @@ extension EditHistory {
         "light.tint": Loc.t("色调"),
         "light.highlightRecovery": Loc.t("高光恢复"),
         "light.blackOffset": Loc.t("黑电平微调"),
+        "film.stock": Loc.t("胶片预设"),
+        "film.exposure": Loc.t("胶片曝光基准"),
         "color.vibrance": Loc.t("自然饱和"),
         "color.saturation": Loc.t("饱和"),
         "color.global.hue": Loc.t("HSL[全局] 色相"),

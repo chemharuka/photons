@@ -727,6 +727,9 @@
 "网络 2048" = "Web 2048";
 "羽化" = "Feather";
 "翻转" = "Flip";
+"胶片模拟" = "Film Simulation";
+"胶片预设" = "Film Stock";
+"胶片曝光基准" = "Film Exposure";
 "胶片条" = "Filmstrip";
 "侧栏" = "Sidebar";
 "胶片条（第二浏览器）" = "Filmstrip (Second Browser)";
@@ -958,7 +961,7 @@
 "颜色范围" = "Color Range";
 "颜色过渡" = "Color transition";
 "颜色选择范围" = "Color selection range";
-"颜色：颜色 + 黑白 + HSL + 色彩分级 + 开发 + 细节 + 效果" = "Color: Color + Black & White + HSL + Color Grading + Develop + Detail + Effects";
+"颜色：胶片模拟 + 颜色 + 黑白 + HSL + 色彩分级 + 开发 + 细节 + 效果" = "Color: Film Simulation + Color + Black & White + HSL + Color Grading + Develop + Detail + Effects";
 "饱和" = "Saturation";
 "饱和度" = "Saturation";
 "高光" = "Highlights";

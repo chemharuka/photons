@@ -1709,6 +1709,7 @@ public final class RenderGraph {
     private let device: MTLDevice
     private let queue: MTLCommandQueue
     private let kernels: KernelLibrary
+    private var filmTables = FilmTables()
     private let input: RenderInput
     private let sourceTexture: MTLTexture
     /// 143 — the illuminant measured from the decoded buffer, computed once per graph.
@@ -2759,6 +2760,7 @@ public final class RenderGraph {
             // footprint too: the §26 source pass and the GMW base/result are never read again.
             sourcePassCache = nil
             gmwCache = nil
+            filmTables = FilmTables()
             pool.releaseIdle()
             scratchTextures.removeAll()
         } }
@@ -4068,13 +4070,13 @@ public final class RenderGraph {
         return bandIsMatte ? ImageRect(x: x, y: y, width: w, height: h) : whole
     }
 
-    /// 584 — the bytes one texture costs: its format's bytes per pixel times its array length.
+    /// 584 — include every depth slice of a 3D texture and every layer of an array.
     ///
     /// The old `heldTextureBytes` used a flat ×8 for every slot, which is right for `rgba16Float`
     /// but overstates an `r16Float` plane by 4× and understates the §26 source pass by 2×. The
     /// diagnostics have to be comparable with `vmmap`, so this reads the real format.
     private func textureBytes(_ t: MTLTexture) -> Int {
-        t.width * t.height * bytesPerPixel(t.pixelFormat) * max(1, t.arrayLength)
+        t.width * t.height * max(1, t.depth) * bytesPerPixel(t.pixelFormat) * max(1, t.arrayLength)
     }
 
     private func bytesPerPixel(_ format: MTLPixelFormat) -> Int {
@@ -4104,6 +4106,7 @@ public final class RenderGraph {
         var out: [String: Int] = [:]
         func put(_ name: String, _ bytes: Int) { if bytes > 0 { out[name] = bytes } }
         put("sourceTexture", textureBytes(sourceTexture))
+        if let lut = filmTables.cachedTexture { put("filmLUT", textureBytes(lut)) }
         if let e = sourcePassCache { put("sourcePass", textureBytes(e.texture)) }
         if let g = gmwCache {
             if let b = g.base { put("gmwBase", textureBytes(b)) }
@@ -4175,6 +4178,7 @@ public final class RenderGraph {
     }
 
     public func invalidateCache() {
+        filmTables = FilmTables()
         cache.removeAll()
         cacheOrder.removeAll()
         cacheBytes = 0
@@ -4197,9 +4201,10 @@ public final class RenderGraph {
     // MARK: - 2026-10-28 (P1b): what this graph is holding, and how to give it back
 
     /// Bytes of frame texture this graph keeps **for a later frame**: the stage cache, S1's and S1.6's
-    /// slots and the mask atlas. A document that is open but idle costs this.
+    /// slots, the mask atlas and the current film LUT. A document that is open but idle costs this.
     public var heldTextureBytes: Int {
         var bytes = cacheBytes + s1CacheBytes
+        if let lut = filmTables.cachedTexture { bytes += textureBytes(lut) }
         if let e = localEntry { bytes += textureBytes(e.texture) }
         if let e = showMaskEntry { bytes += textureBytes(e.texture) }
         if let g = gmwCache {
@@ -5015,6 +5020,23 @@ public final class RenderGraph {
             // stage allocation. The render loop encodes it before S0 (`encodeHeal`); reaching this
             // switch means a caller asked the generic path for a stage that does not belong to it.
             throw RenderError.executeFailed("heal must be encoded by encodeHeal (S1 source grid)")
+
+        case .film:
+            guard let stock = edit.film.stock else {
+                throw RenderError.executeFailed("Film stage without a stock")
+            }
+            let lut = try filmTables.texture(for: stock, device: device)
+            let p = try kernels.pipeline(file: "film", function: "film_color")
+            var toRGB = Self.primariesMatrix(from: .working, to: .sRGB)
+            var fromRGB = Self.primariesMatrix(from: .sRGB, to: .working)
+            var shift = Float(exp2(edit.film.exposure))
+            let enc = try encoder(cb, p, in: src, out: out)
+            enc.setTexture(lut, index: 2)
+            enc.setBytes(&toRGB, length: MemoryLayout<simd_float4x4>.stride, index: 0)
+            enc.setBytes(&fromRGB, length: MemoryLayout<simd_float4x4>.stride, index: 1)
+            enc.setBytes(&shift, length: MemoryLayout<Float>.size, index: 2)
+            dispatch(enc, p, plan.canvas)
+            enc.endEncoding()
 
         case .toneMap:
             // 098: contrast moved to S1.8, so this stage is one entry point again: the three region

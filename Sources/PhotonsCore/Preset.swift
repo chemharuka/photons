@@ -27,6 +27,7 @@ import Foundation
 public enum PresetGroup: String, CaseIterable, Sendable, Hashable, Codable {
     case geometry
     case light
+    case film
     case curve
     case color
     /// 2026-10-28 (P0 色彩分级): the nine wheel numbers — a develop setting like every other group, so
@@ -46,6 +47,7 @@ public enum PresetGroup: String, CaseIterable, Sendable, Hashable, Codable {
         switch self {
         case .geometry: return .geometry
         case .light: return .light
+        case .film: return .color
         case .curve: return .curve
         case .color: return .color
         case .colorGrading: return .colorGrading
@@ -55,7 +57,9 @@ public enum PresetGroup: String, CaseIterable, Sendable, Hashable, Codable {
         }
     }
 
-    public var displayName: String { renderGroup.displayName }
+    public var displayName: String {
+        self == .film ? EditSnapshotSection.film.title : renderGroup.displayName
+    }
 
     /// Declaration order, never `Set` iteration order: the encoded preset must be byte-stable.
     public static func ordered(_ groups: Set<PresetGroup>) -> [PresetGroup] {
@@ -197,6 +201,7 @@ public struct Preset: Sendable, Equatable, Codable {
             switch section {
             case .geometry: return [.geometry]
             case .whiteBalance, .blackLevel, .light: return [.light]
+            case .film: return [.film]
             case .curve: return [.curve]
             case .color, .blackAndWhite, .hsl: return [.color]
             case .colorGrading: return [.colorGrading]
@@ -226,6 +231,7 @@ public struct Preset: Sendable, Equatable, Codable {
             switch group {
             case .geometry: out.geometry = edit.geometry
             case .light: out.light = edit.light
+            case .film: out.film = edit.film
             case .curve: out.curve = edit.curve
             case .color: out.color = edit.color
             case .colorGrading: out.colorGrading = edit.colorGrading
@@ -270,6 +276,7 @@ public struct Preset: Sendable, Equatable, Codable {
             switch group {
             case .geometry: out.geometry = edit.geometry
             case .light: out.light = edit.light
+            case .film: out.film = edit.film
             case .curve: out.curve = edit.curve
             case .color: out.color = edit.color
             case .colorGrading: out.colorGrading = edit.colorGrading
@@ -335,6 +342,7 @@ public struct Preset: Sendable, Equatable, Codable {
             switch group {
             case .geometry: try fragment.encode(edit.geometry, forKey: AnyCodingKey(group.rawValue))
             case .light: try fragment.encode(edit.light, forKey: AnyCodingKey(group.rawValue))
+            case .film: try fragment.encode(edit.film, forKey: AnyCodingKey(group.rawValue))
             case .curve: try fragment.encode(edit.curve, forKey: AnyCodingKey(group.rawValue))
             case .color: try fragment.encode(edit.color, forKey: AnyCodingKey(group.rawValue))
             case .colorGrading:
@@ -388,6 +396,7 @@ public struct Preset: Sendable, Equatable, Codable {
         if let fragment = try? c.nestedContainer(keyedBy: AnyCodingKey.self, forKey: Key.fragment) {
             if groups.contains(.geometry) { edit.geometry = fragment.val("geometry", edit.geometry) }
             if groups.contains(.light) { edit.light = fragment.val("light", edit.light) }
+            if groups.contains(.film) { edit.film = fragment.val("film", edit.film) }
             if groups.contains(.curve) { edit.curve = fragment.val("curve", edit.curve) }
             if groups.contains(.color) { edit.color = fragment.val("color", edit.color) }
             if groups.contains(.colorGrading) {

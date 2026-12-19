@@ -12,7 +12,7 @@ import PhotonsCatalog
 /// 「复制开发卡片的复制没有效果（例如复制解码器版本为 v9dng 无效）」 is a claim about **one leaf**.
 /// Both are measured on the real controls and the real catalog here:
 ///
-///   ① `rows(showsChildren: true).count == 15 + Σ children`, and 15 cards are still 15 cards;
+///   ① `rows(showsChildren: true).count == 16 + Σ children`, and 16 cards are still 16 cards;
 ///   ② a card's box is on / off / **mixed** as its parameter rows move — three assertions, one per
 ///      state, driven through the checkbox the user would click;
 ///   ③ collapsing one card removes exactly its parameter rows (N of them) and leaves every other card
@@ -107,11 +107,11 @@ final class CopySheetLightroomTests: XCTestCase {
 
         let childCount = EditSnapshotChild.allCases.count
         let rows = CopySettingsAccessoryView.rows(showsChildren: CopySettingsSheet.showsChildren)
-        print("319 rows: \(rows.count) = 15 cards + \(childCount) parameters"
+        print("319 rows: \(rows.count) = 16 cards + \(childCount) parameters"
               + " (allCases=\(childCount), Σ sections=\(EditSnapshotSection.panelOrder.flatMap(\.children).count))")
-        XCTAssertEqual(rows.filter(\.isCard).count, 15)
+        XCTAssertEqual(rows.filter(\.isCard).count, 16)
         XCTAssertEqual(rows.filter { !$0.isCard }.count, childCount)
-        XCTAssertEqual(rows.count, 15 + childCount)
+        XCTAssertEqual(rows.count, 16 + childCount)
         XCTAssertEqual(EditSnapshotSection.panelOrder.flatMap(\.children).count, childCount,
                        "每张卡的子项表就是 allCases 的切分，二者不许各说一套")
 
@@ -120,10 +120,10 @@ final class CopySheetLightroomTests: XCTestCase {
         view.layoutSubtreeIfNeeded()
         print("319 sheet: rows=\(view.rows.count) cardBoxes=\(view.checkboxes.count)"
               + " childBoxes=\(view.childCheckboxes.count) triangles=\(view.disclosureButtons.count)")
-        XCTAssertEqual(view.rows.count, 15 + childCount)
-        XCTAssertEqual(view.checkboxes.count, 15)
+        XCTAssertEqual(view.rows.count, 16 + childCount)
+        XCTAssertEqual(view.checkboxes.count, 16)
         XCTAssertEqual(view.childCheckboxes.count, childCount)
-        XCTAssertEqual(view.disclosureButtons.count, 15, "每张卡一个展开三角")
+        XCTAssertEqual(view.disclosureButtons.count, 16, "每张卡一个展开三角")
         XCTAssertEqual(view.rows.filter(\.isCard).map(\.title),
                        CopySettingsAccessoryView.rows(showsChildren: false).map(\.title),
                        "卡序仍是 panelOrder")
@@ -228,9 +228,9 @@ final class CopySheetLightroomTests: XCTestCase {
         view.collapseAllButton?.performClick(nil)   // 反证友好：没有这个按钮时只是不点，不崩
         view.layoutSubtreeIfNeeded()
         print("319 收起全部: rows=\(view.rows.count) frames=\(view.rowFrames.count) collapsed=\(view.collapsedCards.count)")
-        XCTAssertEqual(view.rows.count, 15)
-        XCTAssertEqual(view.rowFrames.count, 15)
-        XCTAssertEqual(view.collapsedCards.count, 15)
+        XCTAssertEqual(view.rows.count, 16)
+        XCTAssertEqual(view.rowFrames.count, 16)
+        XCTAssertEqual(view.collapsedCards.count, 16)
 
         view.expandAllButton?.performClick(nil)
         view.layoutSubtreeIfNeeded()

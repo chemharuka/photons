@@ -1,0 +1,4 @@
+# Private developer inputs. Keep this directory in the SwiftPM resource tree.
+*.film
+*.mtf
+FilmVault.key

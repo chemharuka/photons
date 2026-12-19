@@ -394,6 +394,8 @@ public enum StageAlgorithmVersion {
     public static let vignette = 3
     /// Unchanged.
     public static let grain = 1
+    /// Initial spectral response and exposure compensation.
+    public static let film = 1
     /// Unchanged (the OETF/encode).
     public static let display = 1
 
@@ -408,6 +410,7 @@ public enum StageAlgorithmVersion {
         case .heal: return heal
         case .curve: return curve
         case .contrast: return contrast
+        case .film: return film
         case .toneMap: return toneMap
         case .color: return color
         case .bw: return bw

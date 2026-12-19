@@ -67,6 +67,8 @@ public enum RenderStage: String, CaseIterable, Sendable, Codable {
     /// effect stages: it exists only when `effects.dehaze != 0`, so a neutral document keeps its trace,
     /// key chain and pixels byte for byte.
     case dehaze = "s1.9-dehaze"
+    /// FilmLab consumes scene light and returns display-linear working RGB.
+    case film = "s1.95-film"
     case toneMap = "s2-tone-map"
     case color = "s3-color"
     /// 2026-10-28 (P0-4) — **黑白**: the monochrome conversion, and the per-hue mix that decides how
@@ -176,7 +178,7 @@ public enum RenderStage: String, CaseIterable, Sendable, Codable {
     /// cannot disagree about where an unconditional stage runs.
     private static let conditionalStages: Set<RenderStage> = [
         .heal, .maskAtlas, .localApply, .dehaze, .contrast, .bw, .localColor,
-        .hsl, .pointColour, .grade, .detailFX, .sharpen, .grain,
+        .hsl, .pointColour, .grade, .detailFX, .sharpen, .grain, .film,
     ]
 
     /// The passes every document runs, in **`order`'s** sequence. Conditional stages are excluded on
@@ -219,7 +221,7 @@ public enum RenderStage: String, CaseIterable, Sendable, Codable {
         // a spatial kernel must not see the local edit's boundary (475). It is still before the
         // vignette and grain, and conditional on `sharpAmount > 0` exactly as before.
         [.heal, .geometry, .sceneLinear, .sharpen, .maskAtlas, .localApply, .curve, .dehaze,
-         .vignette, .toneMap, .contrast, .color, .bw, .localColor, .hsl, .pointColour, .grade,
+         .vignette, .film, .toneMap, .contrast, .color, .bw, .localColor, .hsl, .pointColour, .grade,
          .detailFX, .grain, .display]
     }
 
@@ -238,9 +240,9 @@ public enum RenderStage: String, CaseIterable, Sendable, Codable {
                                 hasBW: Bool = false, hasGrade: Bool = false,
                                 hasDetailFX: Bool = false, hasHeal: Bool = false,
                                 hasContrast: Bool = false, hasDehaze: Bool = false,
-                                hasSharpen: Bool = false) -> [RenderStage] {
+                                hasSharpen: Bool = false, hasFilm: Bool = false) -> [RenderStage] {
         guard hasMasks || hasHSL || hasPointColor || hasGrain || hasBW || hasGrade || hasDetailFX
-                || hasHeal || hasContrast || hasDehaze || hasSharpen else {
+                || hasHeal || hasContrast || hasDehaze || hasSharpen || hasFilm else {
             return allCases
         }
         return order.filter { stage in
@@ -253,6 +255,7 @@ public enum RenderStage: String, CaseIterable, Sendable, Codable {
             case .pointColour: return hasPointColor
             case .grade: return hasGrade
             case .detailFX: return hasDetailFX
+            case .film: return hasFilm
             case .sharpen: return hasSharpen
             case .dehaze: return hasDehaze
             case .grain: return hasGrain
@@ -278,6 +281,7 @@ public enum RenderStage: String, CaseIterable, Sendable, Codable {
         case .curve: return "s1.7"
         case .contrast: return "s2.5"
         case .dehaze: return "s1.9-dz"
+        case .film: return "film"
         case .toneMap: return "s2"
         case .color: return "s3-color"
         case .bw: return "s3.4"
@@ -301,7 +305,7 @@ public enum RenderStage: String, CaseIterable, Sendable, Codable {
         case .maskAtlas, .localApply, .localColor: return "masks"
         case .heal: return "heal"
         case .curve: return "curve"
-        case .color, .bw, .hsl, .pointColour, .grade: return "color"
+        case .film, .color, .bw, .hsl, .pointColour, .grade: return "color"
         case .vignette, .grain, .detailFX, .dehaze, .sharpen: return "effects"
         case .display: return "output"
         }
@@ -535,6 +539,7 @@ public enum RenderKeyChain {
     public struct Links: Sendable, Equatable {
         public var geometry: String
         public var sceneLinear: String
+        public var film: String?
         /// `H(linKey | "masks" | selectionKey… | canvas)`; `nil` when no mask is enabled, in which
         /// case the two stages do not exist for this render at all.
         public var maskAtlas: String?
@@ -616,7 +621,7 @@ public enum RenderKeyChain {
                                  hasBW: hasBWStage, hasGrade: hasGradeStage,
                                  hasDetailFX: hasDetailFXStage, hasHeal: hasHealStage,
                                  hasContrast: hasContrastStage, hasDehaze: hasDehazeStage,
-                                 hasSharpen: hasSharpenStage)
+                                 hasSharpen: hasSharpenStage, hasFilm: film != nil)
         }
     }
 
@@ -781,6 +786,13 @@ public enum RenderKeyChain {
         // The link is seeded by the curve (or dehaze), so S0/S1/S1.7 keep hitting — the ceiling is
         // not a scene-linear fact — and every stage from S2 down misses, which is exactly the set
         // whose pixels it changes.
+        var film: String?
+        if edit.hasFilm {
+            let link = KeyBuilder(KeyBuilder.digest(of: toneMapSeed))
+                .add("film").add(mat(.film)).canonical
+            film = link
+            toneMapSeed = link
+        }
         toneMap = KeyBuilder(KeyBuilder.digest(of: toneMapSeed))
             .add(mat(.toneMap))
             .add(display.ceilingKeyString)
@@ -906,7 +918,7 @@ public enum RenderKeyChain {
         // and every recorded golden for a field that is nil in all of them (§3.2 discipline).
         if let shown = edit.showMaskID { displayKey = displayKey.add("show=" + shown) }
 
-        return Links(geometry: geometry, sceneLinear: sceneLinear,
+        return Links(geometry: geometry, sceneLinear: sceneLinear, film: film,
                      maskAtlas: maskAtlas, localApply: localApply, heal: heal,
                      toneMap: toneMap, curve: curve, contrast: contrast, dehaze: dehaze,
                      color: color, bw: bw,
@@ -921,6 +933,7 @@ public enum RenderKeyChain {
         StageKeys(inputIdentity: identity,
                   geometry: KeyBuilder.digest(of: links.geometry),
                   sceneLinear: KeyBuilder.digest(of: links.sceneLinear),
+                  film: links.film.map(KeyBuilder.digest(of:)),
                   maskAtlas: links.maskAtlas.map(KeyBuilder.digest(of:)),
                   localApply: links.localApply.map(KeyBuilder.digest(of:)),
                   heal: links.heal.map(KeyBuilder.digest(of:)),
@@ -961,6 +974,7 @@ public struct StageKeys: Sendable, Equatable {
     public var inputIdentity: String
     public var geometry: String
     public var sceneLinear: String
+    public var film: String?
     /// `H(linKey | "masks" | selectionKey… | canvas)`; `nil` when no mask is enabled.
     public var maskAtlas: String?
     /// `H(maskAtlasKey | "local" | applyKey…)`; `nil` when no mask is enabled.
@@ -1008,7 +1022,7 @@ public struct StageKeys: Sendable, Equatable {
     public var grain: String?
     public var display: String
 
-    public init(inputIdentity: String, geometry: String, sceneLinear: String,
+    public init(inputIdentity: String, geometry: String, sceneLinear: String, film: String? = nil,
                 maskAtlas: String? = nil, localApply: String? = nil, heal: String? = nil,
                 toneMap: String, curve: String, contrast: String? = nil, dehaze: String? = nil,
                 color: String,
@@ -1020,6 +1034,7 @@ public struct StageKeys: Sendable, Equatable {
         self.inputIdentity = inputIdentity
         self.geometry = geometry
         self.sceneLinear = sceneLinear
+        self.film = film
         self.maskAtlas = maskAtlas
         self.localApply = localApply
         self.heal = heal
@@ -1060,6 +1075,7 @@ public struct StageKeys: Sendable, Equatable {
         switch stage {
         case .geometry: return geometry
         case .sceneLinear: return sceneLinear
+        case .film: return film ?? ""
         case .maskAtlas: return maskAtlas ?? ""
         case .localApply: return localApply ?? ""
         case .heal: return heal ?? ""
@@ -1090,7 +1106,7 @@ public struct StageKeys: Sendable, Equatable {
                              hasGrain: hasGrainStage, hasBW: hasBWStage,
                              hasGrade: hasGradeStage, hasDetailFX: hasDetailFXStage,
                              hasHeal: hasHealStage, hasContrast: hasContrastStage,
-                             hasDehaze: hasDehazeStage, hasSharpen: hasSharpenStage)
+                             hasDehaze: hasDehazeStage, hasSharpen: hasSharpenStage, hasFilm: film != nil)
     }
 
     public var shortTrace: String {

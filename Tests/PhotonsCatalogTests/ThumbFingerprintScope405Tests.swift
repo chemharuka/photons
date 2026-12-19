@@ -56,6 +56,8 @@ final class ThumbFingerprintScope405Tests: XCTestCase {
             e.light.contrast = 20
         case .dehaze:
             e.effects.dehaze = 50
+        case .film:
+            e.film.stock = .portra400
         case .toneMap:
             e.light.highlights = -20
         case .color:

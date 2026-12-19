@@ -145,6 +145,7 @@ public struct EditModel: Sendable, Equatable, Codable {
     public var processVersion: Int
     public var geometry: GeometryGroup
     public var light: LightGroup
+    public var film: FilmSettings
     public var curve: CurveGroup
     public var color: ColorGroup
     /// 2026-10-28 (P0 色彩分级) — **三向色彩分级**: 阴影 / 中间调 / 高光, each 色相 + 饱和 + 亮度.
@@ -285,6 +286,7 @@ public struct EditModel: Sendable, Equatable, Codable {
                 processVersion: Int = EditModel.currentProcessVersion,
                 geometry: GeometryGroup = .identity,
                 light: LightGroup = .identity,
+                film: FilmSettings = .identity,
                 curve: CurveGroup = .identity,
                 color: ColorGroup = .identity,
                 colorGrading: ColorGradingGroup = .identity,
@@ -307,6 +309,7 @@ public struct EditModel: Sendable, Equatable, Codable {
         self.processVersion = processVersion
         self.geometry = geometry
         self.light = light
+        self.film = film
         self.curve = curve
         self.color = color
         self.colorGrading = colorGrading
@@ -398,6 +401,7 @@ public struct EditModel: Sendable, Equatable, Codable {
     public var disregardingParameters: EditModel {
         var v = self
         v.light = .identity
+        v.film = .identity
         v.curve = .identity
         v.color = .identity
         v.colorGrading = .identity
@@ -454,6 +458,8 @@ public struct EditModel: Sendable, Equatable, Codable {
     /// by zero uniform).
     public var hasSharpen: Bool { sharpen.amount > 0 }
 
+    public var hasFilm: Bool { !film.isIdentity }
+
     /// 117: does S1.9 exist for this document? Judged **by value** — `effects.dehaze != 0`. It is a
     /// separate stage at the end of the linear chain, so it has its own link and its own condition.
     public var hasDehaze: Bool { effects.hasDehaze }
@@ -500,7 +506,8 @@ public struct EditModel: Sendable, Equatable, Codable {
             hasHeal: hasHeal,                                              // :613
             hasContrast: hasContrastStage || hasLocalContrast,             // :741
             hasDehaze: hasDehaze,                                          // :679
-            hasSharpen: hasSharpen)                                        // :835
+            hasSharpen: hasSharpen,
+            hasFilm: hasFilm)
     }
 
     public init(from decoder: any Decoder) throws {
@@ -523,6 +530,7 @@ public struct EditModel: Sendable, Equatable, Codable {
         v.processVersion = c.val("processVersion", v.processVersion)
         v.geometry = c.val("geometry", v.geometry)
         v.light = c.val("light", v.light)
+        v.film = c.val("film", v.film)
         // 069: the curve is the one group whose decode can **throw** (a coordinate outside `0…2`), so it
         // is not read through `val(...)` — that helper swallows errors and would turn "this file says
         // x = 2.5" into "this file has no curve". A range error propagates; any other malformed curve
@@ -695,6 +703,9 @@ public struct EditModel: Sendable, Equatable, Codable {
         try c.encode(processVersion, forKey: AnyCodingKey("processVersion"))
         try encodeGroup(geometry, "geometry", into: &c, extras: extras)
         try encodeGroup(light, "light", into: &c, extras: extras)
+        if !film.isIdentity || hasExtras("film", extras) {
+            try encodeGroup(film, "film", into: &c, extras: extras)
+        }
         try encodeGroup(curve, "curve", into: &c, extras: extras)
         try encodeGroup(color, "color", into: &c, extras: extras)
         if !colorGrading.isIdentity || hasExtras("colorGrading", extras) {
@@ -831,6 +842,7 @@ public struct EditModel: Sendable, Equatable, Codable {
             }
         }
         if curve != old.curve { s.insert(.curve) }
+        if film != old.film { s.insert(.film) }
         // 365 — the hidden linear denoise prototype is arithmetic between S1.6 and S1.7, so it
         // dirties the curve link (and everything the chain derives from it). At 0 on both sides this
         // is one Double comparison and no stage is reported, exactly as before.
@@ -1099,6 +1111,10 @@ public struct EditModel: Sendable, Equatable, Codable {
             // stage key that names the values it reads cannot silently stop tracking them if the
             // S1.6 material is ever narrowed.
             return "localcolor=\(localColorMaterial)"
+
+        case .film:
+            guard let stock = film.stock else { return "film=none" }
+            return "film=\(stock.rawValue);exposure=\(k(film.exposure))"
 
         case .toneMap:
             // 098: contrast left this stage for S1.8, so its material is the three region lifts only.
