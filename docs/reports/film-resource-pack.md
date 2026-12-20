@@ -5,7 +5,7 @@
 | 编号 | 验收目标 | 前置 |
 | --- | --- | --- |
 | ENC-01 `8764f422` | 构建可逐表验证的资源包 | PR-01g `a0cc8101` |
-| ENC-02 | 按需读取资源包，支持离线使用和开发环境 | ENC-01 |
+| ENC-02 `ff9b007f` | 按需读取资源包，支持离线使用和开发环境 | ENC-01 |
 | ENC-03 | Mac 应用打包时处理资源副本 | ENC-02 |
 
 ## ENC-01 按表打包与校验
@@ -27,3 +27,18 @@ xcrun xctest -XCTest PhotonsCoreTests.FilmResourcePackTests,PhotonsCoreTests.Fil
 ```
 
 资源包 4 项、MTF 4 项、Metal 渲染 13 项、设置 12 项，共 33 项通过，无跳过。两轮不同密钥下均逐表比较 22 份公开资源，覆盖离线重开、损坏包和错误校准拒绝。渲染测试覆盖全部片种与 3D 纹理释放。使用内存替身模拟凭据存储，未读写真实系统钥匙串，未验证签名应用和全量测试。回退前应先撤销 ENC-03，避免应用只带有运行时无法读取的包。
+
+## ENC-03 Mac 应用打包
+
+仅移植 `6b086fc7` 中的 `scripts/bundle-app.sh` 改动，依赖 ENC-02 `ff9b007f`。公开分支把 SwiftPM 资源复制到 `.build/Photons.app/Contents/Resources`，原先会直接签署包含独立色表的副本。现在复制结束后先执行 `scripts/package-film-data.sh beta "$APP"`，通过校验后继续原来的签名流程。保留原有路径和构建方式。本条提交可通过 `git log -1 --oneline --grep='^ENC-03 '` 定位。
+
+本次对 `scripts/bundle-app.sh` 和 `scripts/package-film-data.sh` 分别运行 `bash -n`，均通过。重跑 ENC-02 的核心测试目标构建和四组 XCTest，33 项通过，无跳过。另在 `.build/enc03/fixture.app` 内放入应用 Info.plist 和开发构建的胶片表副本，按以下方式验证。
+
+```sh
+scripts/package-film-data.sh beta .build/enc03/fixture.app
+scripts/package-film-data.sh verify .build/enc03/fixture.app
+```
+
+两次均逐字节核对 12 份色表和 10 份 MTF 表，版本前缀为 `39df50fae355`。副本中资源包和启用文件均非空，未遗留独立的 `.film` 或 `.mtf`。用 `diff -qr` 对比 SwiftPM 复制的表和源文件，两者一致。相对 `a0cc8101`，公开资源目录无改动。
+
+仅验证模拟副本，未运行完整应用启动、代码签名、真实钥匙串或全套测试。回退此项后重新打包可恢复原有散装表，ENC-02 同时支持两种资源布局。
