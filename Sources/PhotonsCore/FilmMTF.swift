@@ -31,24 +31,13 @@ struct FilmMTF {
     let radius: Int
     let wide: SIMD4<Float>
 
-    // Keep the compact octants mapped across preview frames and batch exports.
-    // The ten banks together are ~3 MB. Swift initializes this once on first use.
-    private static let banks: [FilmStock: Data] = {
-        var result = [FilmStock: Data]()
-        for stock in FilmStock.allCases where stock.supportsMTF {
-            if let url = Bundle.module.url(forResource: stock.rawValue, withExtension: "mtf",
-                                           subdirectory: "FilmData") {
-                result[stock] = try? Data(contentsOf: url, options: .mappedIfSafe)
-            }
-        }
-        return result
-    }()
-
     /// Interpolate between pre-fitted edges *within* a kernel size. The change
     /// at 2160 px corresponds to FilmLab's 60 pixels/mm on a 36 mm frame.
     static func load(stock: FilmStock, edge: Float) throws -> FilmMTF {
         let error = RenderError.executeFailed("Invalid FilmLab MTF data for \(stock.rawValue)")
-        guard edge.isFinite, let bank = banks[stock], bank.count >= 8,
+        guard edge.isFinite, stock.supportsMTF else { throw error }
+        let bank = try FilmResources.shared.table(stock, mtf: true)
+        guard bank.count >= 8,
               bank.starts(with: "MTF1".utf8) else { throw error }
         return try bank.withUnsafeBytes { bytes in
             // scripts/generate-film-mtf.py stores two counts followed by the

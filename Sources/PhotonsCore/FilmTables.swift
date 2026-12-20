@@ -14,11 +14,7 @@ final class FilmTables {
         if let current, current.stock == stock, current.texture.device === device {
             return current.texture
         }
-        guard let url = Bundle.module.url(forResource: stock.rawValue, withExtension: "film",
-                                          subdirectory: "FilmData") else {
-            throw RenderError.executeFailed("Missing FilmLab grid for \(stock.rawValue)")
-        }
-        let data = try Data(contentsOf: url, options: .mappedIfSafe)
+        let data = try FilmResources.shared.table(stock, mtf: false)
         let n = Self.edge
         let pixels = try Self.unpack(data, stock: stock)
         let desc = MTLTextureDescriptor()

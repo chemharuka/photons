@@ -39,3 +39,58 @@ final class FilmResourcePackTests: XCTestCase {
         }
     }
 }
+
+private final class MemoryAccessStore: FilmAccessStore {
+    var values: [String: Data] = [:]
+    var writes = 0
+    func read(_ account: String) -> Data? { values[account] }
+    func write(_ data: Data, account: String) { values[account] = data; writes += 1 }
+}
+
+extension FilmResourcePackTests {
+    func testAutoActivationOfflineReopenAndKeyRotation() throws {
+        let files = URL(fileURLWithPath: #filePath).deletingLastPathComponent().deletingLastPathComponent()
+            .deletingLastPathComponent().appendingPathComponent("Sources/PhotonsCore/FilmData")
+        let tables = try Dictionary(uniqueKeysWithValues: FilmResources.inventory.map {
+            ($0, try Data(contentsOf: files.appendingPathComponent($0)))
+        })
+        let tmp = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: tmp, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tmp) }
+        let keys = MemoryAccessStore()
+        let packURL = tmp.appendingPathComponent(FilmResourcePack.fileName)
+        let ticket = tmp.appendingPathComponent(FilmResourcePack.ticketName)
+        for i in 1...2 {
+            let key = SymmetricKey(size: .bits256)
+            let pack = try FilmResourcePack(tables: tables, key: key)
+            XCTAssertEqual(pack.revision, FilmResourcePack.originalRevision)
+            try pack.serialized().write(to: packURL)
+            let first = FilmResources(folder: tmp, ticket: ticket, keys: keys)
+            XCTAssertThrowsError(try first.table(.vision5207, mtf: true))
+            try key.withUnsafeBytes { try Data($0).write(to: ticket) }
+            XCTAssertEqual(try first.table(.vision5207, mtf: true), tables["5207.mtf"])
+            XCTAssertEqual(keys.writes, i)
+            try FileManager.default.removeItem(at: ticket)
+            let offline = FilmResources(folder: tmp, ticket: ticket, keys: keys)
+            for stock in FilmStock.allCases {
+                XCTAssertEqual(try offline.table(stock, mtf: false), tables[stock.rawValue + ".film"])
+                if stock.supportsMTF {
+                    XCTAssertEqual(try offline.table(stock, mtf: true), tables[stock.rawValue + ".mtf"])
+                }
+            }
+            XCTAssertEqual(keys.writes, i)
+        }
+        try Data("invalid".utf8).write(to: packURL)
+        try tables["5207.film"]!.write(to: tmp.appendingPathComponent("5207.film"))
+        let damaged = FilmResources(folder: tmp, ticket: ticket, keys: keys)
+        XCTAssertThrowsError(try damaged.table(.vision5207, mtf: false))
+    }
+
+    func testBetaTicketDoesNotAuthorizeOtherData() throws {
+        let key = SymmetricKey(size: .bits256)
+        let pack = try FilmResourcePack(tables: data, key: key)
+        let keys = MemoryAccessStore()
+        XCTAssertThrowsError(try pack.access(keys: keys) { key.withUnsafeBytes { Data($0) } })
+        XCTAssertEqual(keys.writes, 0)
+    }
+}
