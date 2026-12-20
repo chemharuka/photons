@@ -66,7 +66,7 @@ final class InspectorWorkspaceTests: XCTestCase {
         // (user: 「黑白移动到色彩栏，不放在调整中」). 081 (2026-10-28): 预设 left the panel entirely —
         // 「预设卡片删掉，系统顶部菜单栏出现预设」 — so 调整 ends at 效果.
         XCTAssertEqual(titles[.adjust],
-                       ["白平衡", "黑电平", "明暗", "色彩", "曲线", "开发", "校正", "细节", "效果"])
+                       ["白平衡", "黑电平", "胶片模拟", "明暗", "色彩", "曲线", "开发", "校正", "细节", "效果"])
         XCTAssertEqual(titles[.masks], ["蒙版"])
         // 变换 有卡片了（裁切），色彩 有卡片了（HSL + 2026-10-28 的色彩分级），历史记录有卡片了（077）。
         // 334: 「现在有三个卡片：裁切，校正，变换」.
@@ -119,9 +119,9 @@ final class InspectorWorkspaceTests: XCTestCase {
         // 2026-10-28 效果（暗角 + 颗粒）再一张 → 13 张，黑白（S3.4）→ 14 张，色彩分级（S3.8）→ 15 张；
         // 081 (2026-10-28) 删掉 预设 卡 → 14 张；087 加 角度 卡 → 15 张；096 加 校正 卡 → 16 张；
         // 140 加 点颜色 卡 → 17 张；164 加 细节 卡 → 18 张；179 加 校准 卡 → 19 张；334 把变换工作区
-        // 拆成 裁切 / 校正 / 变换 三张卡（几何的校正卡）→ 20 张。
+        // 拆成 裁切 / 校正 / 变换 三张卡（几何的校正卡）→ 20 张，FL-04 加胶片模拟 → 21 张。
         // 直方图仍排第一 —— 这张测试钉的是过滤，不是重排。
-        XCTAssertEqual(InspectorView.Section.allCases.count, 20)
+        XCTAssertEqual(InspectorView.Section.allCases.count, 21)
         XCTAssertEqual(Array(InspectorView.sectionTitles.prefix(3)), ["直方图", "白平衡", "黑电平"])
         // 077：历史记录排在最后（蒙版仍是它前面最后一张参数卡）。
         XCTAssertEqual(InspectorView.sectionTitles.suffix(2), ["蒙版", "历史记录"])
@@ -222,10 +222,9 @@ final class InspectorWorkspaceTests: XCTestCase {
 
         XCTAssertEqual(panel.cards.workspace, "adjust", "首次打开必须是调整")
         XCTAssertEqual(panel.cards.cardIDs, InspectorView.sections(in: .adjust).map(\.rawValue))
-        // 2026-10-28 (user): 黑白 moved to the 色彩 workspace. 081: 预设 card deleted, so 调整 has
-        // seven cards and the panel's last card is 效果.
+        // FL-04: 胶片模拟在黑电平和明暗之间，效果仍排最后。
         XCTAssertEqual(panel.cards.cardTitles,
-                       ["白平衡", "黑电平", "明暗", "色彩", "曲线", "开发", "校正", "细节", "效果"])
+                       ["白平衡", "黑电平", "胶片模拟", "明暗", "色彩", "曲线", "开发", "校正", "细节", "效果"])
         // 真的渲染出来了，不只是表里有：调整工作区里蒙版卡不在树上，白平衡的数值框在。
         XCTAssertTrue(panel.numberFields > 0, "调整工作区里应该有真的控件（数值框），实际 \(panel.numberFields)")
         XCTAssertEqual(panel.maskCards, 0, "调整工作区里不该有蒙版卡")
@@ -414,7 +413,8 @@ final class InspectorWorkspaceTests: XCTestCase {
         XCTAssertLessThanOrEqual(inMasks, 200 + 0.5, "切到蒙版后偏移比原来还大")
 
         panel.state.select(.adjust)
-        _ = try waitFor(panel, until: { $0.cards.cardIDs.count == 9 })
+        let adjustIDs = InspectorView.sections(in: .adjust).map(\.rawValue)
+        _ = try waitFor(panel, until: { $0.cards.cardIDs == adjustIDs })
         let back = scroll.contentView.bounds.origin.y
         XCTAssertGreaterThanOrEqual(back, 0, "切回调整后偏移越界（负）")
         XCTAssertLessThanOrEqual(back, maxOffset + 0.5, "切回调整后偏移超过了文档能滚的范围")

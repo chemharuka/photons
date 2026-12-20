@@ -83,6 +83,9 @@ for bundle in "$BUILD_DIR"/*.bundle; do
     cp -R "$bundle" "$APP/Contents/Resources/"
 done
 
+# Seal only the staged copy, before any outer signature.
+"$ROOT/scripts/package-film-data.sh" beta "$APP"
+
 # 387 — the denoise module rides inside the bundle in **two pieces that belong together**:
 #
 #     Contents/Resources/bin/ansel-denoise-swift              ← GPL-3.0 executable

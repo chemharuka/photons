@@ -51,7 +51,7 @@ let package = Package(
         .target(name: "PhotonsLocalization", resources: [.process("Resources")]),
         .target(name: "PhotonsImageCodecs"),
         .target(name: "PhotonsCore", dependencies: ["PhotonsLocalization", "PhotonsImageCodecs"],
-                resources: [.copy("Kernels")]),
+                resources: [.copy("Kernels"), .copy("FilmData")]),
         .target(name: "PhotonsExport", dependencies: ["PhotonsCore", "PhotonsLocalization"]),
         .target(name: "PhotonsExtensions", dependencies: ["PhotonsLocalization", "PhotonsImageCodecs",
                                                           .product(name: "NonlocalMatchFilter",
