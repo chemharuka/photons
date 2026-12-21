@@ -132,15 +132,18 @@ public final class HDRMergeEngine: @unchecked Sendable {
             }
             var feats: [HDRFeatures] = []
             var scales: [Double] = []
+            var scalesY: [Double] = []
             feats.reserveCapacity(n)
             scales.reserveCapacity(n)
+            scalesY.reserveCapacity(n)
             let featureEdge = max(1, options.maxFeatureEdge)
             for i in 0..<n {
                 try checkCancelled(isCancelled)
                 let gain = g0 * rel[i]
-                let (work, s) = hdrWorkImage(sortedImages[i], gain: gain, maxEdge: featureEdge)
+                let (work, sx, sy) = hdrWorkImage(sortedImages[i], gain: gain, maxEdge: featureEdge)
                 feats.append(hdrDetectFeatures(work, max: 1500))
-                scales.append(s)
+                scales.append(sx)
+                scalesY.append(sy)
             }
             try checkCancelled(isCancelled)
             progress?("Aligning")
@@ -148,7 +151,8 @@ public final class HDRMergeEngine: @unchecked Sendable {
                 try checkCancelled(isCancelled)
                 let seed = options.seed ^ (UInt64(i + 1) &* 0x9E37_79B9_7F4A_7C15)
                 let res = hdrAlignPair(refFeat: feats[referencePos], feat: feats[i],
-                                       scale: scales[i], fullW: w, fullH: h, seed: seed)
+                                       sx: scales[i], sy: scalesY[i],
+                                       fullW: w, fullH: h, seed: seed)
                 alignmentsSorted[i] = HDRMergeAlignment(model: res.model, matrix: res.h,
                                                        inliers: res.inliers, rmsPixels: res.rmsPixels,
                                                        matchCount: res.matchCount)
