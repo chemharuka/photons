@@ -69,10 +69,10 @@ kernel void s3_5_local_color(texture2d<float, access::read> src [[texture(0)]],
         float w = clamp(a * d.a.z, 0.0, 1.0);
         if (w <= 0.0) { continue; }
 
-        // The same HDR carry as S3: normalise by the peak when it is above white, do all the clamped
-        // HSL maths on the normalised value, scale back by the same factor.
+        // The same HDR carry as S3 (F88 806): `max(peak, 0.9) / 0.9` is continuous through peak 1.0
+        // and exactly 1 for peak ≤ 0.9, matching `s3_color.metal` bit for bit.
         float peak = max(v.r, max(v.g, v.b));
-        float headroomScale = peak > 1.0 ? peak / 0.9 : 1.0;
+        float headroomScale = max(peak, 0.9) / 0.9;
         float3 hsl = rgb_to_hsl(max(v, 0.0) / headroomScale);
         if (d.a.x != 0.0) { hsl = hsl_rotate_hue(hsl, d.a.x); }
         if (d.a.y != 0.0) { hsl = hsl_scale_saturation(hsl, d.a.y); }
