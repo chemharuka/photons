@@ -23,16 +23,17 @@ struct HDRFeatures {
     var isEmpty: Bool { points.isEmpty }
 }
 
-/// Exposure-normalised, gamma-encoded grey work image and the scale from full resolution.
-/// Returns (workImage, scale = workWidth / fullWidth).
-func hdrWorkImage(_ img: RGBImage, gain: Float, maxEdge: Int) -> (Plane, Double) {
+/// Exposure-normalised, gamma-encoded grey work image and the scales from full resolution.
+/// Returns (workImage, sx = workWidth / fullWidth, sy = workHeight / fullHeight).
+func hdrWorkImage(_ img: RGBImage, gain: Float, maxEdge: Int) -> (plane: Plane, sx: Double, sy: Double) {
     let small: RGBImage
     if max(img.w, img.h) > maxEdge {
         small = hdrFitBoxRGB(img, maxEdge: maxEdge)
     } else {
         small = img
     }
-    let scale = Double(small.w) / Double(max(1, img.w))
+    let sx = Double(small.w) / Double(max(1, img.w))
+    let sy = Double(small.h) / Double(max(1, img.h))
     let n = small.w * small.h
     var out = [Float](repeating: 0, count: n)
     for p in 0..<n {
@@ -40,7 +41,7 @@ func hdrWorkImage(_ img: RGBImage, gain: Float, maxEdge: Int) -> (Plane, Double)
         let c = min(max(y, 0.0), 1.0)
         out[p] = powf(c, 1.0 / 2.2)
     }
-    return (Plane(w: small.w, h: small.h, data: out), scale)
+    return (Plane(w: small.w, h: small.h, data: out), sx, sy)
 }
 
 func hdrGradients(_ p: Plane) -> (Plane, Plane) {

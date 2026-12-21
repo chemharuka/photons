@@ -172,6 +172,7 @@ func hdrRansac(_ model: HDRMotionModel, _ a: [HDRPoint], _ b: [HDRPoint],
     let t2 = thresh * thresh
     var rng = HDRRng(seed: seed ^ 0x9E37_79B9_7F4A_7C15)
     var best: [Int] = []
+    var bestH: [Double]? = nil
     var iters = 2000
     var it = 0
     var sa = [HDRPoint](repeating: HDRPoint(x: 0, y: 0), count: k)
@@ -212,6 +213,7 @@ func hdrRansac(_ model: HDRMotionModel, _ a: [HDRPoint], _ b: [HDRPoint],
         }
         if inl.count > best.count {
             best = inl
+            bestH = hh
             let w = Double(best.count) / Double(n)
             let pFail = 1.0 - pow(w, Double(k))
             if pFail <= 1e-12 {
@@ -224,8 +226,9 @@ func hdrRansac(_ model: HDRMotionModel, _ a: [HDRPoint], _ b: [HDRPoint],
             }
         }
     }
-    if best.count < max(minInliers, k) { return nil }
-    var hFit: [Double]? = nil
+    guard best.count >= max(minInliers, k), var hFinal = bestH else { return nil }
+    // Keep `h` and `inliers` paired: only adopt a refit when it explains at least as many
+    // points with a different set; otherwise keep the previous model paired with `best`.
     for _ in 0..<3 {
         let ia = best.map { a[$0] }
         let ib = best.map { b[$0] }
@@ -234,11 +237,13 @@ func hdrRansac(_ model: HDRMotionModel, _ a: [HDRPoint], _ b: [HDRPoint],
         for i in 0..<n {
             if hdrTransferError2(hh, a[i], b[i]) < t2 { inl.append(i) }
         }
-        hFit = hh
-        if inl.count < best.count || inl == best { break }
-        best = inl
+        if inl.count >= best.count && inl != best {
+            best = inl
+            hFinal = hh
+        } else {
+            break
+        }
     }
-    guard let hFinal = hFit else { return nil }
     if best.count < max(minInliers, k) { return nil }
     var sum = 0.0
     for i in best { sum += hdrTransferError2(hFinal, a[i], b[i]) }
@@ -272,11 +277,14 @@ func hdrPlausible(_ h: [Double], _ w: Double, _ ht: Double, maxFrac: Double) -> 
     return r >= 0.8 && r <= 1.25
 }
 
-/// Conjugate a work-resolution homography to full resolution: S⁻¹ · H · S.
-func hdrScaleHomography(_ h: [Double], _ s: Double) -> [Double] {
-    return [h[0], h[1], h[2] / s,
-            h[3], h[4], h[5] / s,
-            h[6] * s, h[7] * s, h[8]]
+/// Conjugate a work-resolution homography to full resolution: S⁻¹ · H · S,
+/// where S = diag(sx, sy, 1) is the anisotropic full → work scale.
+func hdrScaleHomography(_ h: [Double], sx: Double, sy: Double) -> [Double] {
+    let rx = sy / sx
+    let ry = sx / sy
+    return [h[0], h[1] * rx, h[2] / sx,
+            h[3] * ry, h[4], h[5] / sy,
+            h[6] * sx, h[7] * sy, h[8]]
 }
 
 struct HDRModelSpec {
@@ -313,14 +321,14 @@ struct HDRAlignResult {
 }
 
 /// Align a frame to the reference from detected features at work resolution.
-func hdrAlignPair(refFeat: HDRFeatures, feat: HDRFeatures, scale: Double,
+func hdrAlignPair(refFeat: HDRFeatures, feat: HDRFeatures, sx: Double, sy: Double,
                   fullW: Int, fullH: Int, seed: UInt64) -> HDRAlignResult {
     let matches = hdrMatchFeatures(refFeat, feat, ratio: 0.8)
     let matchCount = matches.count
     let a = matches.map { HDRPoint(x: Double(refFeat.points[$0.0].x), y: Double(refFeat.points[$0.0].y)) }
     let b = matches.map { HDRPoint(x: Double(feat.points[$0.1].x), y: Double(feat.points[$0.1].y)) }
-    let ww = Double(fullW) * scale
-    let wh = Double(fullH) * scale
+    let ww = Double(fullW) * sx
+    let wh = Double(fullH) * sy
     let models = [
         HDRModelSpec(model: .translation, name: "translation", minInliers: 5),
         HDRModelSpec(model: .similarity, name: "similarity", minInliers: 8),
@@ -331,7 +339,15 @@ func hdrAlignPair(refFeat: HDRFeatures, feat: HDRFeatures, scale: Double,
         return HDRAlignResult(model: "identity", h: HDRMergeAlignment.identityMatrix,
                               inliers: 0, rmsPixels: 0, matchCount: matchCount)
     }
-    return HDRAlignResult(model: name, h: hdrScaleHomography(f.h, scale),
-                          inliers: f.inliers.count, rmsPixels: f.rms / scale,
+    var sum = 0.0
+    for idx in f.inliers {
+        let p = hdrApplyH(f.h, a[idx].x, a[idx].y)
+        let ex = (p.x - b[idx].x) / sx
+        let ey = (p.y - b[idx].y) / sy
+        sum += ex * ex + ey * ey
+    }
+    let rmsPixels = f.inliers.isEmpty ? 0 : (sum / Double(f.inliers.count)).squareRoot()
+    return HDRAlignResult(model: name, h: hdrScaleHomography(f.h, sx: sx, sy: sy),
+                          inliers: f.inliers.count, rmsPixels: rmsPixels,
                           matchCount: matchCount)
 }
