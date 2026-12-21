@@ -1483,9 +1483,18 @@ public struct MaskCanvasMapping: Sendable, Equatable {
     /// turn does not move them relative to the photograph; this field is what puts them on the
     /// canvas of the *turned* picture. Zero (the default) is the pre-9 map, bit for bit.
     public var quarterTurns: Int
+    /// 803 F51 — the composed `canvas-normalized → turned-photo-normalized` sampling homography from
+    /// `CropGeometry.exportPerspectiveCanvas` (the same matrix S0 receives as `h0..h2`), or `nil`
+    /// when the document uses the affine walk. Kept with its inverse so `canvasPoint` can walk the
+    /// same map in reverse without re-deriving a second homography.
+    public var perspectiveSampling: [[Double]]?
+    public var perspectiveForward: [[Double]]?
+    /// The frame size S0 normalizes `uv` by when the composed matrix is active (`s0Frame.xy`).
+    public var perspectiveFrame: DSize?
 
     public init(geometry: GeometryGroup, source: ImageSize, content: ImageSize,
-                canvas: ImageSize, origin: (x: Double, y: Double)) {
+                canvas: ImageSize, origin: (x: Double, y: Double),
+                perspectiveFrame: DSize? = nil) {
         let crop = geometry.renderCrop(source: source)
         self.source = source
         self.content = content
@@ -1500,6 +1509,12 @@ public struct MaskCanvasMapping: Sendable, Equatable {
         self.flipH = geometry.flipHorizontal
         self.flipV = geometry.flipVertical
         self.quarterTurns = geometry.quarterTurns
+        let perspective = CropGeometry(geometry: geometry, source: source).exportPerspectiveCanvas
+        self.perspectiveSampling = perspective?.sampling
+        self.perspectiveForward = perspective?.forward
+        self.perspectiveFrame = perspective.map { _ in
+            perspectiveFrame ?? DSize(width: Double(content.width), height: Double(content.height))
+        }
     }
 
     /// The **photograph's own rectangle** in canvas pixels: where this frame's picture is drawn,
@@ -1530,7 +1545,20 @@ public struct MaskCanvasMapping: Sendable, Equatable {
         // rect is measured in the turned frame and the masks are not, so this is what makes the two
         // meet — the host-side copy of the turn `s0_geometry` and `s1_5_mask_atlas` share
         // (`frame_unturn_uv` is this map's inverse). Skipped at 0, so the pre-9 numbers are exact.
-        var p = quarterTurns == 0 ? p : CropMath.turned(p, quarterTurns: quarterTurns)
+        let p = quarterTurns == 0 ? p : CropMath.turned(p, quarterTurns: quarterTurns)
+        // 803 F51 — the keystoned document's forward map: S0's `h` is the inverse
+        // (`canvas → turned-photo`), so walking source → canvas is `forward` followed by the
+        // document flip, in the same order S0 applies it before the homography.
+        if let forward = perspectiveForward {
+            let uv = PerspectiveMap.apply(forward, x: p.x, y: p.y)
+            var u = uv.x, v = uv.y
+            if flipH { u = 1 - u }
+            if flipV { v = 1 - v }
+            let frame = perspectiveFrame
+                ?? DSize(width: Double(content.width), height: Double(content.height))
+            return (u * frame.width + originX - 0.5,
+                    v * frame.height + originY - 0.5)
+        }
         // 248 D/E — the kernel's forward walk is: crop window → photo normalized → flip the photo
         // about its centre → turn the photo about its centre → source. Invert it in that order; the
         // pivot is the **photograph's** centre, not the crop frame's, for the same reason S0's is.
@@ -1544,12 +1572,12 @@ public struct MaskCanvasMapping: Sendable, Equatable {
             ox = p.x
             oy = p.y
         }
-        // The kernel flips the photo **before** the turn, so the inverse un-turns first and then
-        // un-flips (the two do not commute for an off-centre crop).
-        var u = (ox - crop.left) / max(crop.width, 1e-9)
-        var v = (oy - crop.top) / max(crop.height, 1e-9)
-        if flipH { u = 1 - u }
-        if flipV { v = 1 - v }
+        // 803 F50 — the flip is the photograph's, not the crop window's: un-flip in photo-normalized
+        // space *before* the crop mapping, the same order S0's and the atlas's rotating branch use.
+        let fx = flipH ? 1 - ox : ox
+        let fy = flipV ? 1 - oy : oy
+        let u = (fx - crop.left) / max(crop.width, 1e-9)
+        let v = (fy - crop.top) / max(crop.height, 1e-9)
         return (u * Double(content.width) + originX - 0.5,
                 v * Double(content.height) + originY - 0.5)
     }
@@ -1760,10 +1788,15 @@ public enum MaskBounds {
     }
 
     /// `∪ bounds(m)` for a set of masks — the dirty rectangle of a stage (§3.4 step 2).
+    ///
+    /// 803 F49 — this uses `rasterRect`, not `canvasRect`: an inverted mask (at either level) covers
+    /// everything outside its shape, so its dirty region is the whole photograph. `canvasRect`
+    /// remains the shape-support box (for non-inverted masks the two agree after the photo clip).
     public static func dirtySet(_ masks: [Mask], mapping: MaskCanvasMapping) -> RectSet {
         var set = RectSet()
-        for m in masks {
-            if let r = canvasRect(for: m, mapping: mapping) { set.insert(r) }
+        for m in masks where m.isEnabled && !m.components.isEmpty {
+            let r = rasterRect(for: m, mapping: mapping)
+            if !r.isEmpty { set.insert(r) }
         }
         return set
     }

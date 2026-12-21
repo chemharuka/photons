@@ -1473,10 +1473,15 @@ private struct MaskAtlasParams {
     var b: SIMD4<Float>   // contentSize.xy, sourceSize.xy
     var c: SIMD4<Float>   // crop rect
     var d: SIMD4<Float>   // cos, sin, flipH, flipV
-    var e: SIMD4<Int32>   // maskCount
+    var e: SIMD4<Int32>   // maskCount, quarterTurns
     var f: SIMD4<Float>   // frameSize.xy, frameOrigin.xy (content pixels of the whole frame)
     // 147 — S1's exposure gain (x). The picture predicates divide their sample by it.
     var g: SIMD4<Float>
+    // 803 F51 — the keystone sampling homography, row-major (`h0.w` = enable), the same matrix S0
+    // receives from `CropGeometry.exportPerspectiveCanvas.sampling`.
+    var h0: SIMD4<Float>
+    var h1: SIMD4<Float>
+    var h2: SIMD4<Float>
 }
 
 private struct MaskDescU {
@@ -6715,6 +6720,11 @@ private func dispatchSharpenTile(_ enc: MTLComputeCommandEncoder, _ size: ImageS
             + "##" + edit.localDetailMaterial
             + "##" + plan.canvas.keyString
             + "##" + "\(plan.origin.x),\(plan.origin.y),\(plan.frameOrigin.x),\(plan.frameOrigin.y)"
+            // 803 F49/F51: the raster boxes in the table depend on the geometry's mapping (crop,
+            // rotation, flips, quarter turn and keystone) and on the frame scale. Geometry already
+            // enters the stage key; the descriptor table is cached separately and must name it too.
+            + "##" + edit.keyMaterial(.geometry)
+            + "##" + "\(plan.imageScale)"
         if let hit = maskTables[cacheKey] { return hit }
 
         var masks: [MaskDescU] = []
@@ -6986,26 +6996,55 @@ private func dispatchSharpenTile(_ enc: MTLComputeCommandEncoder, _ size: ImageS
         // and therefore reproduces the recorded atlases bit for bit at `straighten == 0`. 派单 080:
         // the atlas kept turning `uv − ½` after 073 moved S0 to pixels, so a 7° straighten on a
         // 9504×6336 frame evaluated the mask 273 px away from the pixels it selected.
-        let atlasRotates = s0Rotates(edit)
-        let atlasFunction = atlasRotates ? "s1_5_mask_atlas_rot" : "s1_5_mask_atlas"
+        // 803 F51 — mirror S0's composed sampling map: a keystoned (or canvas-spaced) document gets
+        // the same `sampling` homography and `s0Frame`, and always takes the non-rotating
+        // instantiation (S0 folds the straighten into `h`). The matrix comes from the same
+        // `CropGeometry.exportPerspectiveCanvas` S0 reads, never a second derivation.
+        let perspectivePixels: PerspectiveCanvas? = CropGeometry(geometry: edit.geometry,
+                                                                 source: sourceSize)
+            .exportPerspectiveCanvas
+        let keystone = perspectivePixels.map {
+            RenderGraph.matrixRows($0.sampling, flag: 1)
+        } ?? RenderGraph.keystoneMatrix(nil)
+        let s0Frame = perspectivePixels.map { pc in
+            SIMD4<Float>(Float(pc.extent.width * plan.imageScale),
+                         Float(pc.extent.height * plan.imageScale),
+                         plan.frameOrigin.x, plan.frameOrigin.y)
+        } ?? SIMD4<Float>(plan.frameSize.x, plan.frameSize.y,
+                          plan.frameOrigin.x, plan.frameOrigin.y)
+        let atlasRotates = s0Rotates(edit) && edit.geometry.perspective == nil
+        let atlasFlips = edit.geometry.flipHorizontal || edit.geometry.flipVertical
+        let atlasFunction: String
+        switch (atlasRotates, atlasFlips) {
+        case (false, false): atlasFunction = "s1_5_mask_atlas"
+        case (true, false): atlasFunction = "s1_5_mask_atlas_rot"
+        case (false, true): atlasFunction = "s1_5_mask_atlas_flip"
+        case (true, true): atlasFunction = "s1_5_mask_atlas_rot_flip"
+        }
         let p = try kernels.pipeline(file: "s1_5_mask_atlas", function: atlasFunction)
         var params = MaskAtlasParams(
             a: SIMD4(Float(canvas.width), Float(canvas.height), plan.origin.x, plan.origin.y),
             b: SIMD4(Float(plan.content.width), Float(plan.content.height),
                      Float(sourceSize.width), Float(sourceSize.height)),
-            c: SIMD4(Float(plan.crop.left), Float(plan.crop.top),
-                         Float(plan.crop.width), Float(plan.crop.height)),
-            d: SIMD4(costheta(edit), sintheta(edit),
+            // A perspective document's crop is already inside the composed matrix; every
+            // pre-246 document keeps its rect (the same branch S0 uses).
+            c: perspectivePixels != nil
+                ? SIMD4(0, 0, 1, 1)
+                : SIMD4(Float(plan.crop.left), Float(plan.crop.top),
+                        Float(plan.crop.width), Float(plan.crop.height)),
+            d: SIMD4(perspectivePixels != nil ? 1 : costheta(edit),
+                     perspectivePixels != nil ? 0 : sintheta(edit),
                      edit.geometry.flipHorizontal ? 1 : 0, edit.geometry.flipVertical ? 1 : 0),
             // e.y: the document's quarter turn, so the atlas un-turns its position exactly where S0
             // does (P0-10 / 080: one turn, two stages).
             e: SIMD4(Int32(count), Int32(edit.geometry.quarterTurns), 0, 0),
             // Masks live in the *frame* (§4). A 1:1 window must therefore evaluate them through the
             // same frame-relative mapping S0 used, or the selection would slide with the window.
-            f: SIMD4(plan.frameSize.x, plan.frameSize.y, plan.frameOrigin.x, plan.frameOrigin.y),
+            f: s0Frame,
             // 147: the picture predicates read the sample on the decoder's light (`sample / g`), so a
             // luma/colour selection is the same selection at every EV. `g == 1` divides by one.
-            g: SIMD4(Float(edit.light.exposureGain), 0, 0, 0))
+            g: SIMD4(Float(edit.light.exposureGain), 0, 0, 0),
+            h0: keystone.0, h1: keystone.1, h2: keystone.2)
         guard let enc = cb.makeComputeCommandEncoder() else { throw RenderError.commandBufferFailed }
         enc.setComputePipelineState(p)
         enc.setTexture(src, index: 0)
@@ -7105,8 +7144,10 @@ private func dispatchSharpenTile(_ enc: MTLComputeCommandEncoder, _ size: ImageS
 
         // 4 — the receipts: per-mask bounds (halo included) and the dependency they justify.
         let mapping = canvasMapping(edit, plan)
-        for m in edit.activeMasks {
-            if let r = MaskBounds.canvasRect(for: m, mapping: mapping) { report.bounds[m.id] = r }
+        for m in edit.activeMasks where !m.components.isEmpty {
+            // 803 F49: rasterRect, not canvasRect — an inverted mask's bounds are the whole photo.
+            let r = MaskBounds.rasterRect(for: m, mapping: mapping)
+            if !r.isEmpty { report.bounds[m.id] = r }
         }
         // 081 — how much of a full-canvas dispatch this atlas actually evaluated. Summed over the
         // boxes the *kernel* was given (`table.masks`, not `report.bounds`): the number has to
@@ -7520,8 +7561,11 @@ private func dispatchSharpenTile(_ enc: MTLComputeCommandEncoder, _ size: ImageS
     private func localBounds(edit: EditModel, plan: Plan) -> [String: MaskRect] {
         let mapping = canvasMapping(edit, plan)
         var out: [String: MaskRect] = [:]
-        for m in edit.activeMasks {
-            if let r = MaskBounds.canvasRect(for: m, mapping: mapping) { out[m.id] = r }
+        for m in edit.activeMasks where !m.components.isEmpty {
+            // 803 F49: an inverted mask's dirty region is the whole photograph, so the incremental
+            // plan must use rasterRect (the same box the atlas evaluates).
+            let r = MaskBounds.rasterRect(for: m, mapping: mapping)
+            if !r.isEmpty { out[m.id] = r }
         }
         return out
     }
@@ -7533,10 +7577,18 @@ private func dispatchSharpenTile(_ enc: MTLComputeCommandEncoder, _ size: ImageS
     /// pixels of a windowed render (the atlas also measures against the frame). Without a window both
     /// numbers are the content rect and its centring, i.e. exactly what 005c/005d used.
     private func canvasMapping(_ edit: EditModel, _ plan: Plan) -> MaskCanvasMapping {
-        MaskCanvasMapping(geometry: edit.geometry, source: sourceSize,
-                          content: plan.frameInCanvas, canvas: plan.canvas,
-                          origin: (Double(plan.origin.x - plan.frameOrigin.x),
-                                   Double(plan.origin.y - plan.frameOrigin.y)))
+        // 803 F51: when the composed perspective map is active, S0 normalizes `uv` by
+        // `extent · imageScale`; hand the same frame size to the host map so its inverse matches
+        // the kernel's pixel for pixel.
+        let perspectiveFrame = CropGeometry(geometry: edit.geometry, source: sourceSize)
+            .exportPerspectiveCanvas
+            .map { DSize(width: $0.extent.width * plan.imageScale,
+                         height: $0.extent.height * plan.imageScale) }
+        return MaskCanvasMapping(geometry: edit.geometry, source: sourceSize,
+                                 content: plan.frameInCanvas, canvas: plan.canvas,
+                                 origin: (Double(plan.origin.x - plan.frameOrigin.x),
+                                          Double(plan.origin.y - plan.frameOrigin.y)),
+                                 perspectiveFrame: perspectiveFrame)
     }
 
     /// §3.4 step 3, the incremental case: which tiles hold the masks whose `applyKey` moved.
