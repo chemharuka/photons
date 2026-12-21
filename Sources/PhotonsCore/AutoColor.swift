@@ -95,11 +95,25 @@ public enum AutoColor {
 
     /// **The vibrance gain, and it must equal `kVibranceGain` in `s3_color.metal`.**
     ///
-    /// Auto colour inverts S3's own curve — `s' = s + v/100 · k · (1 − s)` — so the auto plan and a
+    /// Auto colour inverts S3's own curve — `s' = s + v/100 · k · (1 − s) · gate(s)` — so the auto plan and a
     /// hand move of the slider land on the same picture. 452 lowered the kernel literal to **0.28**
     /// (the old 0.5 read as too strong); this constant is the Swift copy the inverse solve needs and
     /// `AutoColor452Tests` parses the kernel text to keep it honest. **Changing this alone is a bug.**
     public static let vibranceGain: Double = 0.28
+
+    /// 806 (F172): the vibrance chroma gate, mirroring `kVibranceChromaFloor` / `kVibranceChromaGate`
+    /// and `vibrance_chroma_gate` in `s3_color.metal`. The kernel's vibrance term is scaled by this
+    /// smoothstep on HSL saturation, so `s = 0` stays exactly neutral and near-grey noise is not
+    /// amplified. The Swift solver uses the same gate so auto-colour replays the kernel.
+    public static let vibranceChromaFloor: Double = 1e-6
+    public static let vibranceChromaGate: Double = 0.02
+
+    static func vibranceGate(for s: Double) -> Double {
+        guard s > vibranceChromaFloor else { return 0 }
+        if s >= vibranceChromaGate { return 1 }
+        let t = (s - vibranceChromaFloor) / (vibranceChromaGate - vibranceChromaFloor)
+        return t * t * (3 - 2 * t)
+    }
 
     /// **498 — 自动颜色 vibrance 的目标彩度。真库标定，不是拍的整数。**
     ///
@@ -252,12 +266,12 @@ public enum AutoColor {
     }
 
     /// S3's HSL saturation/lightness, including the kernel's headroom normalisation
-    /// (`peak > 1 → / (peak/0.9)`). Saturation is the quantity the saturation formula clamps, so the
-    /// clipping guard must price this one and not an OKLab proxy.
+    /// (`max(peak, 0.9) / 0.9`, continuous through peak 1.0 — 806/F88). Saturation is the quantity the
+    /// saturation formula clamps, so the clipping guard must price this one and not an OKLab proxy.
     static func hslSaturationAndLightness(r: Double, g: Double, b: Double)
         -> (s: Double, l: Double, scale: Double, h: Double) {
         let peak = max(r, max(g, b))
-        let scale = peak > 1 ? peak / 0.9 : 1
+        let scale = max(peak, 0.9) / 0.9
         let rr = max(r, 0) / scale
         let gg = max(g, 0) / scale
         let bb = max(b, 0) / scale
@@ -429,8 +443,6 @@ public enum AutoColor {
                                    saturation: Double) -> [Metrics.Pixel] {
         guard abs(vibrance) > 1e-9 || abs(saturation) > 1e-9 else { return pixels }
         let satFactor = max(1e-6, 1 + saturation / 100)
-        let lift = vibrance / 100 * vibranceGain
-        let denominator = 1 - lift
         var out = pixels
         for i in out.indices {
             let observed = Double(out[i].hslSaturation)
@@ -439,7 +451,21 @@ public enum AutoColor {
                 continue
             }
             let s1 = observed / satFactor
-            let base = abs(denominator) > 1e-6 ? (s1 - lift) / denominator : s1
+            let base: Double
+            if abs(vibrance) < 1e-9 {
+                base = s1
+            } else {
+                // F172: the forward curve is `s + lift·(1−s)·gate(s)`, which is not algebraically
+                // invertible because of the smoothstep gate. Solve it on the host the same way the
+                // kernel evaluates it (monotone for the auto-colour's non-negative vibrance).
+                var lo = 0.0
+                var hi = 1.0
+                for _ in 0..<48 {
+                    let mid = (lo + hi) * 0.5
+                    if liftedSaturation(mid, vibrance: vibrance) < s1 { lo = mid } else { hi = mid }
+                }
+                base = (lo + hi) * 0.5
+            }
             out[i].hslSaturation = Float(min(1, max(0, base)))
         }
         return out
@@ -463,7 +489,8 @@ public enum AutoColor {
 
     private static func liftedSaturation(_ base: Double, vibrance v: Double) -> Double {
         guard base > 1e-6 else { return 0 }
-        return min(1, max(0, base + v / 100 * vibranceGain * (1 - base)))
+        let gate = vibranceGate(for: base)
+        return min(1, max(0, base + v / 100 * vibranceGain * (1 - base) * gate))
     }
 
     private static func hslToRGB(h: Double, s: Double, l: Double) -> SIMD3<Double> {
