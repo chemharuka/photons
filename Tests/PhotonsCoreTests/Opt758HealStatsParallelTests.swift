@@ -89,14 +89,15 @@ final class Opt758HealStatsParallelTests: XCTestCase {
 
     func testStatsParallelMatchesFrozenHashesAndIsDeterministic() throws {
         let graph = try makeGraph()
-        // Captured from the pre-758 single-thread-per-spot implementation.
+        // Captured from the pre-758 single-thread-per-spot implementation; recaptured at 808 after
+        // F58 (heal blur pixel-centre) and F104 (red-eye neutral fill).
         let expected: [String: String] = [
-            "membrane-n1": "4d340c52f2732657636a28bafc471176d90d2c528034464bc4ec1818253f8fb1",
-            "membrane-n3": "2e2ac7697acd74786022c48b5a83599e307e166057d98ced48629f9bdcb1bc3b",
-            "membrane-n8": "3b6faf23d699f47e745c05070bea26414fa4507c9652b0987ab617f70e4f3266",
-            "legacy607c-n1": "25a46177e5f9adc8c47c0f316a04d39c977b9bd6d7c6b1a70240e9747b5d7c74",
-            "legacy607c-n3": "e1775fe7808e3d53596570c380b3a2adb9d085073910f21210bf1350d9f3707e",
-            "legacy607c-n8": "ecf220cb70705fba43906a96dd3c0ede78a655a6cc1b188e23536e70d291ebed",
+            "membrane-n1": "3df0cb78f8869c1cf7a6081a611863c37ac2ef6d564a5aa2acd5e0e5fc600f0a",
+            "membrane-n3": "7bff24c1df99e6133f76b94fe46cd5d034943c35f2f1e5635cfc684461471555",
+            "membrane-n8": "b4d019598b4b507160e0a450d23fc00e87182d6188b438a316d7f47c5f4c8ddc",
+            "legacy607c-n1": "ccade9b2ae56c69303a9107c624c3ee3233217c4615eb2ed42cdf23924f8c0c1",
+            "legacy607c-n3": "0c446aa271d5e033d19eaa513c324012af77599f639e23f3ce041bf03a9553ff",
+            "legacy607c-n8": "1b89b0ab4df023ad71661ab6b012c4fcfcbe39f7cc1f81945776fbb6e11bc988",
             "legacy1792-n1": "c6f0c308b9a537982d81c037d1806770fa1f51cc5da72f139247b354ebb1dec4",
             "legacy1792-n3": "5995eb497f93670031ade97488f6d9cd31058c3b7aee5442de8035c45087126d",
             "legacy1792-n8": "21e2120a6739ceb9a9ab3bf62eca14f3eed912c5282a73d152405edb7c91bb5c",
