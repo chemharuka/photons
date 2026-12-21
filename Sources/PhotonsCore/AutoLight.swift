@@ -101,10 +101,11 @@ public enum AutoLight {
         public var clippedHDR: Double
         /// Fraction of picture samples at or below 0.001 linear.
         public var clippedBlack: Double
-        /// **426d — 撞到屏幕 HDR 上限的像素占比**（`v >= HighlightCeiling.defaultLinear × peakMargin`）。
+        /// **426d — 撞到当前屏幕 HDR 上限的像素占比**（`v >= ceiling × peakMargin`，ceiling 为本次
+        /// 测量渲染所用的当前 `HighlightCeiling`）。
         ///
-        /// 与 `peak` 的关系：S2 会把超限像素钳到恰好 ceiling，所以 `peak` 饱和后恒为 4.92、斜率 0，
-        /// 无法判断「压下去了没有」；这个计数是单调的，用来求解与验收。
+        /// 与 `peak` 的关系：S2 会把超限像素钳到恰好 ceiling，所以 `peak` 饱和后恒等于当前 ceiling、
+        /// 斜率 0，无法判断「压下去了没有」；这个计数是单调的，用来求解与验收。
         ///
         /// 与 `clippedHDR` 的关系：`clippedHDR` 是「> SDR 白」，大面积天空/雪本来就该是白的
         /// （owner 的 L1030940 成品 17.9 %），而这个是「撞到 HDR 上限、正在丢信息」。
@@ -853,12 +854,16 @@ public enum AutoLight {
     /// `measure` receives a **document** and returns that document's rendered grid; the caller wires it
     /// to `RenderGraph.measureAutoLightSample`. About a dozen renders at a 512-long-edge thumbnail
     /// (`report.renderCount` / `report.milliseconds` say what it cost).
+    /// - Parameter ceiling: the linear `HighlightCeiling` the measurement render clamps at (S2).
+    ///   Pass the same value to `measureAutoLightSample`; the default reads `HighlightCeiling.current`
+    ///   once, and every `clippedScreen` in the run is measured against it.
     /// - Parameter lossAtDepth: **tests only.** Replace the measured 高光 texture loss (a function of the
     ///   slider depth in units) instead of rendering for it. `nil` — every production call — measures the
     ///   real thing through `measure`. It exists because the criterion's *decision* has to be testable on
     ///   a machine with no GPU and no RAW, exactly like `RenderOptions.forceCurveArithmetic`.
     public static func plan(for edit: EditModel,
                             gates: Gates = Gates(),
+                            ceiling: Double = HighlightCeiling.current,
                             subjectTargetOverride: Double? = nil,
                             clippingBudgetOverride: Double? = nil,
                             lossAtDepth: ((Double) throws -> Double)? = nil,
@@ -868,7 +873,7 @@ public enum AutoLight {
         let budget = clippingBudgetOverride ?? AutoLight.subjectClippingBudget
 
         func run(_ target: Double?) throws -> Plan {
-            try Self.solve(for: edit, gates: gates, subjectTargetOverride: target,
+            try Self.solve(for: edit, gates: gates, ceiling: ceiling, subjectTargetOverride: target,
                            lossAtDepth: lossAtDepth, measure: measure)
         }
         var best = try run(gates.collapsesSubjectTarget ? 0.001 : subjectTargetOverride)
@@ -881,15 +886,15 @@ public enum AutoLight {
         /// 曝光 / 高光 / 白色 / 黑色的求解规则，差只来自中间调。步骤 3 会把中间调推上去的削顶
         /// 再压回来一部分，所以在**成品**上量，而不是在步骤 2 的探针上量。
         let bare = try run(0.001)
-        let bareClip = try measure(bare.apply(to: edit)).metrics().clippedHDR
-        var bestClip = try measure(best.apply(to: edit)).metrics().clippedHDR
+        let bareClip = try measure(bare.apply(to: edit)).metrics(ceiling: ceiling).clippedHDR
+        var bestClip = try measure(best.apply(to: edit)).metrics(ceiling: ceiling).clippedHDR
         var attempts = 0
         while best.midtones > 0, bestClip - bareClip > budget, attempts < 3 {
             // needEV 折半 = 地板取当前主体与地板的几何平均；主体已经在地板以上时下一步就是 0。
             let subject = max(best.report.subjectP50Before, 1e-6)
             let target = (subject * best.report.subjectTarget).squareRoot()
             best = try run(target)
-            bestClip = try measure(best.apply(to: edit)).metrics().clippedHDR
+            bestClip = try measure(best.apply(to: edit)).metrics(ceiling: ceiling).clippedHDR
             attempts += 1
         }
         // 折半到「地板贴着主体」仍然买不起这一刀 ⇒ 回退到不做主体地板（§1.3 的「仍超则不提」）。
@@ -902,6 +907,7 @@ public enum AutoLight {
     /// `plan` 在它外面套「每帧代价上限」的折半重试；反向门与标定直接调它以外的公开入口。
     static func solve(for edit: EditModel,
                       gates: Gates,
+                      ceiling: Double = HighlightCeiling.current,
                       subjectTargetOverride: Double?,
                       lossAtDepth: ((Double) throws -> Double)?,
                       measure: (EditModel) throws -> Sample) throws -> Plan {
@@ -912,8 +918,10 @@ public enum AutoLight {
             return try measure(document)
         }
         /// 441 — 每一次统计都走同一个口径；⑧a 打开时把主体换回整帧。
+        /// 805 — `ceiling` 与测量渲染同一个（`AutoLight.plan` / `AutoAdjustService` 传入），
+        /// `clippedScreen` 的门槛不再写死默认值。
         func measured(_ sample: Sample) -> Metrics {
-            sample.metrics(subjectCut: !gates.ignoresSubjectCut)
+            sample.metrics(subjectCut: !gates.ignoresSubjectCut, ceiling: ceiling)
         }
 
         // Step 0 — the baseline every step is measured against: 明暗 zeroed, `blackOffset` kept.
@@ -1570,8 +1578,12 @@ extension AutoLight.Sample {
     /// - Parameter subjectCut: **441** — `true` (production) computes `subjectP50` over the lower
     ///   `1 - subjectTopCut` of the picture **by rank**; `false` is the reverse gate ⑧a and makes
     ///   `subjectP50 := p50` (the whole frame), exactly the old behaviour.
+    /// - Parameter ceiling: the render's own `HighlightCeiling` in linear light (the same value
+    ///   `measureLinearSample` hands S2). `clippedScreen` counts pixels at or above
+    ///   `ceiling × AutoLight.peakMargin`; defaults to the current preference.
     public func metrics(cut: Float? = nil, topFraction: Double = 0.10,
-                        subjectCut: Bool = true) -> AutoLight.Metrics {
+                        subjectCut: Bool = true,
+                        ceiling: Double = HighlightCeiling.current) -> AutoLight.Metrics {
         var picture: [Float] = []
         picture.reserveCapacity(luma.count)
         for v in luma where AutoLight.Sample.isPicture(v) { picture.append(v) }
@@ -1619,16 +1631,17 @@ extension AutoLight.Sample {
         }
         let region = cut ?? Float(value(regionRank))
         var high = 0, low = 0, screen = 0
-        // **426d — `clippedScreen`: 撞到当前屏幕 HDR 上限的像素占比。**
+        // **426d — `clippedScreen`: 撞到**当前**屏幕 HDR 上限的像素占比。**
         //
-        // 为什么必须单独计数：S2 的 `min(v, ceiling)` 会把超限像素**压到恰好等于 ceiling**，所以
-        // `peak` 一旦饱和就恒等于 4.92 —— 实测 L1030940 在高光 0/−10/−20/−40 时 `peak` 都是 4.92，
-        // 斜率恒 0，无法用 `peak` 的数值判断「压到上限以下了没有」。而计数是单调的（11.67 % →
-        // 7.81 → 3.99 → 0.43 %），正是用户要的那个量。
+        // 为什么必须单独计数：S2 的 `min(v, ceiling)` 会把超限像素**压到恰好等于当前 ceiling**，
+        // 所以 `peak` 一旦饱和就恒等于当前 ceiling，斜率 0，无法用 `peak` 的数值判断「压到上限
+        // 以下了没有」。而计数是单调的（11.67 % → 7.81 → 3.99 → 0.43 %），正是用户要的那个量。
         //
-        // 阈值取 `ceiling × peakMargin`：留 0.5 % 余量，避免把「刚好等于 ceiling 的合法像素」
-        // 算成削顶（S2 的钳制就落在那儿）。
-        let screenFloor = Float(HighlightCeiling.defaultLinear * AutoLight.peakMargin)
+        // 阈值取「**当前** `ceiling × peakMargin`」（与测量渲染传给 S2 的 `HighlightCeiling.current`
+        // 同源）：留 0.5 % 余量，避免把「刚好等于 ceiling 的合法像素」算成削顶（S2 的钳制就落在那儿）。
+        // 线性 1（0 EV）时 S2 把像素钳到 1.0，低于 1 × 0.995 才算没撞上限；线性 16（+4 EV）时
+        // 4.92 以下的合法 HDR 远低于 16 × 0.995，不得被误计。
+        let screenFloor = Float(ceiling * AutoLight.peakMargin)
         for v in picture {
             if v > 1 { high += 1 }
             if v <= 0.001 { low += 1 }
