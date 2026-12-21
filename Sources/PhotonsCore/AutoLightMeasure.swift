@@ -23,12 +23,15 @@ extension RenderGraph {
 
     /// Render `edit` at the algorithm's measurement scale and hand back the luma grid.
     ///
+    /// - Parameter ceiling: the linear ceiling S2 clamps at; defaults to the current preference so
+    ///   the sample and the plan's `metrics` see the same picture.
     /// Cost, measured on L1030433 at 0.25 rung: ~8–14 ms warm for the render plus the 512-grid
     /// readback, which is why `AutoLight.sampleLongEdge` is 512 and not 1024 — the first difference the
     /// texture criterion takes would read sampling noise rather than contrast if the grid were coarser.
-    public func measureAutoLightSample(_ edit: EditModel, longEdge: Int = AutoLight.sampleLongEdge)
+    public func measureAutoLightSample(_ edit: EditModel, longEdge: Int = AutoLight.sampleLongEdge,
+                                       ceiling: Double = HighlightCeiling.current)
         throws -> AutoLight.Sample {
-        AutoLight.Sample(try measureLinearSample(edit, longEdge: longEdge))
+        AutoLight.Sample(try measureLinearSample(edit, longEdge: longEdge, ceiling: ceiling))
     }
 
     /// **452 — the same render and readback, handed back as the scene-linear RGBA grid.**
@@ -36,7 +39,8 @@ extension RenderGraph {
     /// 自动颜色 needs the **chroma** of the picture, which `AutoLight.Sample` throws away by
     /// weighting each texel to luma. This is the same measurement — same scale, same options, same
     /// `histogramSample` texture — with the RGBA intact; nothing about the measurement changed.
-    public func measureLinearSample(_ edit: EditModel, longEdge: Int = AutoLight.sampleLongEdge)
+    public func measureLinearSample(_ edit: EditModel, longEdge: Int = AutoLight.sampleLongEdge,
+                                    ceiling: Double = HighlightCeiling.current)
         throws -> LinearSample {
         let pixels = edit.geometry.outputPixels(in: sourceSize)
         let long = Double(max(pixels.width, pixels.height))
@@ -46,10 +50,11 @@ extension RenderGraph {
             scale: scale,
             // `headroom: 1` on purpose: this render is never presented, and a panel's headroom would
             // only change what S4 writes *after* the texture we read. The ceiling is the user's
-            // (`HighlightCeiling.current`) because it is part of the picture — S2 clamps at it, and a
-            // measurement that ignored it would see light the render cannot produce.
+            // (`HighlightCeiling.current`, or the explicit value the caller plans with) because it is
+            // part of the picture — S2 clamps at it, and a measurement that ignored it would see
+            // light the render cannot produce.
             display: DisplayOptions(primaries: .sRGB, bitDepth: 16, headroom: 1,
-                                    highlightCeiling: HighlightCeiling.current),
+                                    highlightCeiling: ceiling),
             useCache: false, wantsPixels: false,
             collectHistogram: false, histogramSampleLongEdge: cap)
         let result = try render(edit, options: options)

@@ -203,10 +203,11 @@ final class AutoColor498Tests: XCTestCase {
             let o = p * 4
             let r = Double(rgba[o]), g = Double(rgba[o + 1]), b = Double(rgba[o + 2])
             let peak = max(r, max(g, b))
-            let headroom = peak > 1 ? peak / 0.9 : 1
+            let headroom = max(peak, 0.9) / 0.9
             var (h, s, l) = hsl(SIMD3(max(r, 0), max(g, 0), max(b, 0)) / headroom)
             if abs(vibrance) > 1e-6 {
-                s = min(1, max(0, s + vibrance / 100 * AutoColor.vibranceGain * (1 - s)))
+                let gate = AutoColor.vibranceGate(for: s)
+                s = min(1, max(0, s + vibrance / 100 * AutoColor.vibranceGain * (1 - s) * gate))
             }
             if abs(saturation) > 1e-6 {
                 s = min(1, max(0, s * (1 + saturation / 100)))
