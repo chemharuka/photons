@@ -42,10 +42,14 @@ using namespace metal;
 // detail around the spot and the smooth `P` carries only the destination ring's low frequency; the
 // split and the two photographic fixes are described below.
 //
-// 229 — `redeye` is mode 2 and it is **not a third repair**: it is `heal` with `w` gated by the
-// destination pixel's display-encoded redness (`heal_redness`), plus a hue pull-to-neutral on a
-// source that is itself red. Non-red pixels inside the disk get `w = 0`, which is what keeps the
-// skin around a pupil byte-identical. The same redness definition lives in `RedEye.swift`.
+// 229 / 808 (F104) — `redeye` is mode 2 and it is **not a third repair**: it is `heal` with `w`
+// gated by the destination pixel's display-encoded redness (`heal_redness`). Inside the gate it
+// does **not** add `heal`'s destination-boundary plane: on a uniform-skin rim that plane is skin
+// colour and used to paint the pupil over. Instead the source sample is neutralised from the
+// pixel's own non-red channels (`r = min(r, max(g, b))`, G/B kept), so the pupil keeps its own
+// darkness; the hue pull-to-neutral remains as a last-resort guard. Non-red pixels inside the disk
+// get `w = 0`, which is what keeps the skin around a pupil byte-identical. The same redness
+// definition lives in `RedEye.swift`.
 //
 // `P` is the boundary correction — the 616 **exact harmonic membrane**, our form of the Poisson
 // step used by the healing brushes this pass is modelled on:
@@ -141,7 +145,8 @@ using namespace metal;
 //   · **1792ae6a** (`HealParamsU.d.y = 1`, set when the frequency split is off or by
 //     `RenderOptions.healLegacy1792`): the raw texel-read ring, `n ≤ 1` plane (n = 2 fields zero),
 //     no detail gain, and `band = feather` (no 3 px cap).
-//   · **redeye**: the old `a0…b2` formula with `HealParamsU.d.z` irrelevant and the old band.
+//   · **redeye** (`b.w = 2`, any `HealParamsU.d`): the red gate plus the 808 neutral fill from the
+//     pixel's own G/B; no boundary plane is read, so the old `a0…b2` fields are ignored there.
 //
 // `clone` with `feather = 0` copies the source **verbatim** (`w = 1` ⇒ `out = src`, no `mix`
 // arithmetic at all — `mix` with a weight of exactly 1 is `x + (y − x)` and that is not always `y`
@@ -257,7 +262,9 @@ static inline float3 heal_blur_sample(texture2d<float, access::sample> samp, flo
     for (int dy = -kDetailRadius; dy <= kDetailRadius; ++dy) {
         for (int dx = -kDetailRadius; dx <= kDetailRadius; ++dx) {
             float w = exp(-float(dx * dx + dy * dy) / (2.0 * kDetailSigma * kDetailSigma));
-            float2 p = q + float2(dx, dy) + 0.5;
+            // 808 (F58) — `q` is already a pixel-centre coordinate; the neighbourhood centre is
+            // `q + (dx, dy)` itself. The old `+ 0.5` shifted the blur by half a texel diagonally.
+            float2 p = q + float2(dx, dy);
             sum += samp.sample(kHealSampler, p / size).rgb * w;
             wsum += w;
         }
@@ -343,11 +350,11 @@ kernel void s1_9_heal_stats(texture2d<float, access::read> src [[texture(0)]],
 
     bool legacy = p.d.y > 0.5;
     // A clone copies the source verbatim; the frequency split (blurred ring + detail gain) is only
-    // read by the heal/redeye apply, so a clone spot does not pay for it.
+    // read by the heal apply, so a clone spot does not pay for it.
     bool frequency = p.d.x > 0.5 && !legacy && s.b.w < 0.5;
     bool legacy607c = p.d.z > 0.5;
     // 616 — the default heal path: frequency on, not the 1792 plane, not the 607c legacy, heal mode
-    // only (clone / redeye keep their old arithmetic).
+    // only (clone keeps its copy; redeye neutralises its own red channel in apply).
     bool membrane = frequency && !legacy607c;
 
     // 758 — one threadgroup per spot: the 256 ring samples are computed in parallel (each `lid`
@@ -617,7 +624,13 @@ inline void s1_9_heal_apply_body(SrcTex src,
         float2 q = float2(gid) + 0.5 + spot.b.xy;
         float3 s4 = samp.sample(kHealSampler, q / size).rgb;
 
-        if (spot.b.w < 0.5 || redeye) {
+        if (redeye) {
+            // 808 (F104) — red-eye neutralises the pixel's own red excess instead of adding heal's
+            // destination-boundary DC plane (which pulled a uniform-skin ring over the pupil and
+            // filled it with skin). Keep G/B and the original darkness; cap R at the larger of them
+            // so the result is neutral (`redness <= 0`) and never lifted toward the boundary tone.
+            s4 = float3(min(v.r, max(v.g, v.b)), v.g, v.b);
+        } else if (spot.b.w < 0.5) {
             bool frequency = (p.d.x > 0.5) && p.d.y < 0.5 && spot.b.w < 0.5;
             HealStatU st = stats[s];
             if (frequency) {
@@ -656,8 +669,8 @@ inline void s1_9_heal_apply_body(SrcTex src,
                 }
                 s4 += P;
             } else {
-                // Legacy 607 / 607c / 1792 / redeye — the n ≤ 2 boundary harmonic from `HealStatU`,
-                // unchanged byte for byte. (u, v) is the offset inside the disk in radii.
+                // Legacy 607 / 607c / 1792 — the n ≤ 2 boundary harmonic from `HealStatU`, unchanged
+                // byte for byte. (u, v) is the offset inside the disk in radii.
                 float2 uv = rel / r;
                 float2 uv2 = float2(uv.x * uv.x - uv.y * uv.y, 2.0 * uv.x * uv.y);
                 s4.r += st.c0.x + st.c0.y * uv.x + st.c0.z * uv.y
