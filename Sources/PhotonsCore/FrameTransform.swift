@@ -205,9 +205,11 @@ public struct FrameTransform: Sendable, Equatable {
             let toCanvas = Matrix3(rows: [[Double(cg.canvas(canvasRole).width), 0, 0],
                                           [0, Double(cg.canvas(canvasRole).height), 0],
                                           [0, 0, 1]])
-            let flip = Self.cropFlipMatrix(crop: cg.crop, decoded: decoded,
-                                           flipH: flipHorizontal, flipV: flipVertical)
-            photoToCanvas = toCanvas * Self.matrix(pc.forward) * flip * fromPhoto * toDecoded
+            let flip = Self.cropFlipMatrix(flipH: flipHorizontal, flipV: flipVertical)
+            // 804 — the kernel's perspective walk flips the **canvas-normalized** uv (`p.c` is
+            // `0,0,1,1` there) before its composed `sampling`; the forward inverse therefore applies
+            // `pc.forward` first and mirrors its output about `0.5` — never in source pixels.
+            photoToCanvas = toCanvas * flip * Self.matrix(pc.forward) * fromPhoto * toDecoded
         } else if let perspective = self.perspective {
             // 246's composed map is already the one definition of photo-normalized → canvas-normalized.
             let pc = CropMath.perspectiveCanvas(crop: crop, in: decoded,
@@ -219,9 +221,9 @@ public struct FrameTransform: Sendable, Equatable {
             let toCanvas = Matrix3(rows: [[Double(cg.canvas(canvasRole).width), 0, 0],
                                           [0, Double(cg.canvas(canvasRole).height), 0],
                                           [0, 0, 1]])
-            let flip = Self.cropFlipMatrix(crop: crop, decoded: decoded,
-                                           flipH: flipHorizontal, flipV: flipVertical)
-            photoToCanvas = toCanvas * Self.matrix(pc.forward) * flip * fromPhoto * toDecoded
+            let flip = Self.cropFlipMatrix(flipH: flipHorizontal, flipV: flipVertical)
+            // 804 — same order as the `.canvas` branch: `pc.forward` → canvas-normalized mirror.
+            photoToCanvas = toCanvas * flip * Self.matrix(pc.forward) * fromPhoto * toDecoded
         } else {
             // 281 — the kernel's own walk (`s0_geometry.metal`), in **photograph** pixels:
             //
@@ -243,9 +245,10 @@ public struct FrameTransform: Sendable, Equatable {
             // 216/720 combinations (every `flip × angle ≠ 0`), worst 979.00 px. At θ = 0 the two
             // orders coincide, which is why a flip-only document could not see it.
             //
-            // The perspective branch above is deliberately **not** touched here: it still flips in
-            // canvas-normalised space, and 274 records that difference (36.97 px at 45° / off-centre
-            // / flip H) for the "kernel 透视路径统一到 S1/S3" task.
+            // 804 — the perspective / `.canvas` branch above flips in the same canvas-normalized
+            // space the kernel does (after `pc.forward`). This non-perspective branch flips the
+            // photograph in photo-normalized space, which is what `s0_geometry` does when there is
+            // no composed keystone matrix.
             let centre = Point(Double(source.width) / 2, Double(source.height) / 2)
             let inset = Point(cg.canvasInset(canvasRole).x, cg.canvasInset(canvasRole).y)
             let toFrame = Matrix3(rows: [[1, 0, inset.x - cropOrigin.x],
@@ -563,20 +566,10 @@ public struct FrameTransform: Sendable, Equatable {
                               [0, 0, 1]])
     }
 
-    private static func cropFlipMatrix(crop: CropRect, decoded: ImageSize,
-                                       flipH: Bool, flipV: Bool) -> Matrix3 {
-        // Flips act on the crop-normalized position, which the kernel flips before the keystone.
-        let frame = CropMath.frameSize(crop, in: decoded, allowsOutsideSource: true)
-        let flip = frameFlipMatrix(width: Double(frame.width), height: Double(frame.height),
-                                   flipH: flipH, flipV: flipV)
-        let toPhoto = Matrix3(rows: [[crop.width, 0, crop.left],
-                                     [0, crop.height, crop.top],
-                                     [0, 0, 1]])
-        let toCrop = Matrix3(rows: [[1 / max(crop.width, 1e-12), 0,
-                                     -crop.left / max(crop.width, 1e-12)],
-                                    [0, 1 / max(crop.height, 1e-12),
-                                     -crop.top / max(crop.height, 1e-12)],
-                                    [0, 0, 1]])
-        return toPhoto * flip * toCrop
+    /// 804 / F65 — a **normalized** mirror about `0.5`, matching `s0_geometry.metal`'s `1 − x`.
+    /// The perspective / `.canvas` walk applies it to `pc.forward`'s canvas-normalized output; the
+    /// old spelling passed frame pixel dimensions here and mirrored `0.5` to `frame.width − 0.5`.
+    private static func cropFlipMatrix(flipH: Bool, flipV: Bool) -> Matrix3 {
+        frameFlipMatrix(width: 1, height: 1, flipH: flipH, flipV: flipV)
     }
 }

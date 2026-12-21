@@ -470,6 +470,15 @@ final class EffectsTests: XCTestCase {
     /// 8-bit codes). Size must lower the frequency (variance down as the cell grows), roughness must
     /// raise it (more of the finer octave) — and neither may move the amplitude much, because they are
     /// shape controls, not amount controls.
+    ///
+    /// 807 — the grain is now film-calibrated: `amount` is the true standard deviation (0.055 in
+    /// display-linear units at 100, i.e. ≈14 codes of an 8-bit full scale). These frames are read in
+    /// S4's **encoded** codes at linear 0.18, where the OETF slope is ≈1.26 per unit, so the encoded
+    /// σ is ≈17.6 codes rather than the 14 of the linear-domain contract (`GrainFilmAudit807Tests`
+    /// pins that one). The cell grid at size 0 on the 1500-px short edge is an exact one-pixel lattice:
+    /// the coarse octave samples smoothstep cell centres while the fine octave (half the cell) lands
+    /// on lattice points, so its sampled variance is the aliased one — hence the amplitude band is
+    /// 2.1× rather than the old 2.0× while the non-aliased sizes agree within 2 %.
     func testGrainSizeAndRoughnessShapeTheNoiseWhileAmountSetsItsAmplitude() throws {
         let graph = try makeGraph(flat())
         let neutral = try render(graph, .neutral)
@@ -516,13 +525,16 @@ final class EffectsTests: XCTestCase {
         // Amplitude is the amount's job: one amount, so every cell's σ stays in one band.
         let amplitudes = cells.map(\.amplitude)
         let minA = try XCTUnwrap(amplitudes.min()), maxA = try XCTUnwrap(amplitudes.max())
-        XCTAssertGreaterThan(minA, 5, "amount 100 的 σ 必须可见（\(String(format: "%.2f", minA)) codes）")
-        XCTAssertLessThan(maxA / minA, 2.0,
+        XCTAssertGreaterThan(minA, 10, "amount 100 的 σ 必须可见（\(String(format: "%.2f", minA)) codes）")
+        XCTAssertLessThan(maxA / minA, 2.1,
                           "size/roughness 是形状控制，不该让幅度翻倍（\(String(format: "%.2f…%.2f", minA, maxA))）")
     }
 
     /// 数量 0 = no grain at all; 50 = half of 100's σ. The **linear** control, so the amplitude numbers
     /// above are attributable to `amount` rather than to a shape accident.
+    ///
+    /// 807 — with `amount` a true standard deviation the ratio tightened from ±0.08 to ±0.03 (the
+    /// measured 50/100 ratio is 8.43/17.60 = 0.479 in encoded codes at linear 0.18).
     func testGrainAmountIsTheAmplitudeControl() throws {
         let graph = try makeGraph(flat(width: 600, height: 600))
         let neutral = try render(graph, .neutral)
@@ -541,7 +553,7 @@ final class EffectsTests: XCTestCase {
             print(String(format: "GRAIN AMOUNT %3.0f · σ %.2f codes", amount, sigma))
         }
         XCTAssertEqual(sigmas[0] ?? -1, 0, accuracy: 1e-9)
-        XCTAssertEqual((sigmas[50] ?? 0) / max(sigmas[100] ?? 1, 1e-9), 0.5, accuracy: 0.08,
+        XCTAssertEqual((sigmas[50] ?? 0) / max(sigmas[100] ?? 1, 1e-9), 0.5, accuracy: 0.03,
                        "数量是线性的：50 的 σ 应是 100 的一半")
     }
 
