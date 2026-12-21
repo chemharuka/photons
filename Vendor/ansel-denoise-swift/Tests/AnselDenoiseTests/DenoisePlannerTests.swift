@@ -73,16 +73,30 @@ final class DenoisePlannerTests: XCTestCase {
         }
     }
 
-    /// Output regions must tile the image exactly — no gap, no double coverage.
+    /// Output regions must cover the image with no gaps; at internal cuts they overlap by the
+    /// feather band (that double coverage is what lets the weights blend).
     func testPiecesPartitionTheImage() {
         for (w, h, budget) in [(12240, 8160, 4_000_000_000),
                                 (6000, 4000, 4_000_000_000),
                                 (9536, 6344, 8_000_000_000)] {
             let plan = DenoisePlanner.plan(width: w, height: h, budgetBytes: budget)
             let covered = plan.pieces.map(\.outputPixels).reduce(0, +)
-            XCTAssertEqual(covered, w * h, "\(w)×\(h): pieces cover \(covered), expected \(w * h)")
+            XCTAssertGreaterThan(covered, w * h,
+                                 "\(w)×\(h): seam overlap must double-cover the feather bands")
 
-            // And no pixel is claimed twice: the column spans must be disjoint.
+            func assertAxis(_ ranges: [(start: Int, length: Int)], total: Int, _ what: String) {
+                var end = 0
+                for r in ranges.sorted(by: { $0.start < $1.start }) {
+                    XCTAssertGreaterThanOrEqual(r.start, 0, "\(what): negative start")
+                    XCTAssertLessThanOrEqual(r.start, end, "\(what): gap at \(r.start)")
+                    end = max(end, r.start + r.length)
+                }
+                XCTAssertEqual(end, total, "\(what): coverage ends at \(end), expected \(total)")
+            }
+            assertAxis(plan.pieces.map { ($0.x, $0.width) }, total: w, "\(w)×\(h) x")
+            assertAxis(plan.pieces.map { ($0.y, $0.height) }, total: h, "\(w)×\(h) y")
+
+            // And the column spans stay distinct.
             let columns = Set(plan.pieces.map { "\($0.x)-\($0.width)" })
             XCTAssertEqual(columns.count, plan.columns, "column spans must be distinct")
         }
@@ -107,26 +121,31 @@ final class DenoisePlannerTests: XCTestCase {
 
     // MARK: - cut geometry
 
-    /// Margins appear on internal sides only, and never past the image edge.
+    /// Internal cuts extend the output rectangles by `overlap / 2` each side; the source
+    /// rectangles are still larger by the full inference halo, and never leave the image.
     func testCutGeometryForTwoColumns() {
+        let overlap = 128
+        let taper = overlap / 2
         let pieces = DenoisePlanner.split(width: 1000, height: 600,
-                                          columns: 2, rows: 1, overlap: 128)
+                                          columns: 2, rows: 1, overlap: overlap)
         XCTAssertEqual(pieces.count, 2)
 
-        // Left piece: flush left, 128 px of context on its right.
+        // Left piece: flush left, output extends `taper` past the cut, source adds `overlap`.
         XCTAssertEqual(pieces[0].x, 0)
-        XCTAssertEqual(pieces[0].width, 500)
+        XCTAssertEqual(pieces[0].width, 500 + taper)
         XCTAssertEqual(pieces[0].sourceX, 0)
-        XCTAssertEqual(pieces[0].sourceWidth, 500 + 128)
+        XCTAssertEqual(pieces[0].sourceWidth, 500 + taper + overlap)
 
-        // Right piece: 128 px on its left, flush with the image edge.
-        XCTAssertEqual(pieces[1].x, 500)
-        XCTAssertEqual(pieces[1].width, 500)
-        XCTAssertEqual(pieces[1].sourceX, 500 - 128)
+        // Right piece: output starts `taper` before the cut, source adds `overlap` halo.
+        XCTAssertEqual(pieces[1].x, 500 - taper)
+        XCTAssertEqual(pieces[1].width, 500 + taper)
+        XCTAssertEqual(pieces[1].sourceX, 500 - taper - overlap)
         XCTAssertEqual(pieces[1].sourceX + pieces[1].sourceWidth, 1000)
 
-        // The overlap band is shared, so their source regions are 128 px wider than their output.
-        XCTAssertEqual(pieces[0].sourceWidth + pieces[1].sourceWidth, 1000 + 2 * 128)
+        // The shared output band is exactly `overlap` wide.
+        XCTAssertEqual(pieces[0].x + pieces[0].width - pieces[1].x, overlap)
+        XCTAssertEqual(pieces[0].sourceWidth + pieces[1].sourceWidth,
+                       1000 + 3 * overlap)
     }
 
     /// A remainder is distributed, not dumped on the last piece (a 7 px strip would be padded to
@@ -147,15 +166,16 @@ final class DenoisePlannerTests: XCTestCase {
     func testFeatherWeightsSumToOneAcrossTheBand() {
         let tile = 512
         let taper = 128
-        // Piece A's falling half over the last `taper` columns, piece B's rising half over the
-        // first `taper` columns of the shared band.
-        for i in 0..<taper {
-            let a = DenoiseImageRunner.weight(at: tile - 1 - i, length: tile,
+        // Same global pixel: the left piece's falling last `taper` columns (ending at the
+        // band's right edge) and the right piece's rising first `taper` columns (starting at
+        // the band's left edge) cover the same band because their output rectangles overlap.
+        for k in 0..<taper {
+            let a = DenoiseImageRunner.weight(at: tile - taper + k, length: tile,
                                               nearLowCut: false, nearHighCut: true, taper: taper)
-            let b = DenoiseImageRunner.weight(at: i, length: tile,
+            let b = DenoiseImageRunner.weight(at: k, length: tile,
                                               nearLowCut: true, nearHighCut: false, taper: taper)
             XCTAssertEqual(a + b, 1.0, accuracy: 1e-6,
-                           "weights sum to \(a + b) at band offset \(i), expected 1")
+                           "weights sum to \(a + b) at band offset \(k), expected 1")
         }
     }
 

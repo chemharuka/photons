@@ -60,6 +60,23 @@ extension AnselDenoiseForward {
 }
 
 extension AnselDenoiseForward {
+    /// Rotate a 4-char row-major 2×2 CFA pattern by `(dx, dy)` pixels so a tile whose
+    /// top-left sits at source coordinate `(dx, dy)` sees the same colour grid as the
+    /// full mosaic. Only parity matters.
+    public static func rotatedCFA(pattern: String, dx: Int, dy: Int) -> String {
+        let p = Array(pattern.lowercased())
+        precondition(p.count == 4, "CFA pattern must be 4 characters, got '\(pattern)'")
+        let ox = ((dx % 2) + 2) % 2
+        let oy = ((dy % 2) + 2) % 2
+        var out = [Character](repeating: " ", count: 4)
+        for y in 0..<2 {
+            for x in 0..<2 {
+                out[y * 2 + x] = p[((y + oy) % 2) * 2 + ((x + ox) % 2)]
+            }
+        }
+        return String(out)
+    }
+
     /// 2×2 CFA pattern string → per-photosite colour index (0=R, 1=G, 2=B).
     public static func colorIndexMap(pattern: String, width: Int, height: Int) -> [Int] {
         let p = Array(pattern.lowercased())
