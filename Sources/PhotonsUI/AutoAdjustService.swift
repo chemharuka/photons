@@ -430,9 +430,12 @@ public final class AutoAdjustService {
         lastAutoLightBlackOffsetInputForTesting = source.light.blackOffset
         let gates = Self.autoLightGates
         let plan: AutoLight.Plan
+        // 805 — one reading of the ceiling for both the render (S2 clamp) and the plan's metrics,
+        // so `clippedScreen`'s threshold is the ceiling the measured pixels actually hit.
+        let ceiling = HighlightCeiling.current
         do {
-            plan = try AutoLight.plan(for: source, gates: gates) { document in
-                try graph.measureAutoLightSample(document)
+            plan = try AutoLight.plan(for: source, gates: gates, ceiling: ceiling) { document in
+                try graph.measureAutoLightSample(document, ceiling: ceiling)
             }
         } catch {
             let msg = "AUTO LIGHT · measurement failed: \(error)"
