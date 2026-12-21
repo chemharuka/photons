@@ -312,22 +312,27 @@ public enum DenoiseImageRunner {
                 if padW > 0 || padH > 0 {
                     var padded = [Float](repeating: 0, count: rw * rh)
                     for y in 0..<rh {
-                        let sy = min(y, piece.sourceHeight - 1)      // replicate the last row
+                        let sy = Self.replicatedIndex(y, count: piece.sourceHeight)
                         for x in 0..<rw {
-                            let sx = min(x, piece.sourceWidth - 1)   // replicate the last column
+                            let sx = Self.replicatedIndex(x, count: piece.sourceWidth)
                             padded[y * rw + x] = buf[sy * piece.sourceWidth + sx]
                         }
                     }
                     input = padded
                 }
 
+                // A piece starting at an odd source column/row sees the CFA shifted one
+                // site; rotate the pattern so the local colour map / one-hot / sigma all
+                // stay in the full mosaic's phase.
+                let pieceCFA = Self.pieceCFA(for: piece, pattern: request.cfa)
+
                 var resized: [Float]
                 if let gpu {
                     resized = try gpu.denoise(mosaic: input, width: rw, height: rh,
-                                              cfa: request.cfa, a: a, b: b)
+                                              cfa: pieceCFA, a: a, b: b)
                 } else {
                     let color = AnselDenoiseForward.colorIndexMap(
-                        pattern: request.cfa, width: rw, height: rh)
+                        pattern: pieceCFA, width: rw, height: rh)
                     let planes = AnselDenoiseForward.makeInputPlanes(
                         mosaic: input, colorIndex: color, width: rw, height: rh,
                         a: a, b: b)
@@ -458,6 +463,22 @@ public enum DenoiseImageRunner {
         }
     }
 
+    /// CFA pattern to hand a piece's network input: rotated by the piece's source-origin
+    /// parity so the tile's local colour map matches the full mosaic's phase.
+    static func pieceCFA(for piece: DenoisePiece, pattern: String) -> String {
+        AnselDenoiseForward.rotatedCFA(pattern: pattern,
+                                       dx: piece.sourceX, dy: piece.sourceY)
+    }
+
+    /// Source coordinate replicated into padding at index `i` of a `count`-wide axis.
+    /// Repeats the last two rows/columns in 2-px cycles so the 2×2 CFA parity is kept.
+    static func replicatedIndex(_ i: Int, count: Int) -> Int {
+        precondition(count > 0)
+        if count <= 1 { return 0 }
+        if i < count { return max(0, i) }
+        return count - 2 + (i - count) % 2
+    }
+
     /// Drop the padding added on the right and bottom before the forward pass.
     static func crop(_ src: [Float], fromWidth: Int, toWidth: Int, height: Int) -> [Float] {
         var out = [Float](repeating: 0, count: toWidth * height)
@@ -471,10 +492,12 @@ public enum DenoiseImageRunner {
 
     /// Accumulate one piece, tapering only along sides that were cut (never the image border).
     ///
-    /// The taper length equals the overlap the piece was given, so neighbouring weights sum to 1
-    /// across the whole band. Two plausible alternatives that fail: a linear ramp (sums to <1,
-    /// leaving dark bands) and multiplying a sin² taper into all four edges (corners get squared →
-    /// weight 0, and 0/0 where four pieces meet).
+    /// The piece's output rectangle already extends across the whole shared band, so its final
+    /// `taper` columns/rows fall from 1 to 0 while the neighbour's first `taper` rise 0 to 1 over
+    /// exactly the same global pixels; their weights sum to 1 across the band. Two plausible
+    /// alternatives that fail: a linear ramp (sums to <1, leaving dark bands) and multiplying a
+    /// sin² taper into all four edges (corners get squared → weight 0, and 0/0 where four pieces
+    /// meet).
     ///
     /// Feathering hides the *discontinuity* at a cut; it does not remove the underlying
     /// difference, because a pixel at a piece's edge genuinely saw less context. That is why the
@@ -506,8 +529,8 @@ public enum DenoiseImageRunner {
         }
     }
 
-    /// sin² rise on a cut side, cos² fall on the other, exactly 1 in the interior. Mirrored so
-    /// neighbour A's falling half and neighbour B's rising half are complementary.
+    /// sin² rise on a low cut side, cos² fall towards a high cut edge, exactly 1 in the interior.
+    /// The overlapping output rectangles align both halves on the same band so they are complementary.
     @inline(__always)
     static func weight(at i: Int, length: Int,
                        nearLowCut: Bool, nearHighCut: Bool, taper: Int) -> Float {
@@ -518,7 +541,7 @@ public enum DenoiseImageRunner {
             return s * s
         }
         if nearHighCut && i >= length - taper {
-            let t = (Float(length - 1 - i) + 0.5) / Float(taper) * .pi / 2
+            let t = (Float(i - (length - taper)) + 0.5) / Float(taper) * .pi / 2
             let c = cos(t)
             return c * c
         }

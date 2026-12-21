@@ -25,9 +25,11 @@ import Foundation
 
 /// A rectangle of the input to hand to the network in one go.
 public struct DenoisePiece: Sendable, Equatable {
-    /// Region this piece owns in the output.
+    /// Region this piece writes in the output. Neighbours overlap by the cut's blend band:
+    /// each extends `cutOverlap / 2` past the cut on its internal sides.
     public let x: Int, y: Int, width: Int, height: Int
-    /// Region fed to the network: `width`/`height` grown by the overlap on internal sides.
+    /// Region fed to the network: the output region grown by the `cutOverlap` inference
+    /// halo on internal sides, so the seam band still has real surround context.
     public let sourceX: Int, sourceY: Int, sourceWidth: Int, sourceHeight: Int
 
     public var sourcePixels: Int { sourceWidth * sourceHeight }
@@ -151,27 +153,41 @@ public enum DenoisePlanner {
         return woven
     }
 
-    /// Cut `width × height` into `columns × rows` rectangles, growing each by `overlap` on every
-    /// internal side. Cuts are evenly spaced; remainders go to the earlier rectangles so the last
-    /// one is never a sliver.
+    /// Cut `width × height` into `columns × rows` rectangles.
+    ///
+    /// Each piece's *output* rectangle owns its span plus `overlap / 2` beyond every internal
+    /// cut, so neighbouring outputs share a 2 × (`overlap / 2`) = `overlap` pixel feather band.
+    /// Its *source* rectangle is that output grown by `overlap` on internal sides: the full
+    /// inference halo sits outside the output region the piece blends into. Both sides of a cut
+    /// therefore have real surround context while their weights sum to 1 across the shared band.
+    /// Cuts are evenly spaced; remainders go to the earlier rectangles so the last one is never
+    /// a sliver.
     public static func split(width: Int, height: Int,
                              columns: Int, rows: Int, overlap: Int) -> [DenoisePiece] {
         let xs = spans(total: width, count: columns)
         let ys = spans(total: height, count: rows)
+        let taper = overlap / 2
         var out: [DenoisePiece] = []
         out.reserveCapacity(columns * rows)
         for (ry, spanY) in ys.enumerated() {
             for (cx, spanX) in xs.enumerated() {
-                let left = cx > 0 ? overlap : 0
-                let right = cx < columns - 1 ? overlap : 0
-                let top = ry > 0 ? overlap : 0
-                let bottom = ry < rows - 1 ? overlap : 0
-                let sx = max(0, spanX.lowerBound - left)
-                let sy = max(0, spanY.lowerBound - top)
-                let ex = min(width, spanX.upperBound + right)
-                let ey = min(height, spanY.upperBound + bottom)
-                out.append(DenoisePiece(x: spanX.lowerBound, y: spanY.lowerBound,
-                                        width: spanX.count, height: spanY.count,
+                let leftCut = cx > 0
+                let rightCut = cx < columns - 1
+                let topCut = ry > 0
+                let bottomCut = ry < rows - 1
+
+                let ox = max(0, spanX.lowerBound - (leftCut ? taper : 0))
+                let oy = max(0, spanY.lowerBound - (topCut ? taper : 0))
+                let oe = min(width, spanX.upperBound + (rightCut ? taper : 0))
+                let of = min(height, spanY.upperBound + (bottomCut ? taper : 0))
+
+                let sx = max(0, ox - (leftCut ? overlap : 0))
+                let sy = max(0, oy - (topCut ? overlap : 0))
+                let ex = min(width, oe + (rightCut ? overlap : 0))
+                let ey = min(height, of + (bottomCut ? overlap : 0))
+
+                out.append(DenoisePiece(x: ox, y: oy,
+                                        width: max(0, oe - ox), height: max(0, of - oy),
                                         sourceX: sx, sourceY: sy,
                                         sourceWidth: ex - sx, sourceHeight: ey - sy))
             }
