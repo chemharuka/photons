@@ -93,6 +93,12 @@ struct MaskAtlasParams {
     // sample **divided by g**, so a mask selects the same scene tones at every exposure; the geometry
     // and the neighbourhood operators never touch this number. `g == 1` is an exact division by 1.
     float4 g;
+    // 803 F51 — the keystone's composed sampling homography, row-major (`h0.w` is the enable flag),
+    // copied from the same `CropGeometry.exportPerspectiveCanvas.sampling` S0 receives. Applied
+    // after crop/flip and before the quarter-turn un-turn, exactly where S0 applies `p.h`.
+    float4 h0;
+    float4 h1;
+    float4 h2;
 };
 
 struct MaskDesc {
@@ -151,7 +157,7 @@ constant float kChromaInverseSpan = 1.0 / 0.4;
 /// (`frame_turn_pixels`, the one shared definition), the other has no `× frameSize` / `÷ frameSize`
 /// in it at all, so a document at `straighten == 0` maps `uv − ½` straight back and its atlas is
 /// bit-identical to the one every recorded digest was taken from.
-template <bool HAS_ROTATION>
+template <bool HAS_ROTATION, bool HAS_FLIP>
 static inline float2 source_uv(float2 pixel, constant MaskAtlasParams &p) {
     float2 local = pixel + 0.5 - p.a.zw;
     float2 content = p.b.xy;
@@ -180,6 +186,25 @@ static inline float2 source_uv(float2 pixel, constant MaskAtlasParams &p) {
         float2 pivot = oriented * 0.5;
         float2 rotated = frame_turn_pixels(px - pivot, cs, sn) + pivot;
         r = (rotated / max(oriented, float2(1.0)) - p.c.xy) / max(p.c.zw, float2(1e-12));
+    } else if (HAS_FLIP) {
+        // 803 F50 — the flip mirrors the **photograph**, not the crop window: map into the photo
+        // first, then flip, matching S0's `HAS_FLIP` path and the rotating branch above. This is a
+        // compile-time instantiation so the no-flip kernel keeps its pre-803 arithmetic verbatim.
+        float2 o = uv - 0.5;
+        float2 rf = float2(o.x * cs - o.y * sn, o.x * sn + o.y * cs) + 0.5;
+        float2 flipped = p.c.xy + rf * p.c.zw;
+        if (p.d.z > 0.5) { flipped.x = 1.0 - flipped.x; }
+        if (p.d.w > 0.5) { flipped.y = 1.0 - flipped.y; }
+        // 803 F51 — the keystone homography, after crop/flip and before the quarter-turn un-turn.
+        if (p.h0.w > 0.5) {
+            float w = p.h2.x * flipped.x + p.h2.y * flipped.y + p.h2.z;
+            if (abs(w) < 1e-9) { return float2(-1.0, -1.0); }
+            flipped = float2((p.h0.x * flipped.x + p.h0.y * flipped.y + p.h0.z) / w,
+                             (p.h1.x * flipped.x + p.h1.y * flipped.y + p.h1.z) / w);
+        }
+        int turns = p.e.y;
+        if (turns != 0) { flipped = frame_unturn_uv(flipped, turns); }
+        return flipped;
     } else {
         // No rotation is compiled into this instantiation. At θ = 0 `R(θ)·o` is `o` exactly, so this
         // is `o + ½` — the shape the recorded atlases contain, kept spelled as a turn so that the two
@@ -189,13 +214,21 @@ static inline float2 source_uv(float2 pixel, constant MaskAtlasParams &p) {
         float2 o = uv - 0.5;
         r = float2(o.x * cs - o.y * sn, o.x * sn + o.y * cs) + 0.5;
     }
+    float2 cropped = p.c.xy + r * p.c.zw;
+    // 803 F51 — the keystone homography, in the same place as S0: after crop/flip and before the
+    // quarter-turn un-turn. `p.h0.w == 0` skips the block, so non-keystoned atlases stay bit-exact.
+    if (p.h0.w > 0.5) {
+        float w = p.h2.x * cropped.x + p.h2.y * cropped.y + p.h2.z;
+        if (abs(w) < 1e-9) { return float2(-1.0, -1.0); }
+        cropped = float2((p.h0.x * cropped.x + p.h0.y * cropped.y + p.h0.z) / w,
+                         (p.h1.x * cropped.x + p.h1.y * cropped.y + p.h1.z) / w);
+    }
     // 2026-10-28 (P0-10): the document's 90° turn, in the same place and the same shape as S0's
     // (`s0_geometry.metal`): the crop rect `p.c` is measured in the **turned** frame, so the
     // position inside it is turned back before it names a source position. Runtime branch, not a
     // third instantiation: the coordinate permutation adds no arithmetic of its own, so `turns == 0`
     // is bit-identical to the atlas every recorded digest was taken from. `p.e.y` is the document's
     // `quarterTurns` — the same number, written by the same `RenderGraph.plan`.
-    float2 cropped = p.c.xy + r * p.c.zw;
     int turns = p.e.y;
     if (turns != 0) { cropped = frame_unturn_uv(cropped, turns); }
     return cropped;
@@ -403,7 +436,7 @@ static inline float semantic_alpha(float2 uv, MaskShapeDesc d,
     return smoothstep(lo, hi, raw);
 }
 
-template <bool HAS_ROTATION>
+template <bool HAS_ROTATION, bool HAS_FLIP>
 static inline void atlas_body(texture2d<float, access::read> src,
                               texture2d_array<float, access::write> atlas,
                               texture2d_array<float, access::sample> mattes,
@@ -433,7 +466,7 @@ static inline void atlas_body(texture2d<float, access::read> src,
     bool outside = true;
     float2 ppx = float2(0.0);
     if (anyInside) {
-        uv = source_uv<HAS_ROTATION>(float2(gid), p);
+        uv = source_uv<HAS_ROTATION, HAS_FLIP>(float2(gid), p);
         outside = uv.x < 0.0;
         ppx = outside ? float2(0.0) : uv * srcSize;
     }
@@ -502,7 +535,7 @@ kernel void s1_5_mask_atlas(texture2d<float, access::read> src [[texture(0)]],
                             constant float4 *points [[buffer(4)]],
                             constant float4 *colours [[buffer(5)]],
                             uint2 gid [[thread_position_in_grid]]) {
-    atlas_body<false>(src, atlas, mattes, p, masks, shapes, strokes, points, colours, gid);
+    atlas_body<false, false>(src, atlas, mattes, p, masks, shapes, strokes, points, colours, gid);
 }
 
 // The same body with the pixel-space turn compiled in. `RenderGraph` picks this one only when the
@@ -518,5 +551,33 @@ kernel void s1_5_mask_atlas_rot(texture2d<float, access::read> src [[texture(0)]
                                 constant float4 *points [[buffer(4)]],
                                 constant float4 *colours [[buffer(5)]],
                                 uint2 gid [[thread_position_in_grid]]) {
-    atlas_body<true>(src, atlas, mattes, p, masks, shapes, strokes, points, colours, gid);
+    atlas_body<true, false>(src, atlas, mattes, p, masks, shapes, strokes, points, colours, gid);
+}
+
+// 803 F50 — the flipped instantiation: mirror in photo space after the crop map, matching S0's
+// `_flip` entry points. The no-flip kernels above keep their pre-803 arithmetic verbatim.
+kernel void s1_5_mask_atlas_flip(texture2d<float, access::read> src [[texture(0)]],
+                                 texture2d_array<float, access::write> atlas [[texture(1)]],
+                                 texture2d_array<float, access::sample> mattes [[texture(2)]],
+                                 constant MaskAtlasParams &p [[buffer(0)]],
+                                 constant MaskDesc *masks [[buffer(1)]],
+                                 constant MaskShapeDesc *shapes [[buffer(2)]],
+                                 constant MaskStrokeDesc *strokes [[buffer(3)]],
+                                 constant float4 *points [[buffer(4)]],
+                                 constant float4 *colours [[buffer(5)]],
+                                 uint2 gid [[thread_position_in_grid]]) {
+    atlas_body<false, true>(src, atlas, mattes, p, masks, shapes, strokes, points, colours, gid);
+}
+
+kernel void s1_5_mask_atlas_rot_flip(texture2d<float, access::read> src [[texture(0)]],
+                                     texture2d_array<float, access::write> atlas [[texture(1)]],
+                                     texture2d_array<float, access::sample> mattes [[texture(2)]],
+                                     constant MaskAtlasParams &p [[buffer(0)]],
+                                     constant MaskDesc *masks [[buffer(1)]],
+                                     constant MaskShapeDesc *shapes [[buffer(2)]],
+                                     constant MaskStrokeDesc *strokes [[buffer(3)]],
+                                     constant float4 *points [[buffer(4)]],
+                                     constant float4 *colours [[buffer(5)]],
+                                     uint2 gid [[thread_position_in_grid]]) {
+    atlas_body<true, true>(src, atlas, mattes, p, masks, shapes, strokes, points, colours, gid);
 }
