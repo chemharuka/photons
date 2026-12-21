@@ -346,13 +346,17 @@ kernel void s3_8_guide_apply(texture2d<float, access::read> src [[texture(0)]],
     float4 px = src.read(gid);
     float3 rgb = max(px.rgb, 0.0);
     float I = s3_8_luma(rgb, p.luma.xyz);
+    // 807 — the guided base lives in the same domain as the output: clamp it to the picture's
+    // ceiling, not a literal 2.0. Above 2 the old bound clipped `a·I + b ≈ I` to 2, manufacturing a
+    // residual `I − 2` on flat HDR highlights under a higher ceiling (ceiling=16, I=6 → +4).
+    float ceiling = p.d.z > 0.0 ? p.d.z : 4.0;
     float baseTex = 0.0;
     float baseCla = 0.0;
     if (needTex) {
-        baseTex = clamp(t.x * I + t.y, 0.0, 2.0);
+        baseTex = clamp(t.x * I + t.y, 0.0, ceiling);
     }
     if (needCla) {
-        baseCla = clamp(c.x * I + c.y, 0.0, 2.0);
+        baseCla = clamp(c.x * I + c.y, 0.0, ceiling);
     }
     float delta = amountTex * clamp(t.z, 0.0, 1.0) * (I - baseTex)
                 + amountCla * clamp(c.z, 0.0, 1.0) * (I - baseCla);
@@ -485,7 +489,6 @@ kernel void s3_8_guide_apply(texture2d<float, access::read> src [[texture(0)]],
     }
     // 320 — the upper bound is the picture's ceiling, not a literal 4.0: a halo may not lift a pixel
     // past the top the user set. `0` = a caller that predates the field keeps the old 4.0.
-    float ceiling = p.d.z > 0.0 ? p.d.z : 4.0;
     float3 outRGB = clamp(rgb + delta, 0.0, ceiling);
 
     // 171 — chroma denoise: mix OKLab a/b towards the grid's mean. A neutral pixel has C ≈ 1e-8 and
