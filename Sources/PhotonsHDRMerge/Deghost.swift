@@ -102,7 +102,12 @@ func hdrMaxFilter(_ plane: Plane, radius: Int) -> Plane {
     return Plane(w: w, h: h, data: out)
 }
 
-/// Per-frame ghost masks (0..1) at 1/fac scale; the reference's is all zero.
+/// Per-frame ghost masks (0..1) at 1/fac scale.
+/// At pixels where >= 3 frames are good, the prediction is the per-channel median
+/// radiance of the good frames and every frame (including the reference) is
+/// compared against it, so motion in the reference frame is flagged too.
+/// At pixels with < 3 good frames (and for n == 2), the legacy reference-priority
+/// prediction is kept and the reference map stays identically zero.
 func hdrDeghostMaps(frames: [RGBImage], valid: [[Bool]], k: [Float],
                     reference: Int, clip: Float, params: HDRDeghostParams,
                     deghostEdge: Int) -> (maps: [Plane], fac: Int) {
@@ -131,15 +136,64 @@ func hdrDeghostMaps(frames: [RGBImage], valid: [[Bool]], k: [Float],
         return small[i].validFraction[p] > 0.99 && m < 0.8 * clip && m > lower
     }
 
-    // predicted reference radiance per pixel
+    // Per-pixel prediction: cross-frame median consensus when >= 3 frames are good,
+    // otherwise the legacy reference-priority prediction. Scratch arrays are reused
+    // (no per-pixel allocation); insertion sort is deterministic for small n.
     var predR = [Float](repeating: 0, count: count)
     var predG = [Float](repeating: 0, count: count)
     var predB = [Float](repeating: 0, count: count)
+    var consensus = [UInt8](repeating: 0, count: count)
+    var medR = [Float](repeating: 0, count: max(1, n))
+    var medG = [Float](repeating: 0, count: max(1, n))
+    var medB = [Float](repeating: 0, count: max(1, n))
+    @inline(__always)
     func rad(_ i: Int, _ p: Int) -> (Float, Float, Float) {
         let inv = 1.0 / k[i]
         return (small[i].rgb.r[p] * inv, small[i].rgb.g[p] * inv, small[i].rgb.b[p] * inv)
     }
     for p in 0..<count {
+        var ng = 0
+        for i in 0..<n where good(i, p) {
+            let c = rad(i, p)
+            medR[ng] = c.0; medG[ng] = c.1; medB[ng] = c.2
+            ng += 1
+        }
+        if ng >= 3 {
+            for a in 1..<ng {
+                let v = medR[a]
+                var b = a - 1
+                while b >= 0 && medR[b] > v {
+                    medR[b + 1] = medR[b]
+                    b -= 1
+                }
+                medR[b + 1] = v
+            }
+            for a in 1..<ng {
+                let v = medG[a]
+                var b = a - 1
+                while b >= 0 && medG[b] > v {
+                    medG[b + 1] = medG[b]
+                    b -= 1
+                }
+                medG[b + 1] = v
+            }
+            for a in 1..<ng {
+                let v = medB[a]
+                var b = a - 1
+                while b >= 0 && medB[b] > v {
+                    medB[b + 1] = medB[b]
+                    b -= 1
+                }
+                medB[b + 1] = v
+            }
+            let mid = ng / 2
+            predR[p] = medR[mid]
+            predG[p] = medG[mid]
+            predB[p] = medB[mid]
+            consensus[p] = 1
+            continue
+        }
+        // |G| < 3 (including n == 2): legacy reference-priority prediction.
         if good(reference, p) {
             let c = rad(reference, p)
             predR[p] = c.0; predG[p] = c.1; predB[p] = c.2
@@ -175,12 +229,10 @@ func hdrDeghostMaps(frames: [RGBImage], valid: [[Bool]], k: [Float],
     var maps: [Plane] = []
     maps.reserveCapacity(n)
     for i in 0..<n {
-        if i == reference {
-            maps.append(Plane(w: sws, h: shs))
-            continue
-        }
         var m = [Float](repeating: 0, count: count)
+        let isReference = (i == reference)
         for p in 0..<count {
+            if isReference && consensus[p] == 0 { continue }
             if small[i].validFraction[p] < 0.5 { continue }
             let obs = (small[i].rgb.r[p], small[i].rgb.g[p], small[i].rgb.b[p])
             let o0 = min(obs.0, clip)
