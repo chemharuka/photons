@@ -264,7 +264,10 @@ public final class HDRMergeEngine: @unchecked Sendable {
                                 } else if bound > 0 {
                                     wt *= hdrSmoothstep(0.35, 0.6, m / K[i] / bound)
                                 }
-                                if i != referencePos, let gs = ghostSmall {
+                                // Deghost weight applies to every frame, including the
+                                // reference: with n >= 3 the per-pixel consensus median can
+                                // flag the reference as ghost; with n <= 2 its map stays 0.
+                                if let gs = ghostSmall {
                                     let gx = (Float(x) + 0.5) / facF
                                     let gy = (Float(y) + 0.5) / facF
                                     let g = hdrBilinearClamped(gs.maps[i].data, gs.maps[i].w, gs.maps[i].h, gx, gy)
@@ -292,7 +295,7 @@ public final class HDRMergeEngine: @unchecked Sendable {
                 }
             }
         }
-        // ghostMask (full-res union of non-reference masks)
+        // ghostMask (full-res union of all frame masks; legacy pixels have reference = 0)
         var ghostMaskOut: [Float]? = nil
         if let gs = ghostSmall {
             try checkCancelled(isCancelled)
@@ -304,7 +307,7 @@ public final class HDRMergeEngine: @unchecked Sendable {
                 for x in 0..<w {
                     let sx = (Float(x) + 0.5) / f
                     var v: Float = 0
-                    for i in 0..<n where i != referencePos {
+                    for i in 0..<n {
                         let map = gs.maps[i]
                         let g = hdrBilinearClamped(map.data, map.w, map.h, sx, sy)
                         if g > v { v = g }
