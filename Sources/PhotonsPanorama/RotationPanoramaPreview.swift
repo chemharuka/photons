@@ -164,19 +164,17 @@ public final class RotationPanoramaPreviewSession {
             outputScale: previewScale)
         try cancellation.check()
         progress("构建接缝")
-        let masks = try engine.buildMasks(
+        let model = try engine.buildBlendModel(
             canvas: previewCanvas, sources: sources, poses: poses, frames: previewFrames,
-            seamSoftness: options.seamSoftness, cancellation: cancellation)
-        try cancellation.check()
-        progress("估计曝光")
-        let gains = engine.buildExposureGains(masks: masks, frameCount: sources.count,
-                                              matchExposure: options.matchExposure)
+            seamSoftness: options.seamSoftness, matchExposure: options.matchExposure,
+            cancellation: cancellation)
         try cancellation.check()
         progress("合成预览")
         let premultiplied = try engine.compositeCore(
             sources: sources, poses: poses, canvas: previewCanvas,
-            maskWidth: masks.maskWidth, maskHeight: masks.maskHeight,
-            blendMasks: masks.blendMasks, exposureGains: gains,
+            maskWidth: model.maskWidth, maskHeight: model.maskHeight,
+            blendMasks: model.blendMasks, exposureGains: model.exposureGains,
+            channelGains: model.channelGains,
             frames: previewFrames, outputScale: previewCanvas.outputScale,
             cancellation: cancellation)
         let previewW = previewCanvas.width
@@ -193,8 +191,8 @@ public final class RotationPanoramaPreviewSession {
                            format: .RGBA8, colorSpace: sRGB)
         }
         let crop = RotationPanoramaAutoCrop.cropFraction(
-            maskWidth: masks.maskWidth, maskHeight: masks.maskHeight,
-            blendMasks: masks.blendMasks)
+            maskWidth: model.maskWidth, maskHeight: model.maskHeight,
+            blendMasks: model.blendMasks)
         return ProjectionCache(fullWidth: fullW, fullHeight: fullH, fullFocal: fFull,
                                previewWidth: previewW, previewHeight: previewH,
                                pixels: pixels, cropFraction: crop)

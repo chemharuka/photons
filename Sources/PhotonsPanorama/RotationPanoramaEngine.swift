@@ -11,7 +11,7 @@ public struct RotationPanoramaOptions: Equatable, Sendable {
     public var projection: RotationPanoramaProjection = .perspective
     public var refineFocal: Bool = true
     public var matchExposure: Bool = true
-    public var seamSoftness: Double = 6.0
+    public var seamSoftness: Double = 16.0
     public var outputScale: Double = 1.0
     public var workLongSide: Int = 1600
     public var assumedHFOVDegrees: Double? = nil
@@ -33,12 +33,14 @@ public final class RotationPanoramaPlan {
     public let blendMasks: [Data]
     public let ownership: [Int16]
     public let exposureGains: [Double]
+    public let channelGains: [[Double]]
     public let registrationMedianResidual: Double
     public let registrationRMSPixels: Double
 
     init(sources: [RotationPanoramaSource], poses: [RotationPose], canvas: RotationPanoramaCanvas,
          options: RotationPanoramaOptions, maskWidth: Int, maskHeight: Int,
          blendMasks: [Data], ownership: [Int16], exposureGains: [Double],
+         channelGains: [[Double]],
          registrationMedianResidual: Double, registrationRMSPixels: Double) {
         self.sources = sources
         self.poses = poses
@@ -49,9 +51,19 @@ public final class RotationPanoramaPlan {
         self.blendMasks = blendMasks
         self.ownership = ownership
         self.exposureGains = exposureGains
+        self.channelGains = channelGains
         self.registrationMedianResidual = registrationMedianResidual
         self.registrationRMSPixels = registrationRMSPixels
     }
+}
+
+struct PanoramaBlendModel {
+    let maskWidth: Int
+    let maskHeight: Int
+    let blendMasks: [Data]
+    let ownership: [Int16]
+    let exposureGains: [Double]
+    let channelGains: [[Double]]
 }
 
 public final class RotationPanoramaEngine {
@@ -87,17 +99,6 @@ public final class RotationPanoramaEngine {
         let width: Int
         let height: Int
         let rgba: [Float]
-    }
-
-    struct MaskBuildResult {
-        let maskWidth: Int
-        let maskHeight: Int
-        let blendMasks: [Data]
-        let ownership: [Int16]
-        let colors: [[Float]]
-        let lumas: [[Float]]
-        let coverage: [UInt32]
-        let borderCosts: [[Float]]
     }
 
     func makeContext() -> CIContext {
@@ -327,17 +328,16 @@ public final class RotationPanoramaEngine {
             throw PanoramaFailure("画布超过 6 亿像素上限：\(canvas.width)×\(canvas.height)")
         }
         progress("构建接缝")
-        let masks = try buildMasks(canvas: canvas, sources: sources, poses: poses,
-                                   frames: workFrames, seamSoftness: options.seamSoftness,
-                                   cancellation: cancellation)
+        let model = try buildBlendModel(canvas: canvas, sources: sources, poses: poses,
+                                        frames: workFrames, seamSoftness: options.seamSoftness,
+                                        matchExposure: options.matchExposure,
+                                        cancellation: cancellation)
         try cancellation.check()
-        progress("估计曝光")
-        let gains = buildExposureGains(masks: masks, frameCount: sources.count,
-                                       matchExposure: options.matchExposure)
         return RotationPanoramaPlan(sources: sources, poses: poses, canvas: canvas, options: options,
-                                    maskWidth: masks.maskWidth, maskHeight: masks.maskHeight,
-                                    blendMasks: masks.blendMasks, ownership: masks.ownership,
-                                    exposureGains: gains,
+                                    maskWidth: model.maskWidth, maskHeight: model.maskHeight,
+                                    blendMasks: model.blendMasks, ownership: model.ownership,
+                                    exposureGains: model.exposureGains,
+                                    channelGains: model.channelGains,
                                     registrationMedianResidual: medianResidual,
                                     registrationRMSPixels: rmsResidual)
     }
@@ -391,10 +391,12 @@ public final class RotationPanoramaEngine {
 
     // MARK: - Masks / seam
 
-    func buildMasks(canvas: RotationPanoramaCanvas, sources: [RotationPanoramaSource],
-                            poses: [RotationPose], frames: [WorkingFrame],
-                            seamSoftness: Double,
-                            cancellation: PanoramaCancellation) throws -> MaskBuildResult {
+    // MARK: - Blend model (masks + exposure + per-channel gain + low-frequency fields)
+
+    func buildBlendModel(canvas: RotationPanoramaCanvas, sources: [RotationPanoramaSource],
+                         poses: [RotationPose], frames: [WorkingFrame],
+                         seamSoftness: Double, matchExposure: Bool,
+                         cancellation: PanoramaCancellation) throws -> PanoramaBlendModel {
         let n = sources.count
         let maskScale = min(1.0, 1024.0 / Double(max(canvas.width, canvas.height)))
         let maskW = max(1, Int((Double(canvas.width) * maskScale).rounded()))
@@ -402,6 +404,10 @@ public final class RotationPanoramaEngine {
         let count = maskW * maskH
         var coverage = [UInt32](repeating: 0, count: count)
         var colors = [[Float]](repeating: [Float](repeating: 0, count: count * 3), count: n)
+        let storeRaw = matchExposure && n > 1
+        var rawColors = storeRaw
+            ? [[Float]](repeating: [Float](repeating: 0, count: count * 3), count: n)
+            : []
         var lumas = [[Float]](repeating: [Float](repeating: 0, count: count), count: n)
         var borderCosts = [[Float]](repeating: [Float](repeating: 0, count: count), count: n)
 
@@ -437,11 +443,139 @@ public final class RotationPanoramaEngine {
                     colors[i][base] = min(1, r)
                     colors[i][base + 1] = min(1, g)
                     colors[i][base + 2] = min(1, b)
+                    if storeRaw {
+                        rawColors[i][base] = r
+                        rawColors[i][base + 1] = g
+                        rawColors[i][base + 2] = b
+                    }
                     let luma = 0.2126 * Double(r) + 0.7152 * Double(g) + 0.0722 * Double(b)
                     lumas[i][idx] = Float(luma.isFinite ? max(0, luma) : 0)
                     let edgeDist = min(min(sx, srcW - sx), min(sy, srcH - sy))
                     let d = edgeDist / minDim
                     borderCosts[i][idx] = Float(0.12 / (0.025 + d))
+                }
+            }
+        }
+
+        // Scalar luma exposure gains (existing algorithm; unchanged semantics).
+        let exposureResult = solveExposureGains(coverage: coverage, lumas: lumas,
+                                                maskWidth: maskW, maskHeight: maskH,
+                                                frameCount: n, matchExposure: matchExposure)
+        let exposureGains = exposureResult.gains
+        let active = matchExposure && n > 1 && exposureResult.hasPairs
+
+        // Active photometric path: per-channel gains.
+        var channelGains = [[Double]](repeating: [1.0, 1.0, 1.0], count: n)
+        if active {
+            for c in 0..<3 {
+                try cancellation.check()
+                var pairs: [(i: Int, j: Int, weight: Double, m: Double)] = []
+                for i in 0..<n {
+                    for j in (i + 1)..<n {
+                        let bits = (UInt32(1) << UInt32(i)) | (UInt32(1) << UInt32(j))
+                        var samples: [Double] = []
+                        var y = 0
+                        while y < maskH {
+                            var x = 0
+                            while x < maskW {
+                                let idx = y * maskW + x
+                                if (coverage[idx] & bits) == bits {
+                                    let base = idx * 3 + c
+                                    let rawI = Double(rawColors[i][base])
+                                    let rawJ = Double(rawColors[j][base])
+                                    if rawI > 1e-5 && rawJ > 1e-5 {
+                                        let ci = min(16.0, max(1e-5, rawI))
+                                        let cj = min(16.0, max(1e-5, rawJ))
+                                        samples.append(log(ci / cj))
+                                    }
+                                }
+                                x += 5
+                            }
+                            y += 5
+                        }
+                        if samples.count < 30 { continue }
+                        let m = RotationPanoramaRegistration.median(samples)
+                        pairs.append((i, j, Double(samples.count), m))
+                    }
+                }
+                guard !pairs.isEmpty else {
+                    for i in 0..<n { channelGains[i][c] = exposureGains[i] }
+                    continue
+                }
+                let dim = n - 1
+                var A = [[Double]](repeating: [Double](repeating: 0, count: dim), count: dim)
+                var b = [Double](repeating: 0, count: dim)
+                for pair in pairs {
+                    let wgt = pair.weight
+                    let m = pair.m
+                    if pair.i > 0 {
+                        A[pair.i - 1][pair.i - 1] += wgt
+                        b[pair.i - 1] -= wgt * m
+                    }
+                    if pair.j > 0 {
+                        A[pair.j - 1][pair.j - 1] += wgt
+                        b[pair.j - 1] += wgt * m
+                    }
+                    if pair.i > 0 && pair.j > 0 {
+                        A[pair.i - 1][pair.j - 1] -= wgt
+                        A[pair.j - 1][pair.i - 1] -= wgt
+                    }
+                }
+                guard let solution = solveLinearSystem(A, b) else {
+                    for i in 0..<n { channelGains[i][c] = exposureGains[i] }
+                    continue
+                }
+                let lower = log(0.25)
+                let upper = log(4.0)
+                channelGains[0][c] = 1.0
+                for v in 1..<n {
+                    let g = min(upper, max(lower, solution[v - 1]))
+                    channelGains[v][c] = exp(g)
+                }
+            }
+            channelGains[0] = [1.0, 1.0, 1.0]
+        }
+
+        // Active photometric path: normalized illumination and colors.
+        var normalizedColors: [[Float]] = []
+        if active {
+            let r0 = max(4, min(48, Int((0.025 * Double(max(maskW, maskH))).rounded())))
+            var lf0 = [[Float]](repeating: [Float](repeating: 0, count: count), count: n)
+            for i in 0..<n {
+                try cancellation.check()
+                let bit = UInt32(1) << UInt32(i)
+                let g = channelGains[i]
+                var cov = [Float](repeating: 0, count: count)
+                var data = [Float](repeating: 0, count: count)
+                for p in 0..<count where (coverage[p] & bit) != 0 {
+                    cov[p] = 1
+                    let base = p * 3
+                    let r = g[0] * min(16.0, max(1e-5, Double(rawColors[i][base])))
+                    let gg = g[1] * min(16.0, max(1e-5, Double(rawColors[i][base + 1])))
+                    let bl = g[2] * min(16.0, max(1e-5, Double(rawColors[i][base + 2])))
+                    data[p] = Float(0.2126 * r + 0.7152 * gg + 0.0722 * bl)
+                }
+                let covBlur = boxBlur(boxBlur(cov, width: maskW, height: maskH, radius: r0),
+                                      width: maskW, height: maskH, radius: r0)
+                let dataBlur = boxBlur(boxBlur(data, width: maskW, height: maskH, radius: r0),
+                                       width: maskW, height: maskH, radius: r0)
+                for p in 0..<count {
+                    lf0[i][p] = dataBlur[p] / max(covBlur[p], 1e-6)
+                }
+            }
+            normalizedColors = [[Float]](repeating: [Float](repeating: 0, count: count * 3), count: n)
+            for i in 0..<n {
+                try cancellation.check()
+                let bit = UInt32(1) << UInt32(i)
+                let g = channelGains[i]
+                for p in 0..<count where (coverage[p] & bit) != 0 {
+                    let base = p * 3
+                    let lf = Double(max(lf0[i][p], 1e-4))
+                    for c in 0..<3 {
+                        let raw = min(16.0, max(1e-5, Double(rawColors[i][base + c])))
+                        let value = g[c] * raw / lf
+                        normalizedColors[i][base + c] = Float(min(2.0, max(0.0, value)))
+                    }
                 }
             }
         }
@@ -463,26 +597,44 @@ public final class RotationPanoramaEngine {
             labels[p] = Int32(best)
         }
 
-        @inline(__always)
-        func disagreement(_ p: Int, _ l1: Int, _ l2: Int,
-                          coverage: [UInt32], colors: [[Float]]) -> Double {
-            let mask = coverage[p]
-            let b1 = UInt32(1) << UInt32(l1)
-            let b2 = UInt32(1) << UInt32(l2)
-            guard (mask & b1) != 0, (mask & b2) != 0 else { return 0.4 }
-            let c1 = clampedColorLuma(colors[l1], p)
-            let c2 = clampedColorLuma(colors[l2], p)
-            let diff = max(abs(Double(c1.0 - c2.0)),
-                           max(abs(Double(c1.1 - c2.1)), abs(Double(c1.2 - c2.2))))
-            let denom = max(0.02, Double(max(c1.3, c2.3)))
-            return diff / denom
+        let disagreement: (Int, Int, Int) -> Double
+        if active {
+            disagreement = { p, l1, l2 in
+                let mask = coverage[p]
+                let b1 = UInt32(1) << UInt32(l1)
+                let b2 = UInt32(1) << UInt32(l2)
+                guard (mask & b1) != 0, (mask & b2) != 0 else { return 0.4 }
+                let base = p * 3
+                let n1 = normalizedColors[l1]
+                let n2 = normalizedColors[l2]
+                let r1 = Double(n1[base]), g1 = Double(n1[base + 1]), bl1 = Double(n1[base + 2])
+                let r2 = Double(n2[base]), g2 = Double(n2[base + 1]), bl2 = Double(n2[base + 2])
+                let diff = max(abs(r1 - r2), max(abs(g1 - g2), abs(bl1 - bl2)))
+                let luma1 = 0.2126 * r1 + 0.7152 * g1 + 0.0722 * bl1
+                let luma2 = 0.2126 * r2 + 0.7152 * g2 + 0.0722 * bl2
+                let denom = max(0.02, max(luma1, luma2))
+                return diff / denom
+            }
+        } else {
+            disagreement = { p, l1, l2 in
+                let mask = coverage[p]
+                let b1 = UInt32(1) << UInt32(l1)
+                let b2 = UInt32(1) << UInt32(l2)
+                guard (mask & b1) != 0, (mask & b2) != 0 else { return 0.4 }
+                let c1 = self.clampedColorLuma(colors[l1], p)
+                let c2 = self.clampedColorLuma(colors[l2], p)
+                let diff = max(abs(Double(c1.0 - c2.0)),
+                               max(abs(Double(c1.1 - c2.1)), abs(Double(c1.2 - c2.2))))
+                let denom = max(0.02, Double(max(c1.3, c2.3)))
+                return diff / denom
+            }
         }
 
         @inline(__always)
         func seamCost(_ p: Int, _ q: Int, _ l1: Int, _ l2: Int) -> Double {
             if l1 == l2 { return 0 }
-            let dp = disagreement(p, l1, l2, coverage: coverage, colors: colors)
-            let dq = disagreement(q, l1, l2, coverage: coverage, colors: colors)
+            let dp = disagreement(p, l1, l2)
+            let dq = disagreement(q, l1, l2)
             return 0.4 + min(6.0, 5.0 * max(dp, dq))
         }
 
@@ -570,7 +722,7 @@ public final class RotationPanoramaEngine {
         }
 
         var weights = [[Float]](repeating: [Float](repeating: 0, count: count), count: n)
-        let radius = seamSoftness <= 0 ? 0 : Int(min(16.0, max(0.0, seamSoftness)).rounded())
+        let radius = seamSoftness <= 0 ? 0 : Int(min(64.0, max(0.0, seamSoftness)).rounded())
         for i in 0..<n {
             try cancellation.check()
             var hard = [Float](repeating: 0, count: count)
@@ -587,10 +739,15 @@ public final class RotationPanoramaEngine {
                     if (mask & bit) == 0 { continue }
                     var dLocal = 0.0
                     for j in 0..<n where j != i && (mask & (UInt32(1) << UInt32(j))) != 0 {
-                        let d = disagreement(p, i, j, coverage: coverage, colors: colors)
+                        let d = disagreement(p, i, j)
                         if d > dLocal { dLocal = d }
                     }
-                    let protect = min(1.0, max(0.0, 8.0 * dLocal))
+                    let protect: Double
+                    if active {
+                        protect = min(1.0, max(0.0, (dLocal - 0.12) / 0.25))
+                    } else {
+                        protect = min(1.0, max(0.0, 8.0 * dLocal))
+                    }
                     let sf = Double(soft[p]), hf = Double(hard[p])
                     w[p] = Float(sf * (1.0 - protect) + hf * protect)
                 }
@@ -628,9 +785,12 @@ public final class RotationPanoramaEngine {
             }
             blendMasks.append(data)
         }
-        return MaskBuildResult(maskWidth: maskW, maskHeight: maskH, blendMasks: blendMasks,
-                               ownership: ownership, colors: colors, lumas: lumas,
-                               coverage: coverage, borderCosts: borderCosts)
+
+        return PanoramaBlendModel(maskWidth: maskW, maskHeight: maskH,
+                                  blendMasks: blendMasks, ownership: ownership,
+                                  exposureGains: exposureGains,
+                                  channelGains: active ? channelGains
+                                                      : [[Double]](repeating: [1.0, 1.0, 1.0], count: n))
     }
 
     private func boxBlur(_ input: [Float], width: Int, height: Int, radius: Int) -> [Float] {
@@ -673,13 +833,15 @@ public final class RotationPanoramaEngine {
 
     // MARK: - Exposure gains
 
-    func buildExposureGains(masks: MaskBuildResult, frameCount n: Int,
-                                    matchExposure: Bool) -> [Double] {
+    func solveExposureGains(coverage: [UInt32], lumas: [[Float]],
+                            maskWidth: Int, maskHeight: Int,
+                            frameCount n: Int,
+                            matchExposure: Bool) -> (gains: [Double], hasPairs: Bool) {
         if !matchExposure || n <= 1 {
-            return [Double](repeating: 1.0, count: n)
+            return ([Double](repeating: 1.0, count: n), false)
         }
-        let maskW = masks.maskWidth
-        let maskH = masks.maskHeight
+        let maskW = maskWidth
+        let maskH = maskHeight
         var pairs: [(i: Int, j: Int, weight: Double, m: Double)] = []
         for i in 0..<n {
             for j in (i + 1)..<n {
@@ -690,9 +852,9 @@ public final class RotationPanoramaEngine {
                     var x = 0
                     while x < maskW {
                         let idx = y * maskW + x
-                        if (masks.coverage[idx] & bits) == bits {
-                            let li = Double(masks.lumas[i][idx])
-                            let lj = Double(masks.lumas[j][idx])
+                        if (coverage[idx] & bits) == bits {
+                            let li = Double(lumas[i][idx])
+                            let lj = Double(lumas[j][idx])
                             if li > 1e-6 && lj > 1e-6 {
                                 // r = log(luma_i / luma_j)，用于解 gain_i·luma_i = gain_j·luma_j。
                                 samples.append(log(li / lj))
@@ -708,7 +870,7 @@ public final class RotationPanoramaEngine {
             }
         }
         if pairs.isEmpty {
-            return [Double](repeating: 1.0, count: n)
+            return ([Double](repeating: 1.0, count: n), false)
         }
         // 变量 g_1..g_{n-1}（g_0 = 0）。残差 g_i − g_j + m_ij = 0。
         let dim = n - 1
@@ -732,7 +894,7 @@ public final class RotationPanoramaEngine {
         }
         let solution = solveLinearSystem(A, b)
         var gains = [Double](repeating: 1.0, count: n)
-        guard let gSolution = solution else { return gains }
+        guard let gSolution = solution else { return (gains, true) }
         let lower = log(0.25)
         let upper = log(4.0)
         gains[0] = 1.0
@@ -740,7 +902,7 @@ public final class RotationPanoramaEngine {
             let g = min(upper, max(lower, gSolution[v - 1]))
             gains[v] = exp(g)
         }
-        return gains
+        return (gains, true)
     }
 
     private func solveLinearSystem(_ inputA: [[Double]], _ inputB: [Double]) -> [Double]? {
@@ -829,6 +991,7 @@ public final class RotationPanoramaEngine {
                                  canvas: plan.canvas,
                                  maskWidth: plan.maskWidth, maskHeight: plan.maskHeight,
                                  blendMasks: plan.blendMasks, exposureGains: plan.exposureGains,
+                                 channelGains: plan.channelGains,
                                  frames: buffers, outputScale: s,
                                  cancellation: cancellation)
     }
@@ -839,6 +1002,7 @@ public final class RotationPanoramaEngine {
                        canvas planCanvas: RotationPanoramaCanvas,
                        maskWidth: Int, maskHeight: Int,
                        blendMasks: [Data], exposureGains: [Double],
+                       channelGains: [[Double]],
                        frames: [WorkingFrame], outputScale s: Double,
                        cancellation: PanoramaCancellation) throws -> CIImage {
         try cancellation.check()
@@ -891,6 +1055,8 @@ public final class RotationPanoramaEngine {
         }
 
         let maskScale = min(1.0, 1024.0 / Double(max(planCanvas.width, planCanvas.height)))
+        let useChannelGains = channelGains.count == n
+            && channelGains.allSatisfy { $0.count == 3 }
         var out = [UInt16](repeating: 0, count: outW * outH * 4)
         let gain = exposureGains
         let maxHalf: Float = 65504.0
@@ -963,13 +1129,20 @@ public final class RotationPanoramaEngine {
                     let by = sy * Double(buf.height) / srcH
                     let rgb = bilinearRGB(buf.rgba, width: buf.width, height: buf.height,
                                           x: bx, y: by)
-                    let factor = Double(gain[i]) * mw
-                    let r = Double(rgb.0.isFinite ? max(0, rgb.0) : 0) * factor
-                    let g = Double(rgb.1.isFinite ? max(0, rgb.1) : 0) * factor
-                    let b = Double(rgb.2.isFinite ? max(0, rgb.2) : 0) * factor
-                    rSum += r
-                    gSum += g
-                    bSum += b
+                    let rr = Double(rgb.0.isFinite ? max(0, rgb.0) : 0)
+                    let gg = Double(rgb.1.isFinite ? max(0, rgb.1) : 0)
+                    let bb = Double(rgb.2.isFinite ? max(0, rgb.2) : 0)
+                    if useChannelGains {
+                        let ci = channelGains[i]
+                        rSum += rr * ci[0] * mw
+                        gSum += gg * ci[1] * mw
+                        bSum += bb * ci[2] * mw
+                    } else {
+                        let factor = Double(gain[i]) * mw
+                        rSum += rr * factor
+                        gSum += gg * factor
+                        bSum += bb * factor
+                    }
                     aSum += mw
                 }
                 if aSum > 0 {
