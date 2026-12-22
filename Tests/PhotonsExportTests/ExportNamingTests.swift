@@ -115,6 +115,33 @@ final class ExportNamingTests: XCTestCase {
         XCTAssertNotEqual(try Data(contentsOf: out.appendingPathComponent("a.jpg")), sentinel)
     }
 
+    func testOverwriteKeepsEveryEditAndSharedSource() throws {
+        let source = out.appendingPathComponent("same.jpg")
+        let bytes = Data("original".utf8)
+        try bytes.write(to: source)
+        let items = (1...4).map { ExportItem(id: String($0), name: "same", sourceURL: source) }
+        let report = BatchExporter.run(items: items, preset: ExportPreset(format: .jpeg, conflict: .overwrite),
+                                       outputDirectory: out, render: { _, _ in self.image() })
+        XCTAssertEqual(Set(report.written.compactMap { $0.fileURL?.lastPathComponent }),
+                       Set((1...4).map { "same-\($0).jpg" }))
+        XCTAssertEqual(try Data(contentsOf: source), bytes)
+    }
+
+    func testOverwriteKeepsDistinctOutputsAndProtectsAnotherItemsOriginal() throws {
+        let original = out.appendingPathComponent("first.jpg")
+        let bytes = Data("second input".utf8)
+        try bytes.write(to: original)
+        let items = [ExportItem(id: "1", name: "first"),
+                     ExportItem(id: "2", name: "same", sourceURL: original),
+                     ExportItem(id: "3", name: "same")]
+        let report = BatchExporter.run(items: items, preset: ExportPreset(format: .jpeg, conflict: .overwrite),
+                                       outputDirectory: out, render: { _, _ in self.image() })
+        XCTAssertTrue(report.failures.isEmpty)
+        XCTAssertEqual(Set(report.written.compactMap { $0.fileURL?.lastPathComponent }),
+                       ["first-1.jpg", "same.jpg", "same-1.jpg"])
+        XCTAssertEqual(try Data(contentsOf: original), bytes)
+    }
+
     // MARK: subfolder reaches the disk
 
     func testBatchWritesIntoTheResolvedSubfolder() throws {
