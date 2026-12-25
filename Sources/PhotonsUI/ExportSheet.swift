@@ -383,7 +383,7 @@ public final class ExportSheetModel {
     var batchRun: BatchRun = { items, preset, directory, token, render in
         BatchExporter.run(items: items, preset: preset, outputDirectory: directory,
                           concurrency: BatchExporter.defaultConcurrency, cancel: token,
-                          render: render)
+                          rendererAppliesPercent: true, render: render)
     }
 
     /// 454 P3 — the per-item pixel seam, same reason as `batchRun`: a fake exporter can drive the

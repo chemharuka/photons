@@ -273,7 +273,8 @@ func cmdExportBatch(_ a: Args) throws {
     // `BatchExporter` itself accepts up to 8 so a later UI can make a different call.
     let t0 = CFAbsoluteTimeGetCurrent()
     let report = BatchExporter.run(items: items, preset: preset, outputDirectory: outDir,
-                                   concurrency: concurrency, render: renderer)
+                                   concurrency: concurrency, rendererAppliesPercent: true,
+                                   render: renderer)
     let wall = CFAbsoluteTimeGetCurrent() - t0
 
     // MARK: report

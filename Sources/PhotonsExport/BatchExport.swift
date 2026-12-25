@@ -158,9 +158,10 @@ public enum BatchExporter {
     /// A hard ceiling: two is the design point (memory), and no caller gets to exceed 8 by accident.
     public static let maxConcurrency = 8
 
-    /// Runs to completion. Synchronous on purpose — the CLI is the only caller today and it wants a
-    /// report, not a stream of callbacks.
+    /// Runs synchronously and returns a report for the completed batch.
     ///
+    /// - Parameter rendererAppliesPercent: Set when the renderer has already applied the
+    ///   percentage to the cropped original. Full-size renderers leave scaling to the batch.
     /// - Parameter render: `(item, preset)` → pixels, rendered at `preset.longEdge` when it is set.
     ///   The engine resamples if the closure ignored the hint (a safety net, not the normal path:
     ///   rendering at the right scale is cheaper and sharper than rendering big and shrinking).
@@ -169,6 +170,7 @@ public enum BatchExporter {
                            outputDirectory: URL,
                            concurrency: Int = defaultConcurrency,
                            cancel: CancellationToken? = nil,
+                           rendererAppliesPercent: Bool = false,
                            render: @escaping (ExportItem, ExportPreset) throws -> DisplayImage)
         -> BatchExportReport {
 
@@ -196,6 +198,7 @@ public enum BatchExporter {
                 collector.enter()
                 let outcome = exportOne(item: item, index: index, preset: preset,
                                         directory: outputDirectory, allocator: allocator,
+                                        rendererAppliesPercent: rendererAppliesPercent,
                                         cancel: cancel, render: render)
                 collector.leave(outcome)
             }
@@ -241,6 +244,7 @@ public enum BatchExporter {
                                   preset: ExportPreset,
                                   directory: URL,
                                   allocator: OutputNameAllocator,
+                                  rendererAppliesPercent: Bool,
                                   cancel: CancellationToken? = nil,
                                   render: (ExportItem, ExportPreset) throws -> DisplayImage)
         -> BatchExportOutcome {
@@ -303,7 +307,7 @@ public enum BatchExporter {
                     }
                 }
             case .percent:
-                if let percent = preset.percent {
+                if !rendererAppliesPercent, let percent = preset.percent {
                     let current = max(rendered.width, rendered.height)
                     let effective = preset.noUpscale ? min(percent, 100) : percent
                     let longEdge = max(1, Int((Double(current)

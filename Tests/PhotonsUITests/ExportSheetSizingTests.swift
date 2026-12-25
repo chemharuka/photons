@@ -1,4 +1,5 @@
 import XCTest
+import ImageIO
 import PhotonsCore
 @testable import PhotonsExport
 @testable import PhotonsUI
@@ -145,6 +146,39 @@ final class ExportSheetSizingTests: XCTestCase {
         XCTAssertTrue(sheet.preset.noUpscale)
         sheet.preset.noUpscale = false
         XCTAssertFalse(sheet.preset.noUpscale)
+    }
+
+    /// The photo renderer already renders at the preset scale. Exercise the sheet's production
+    /// batch callback and read the written file back, including final half-map trimming.
+    func testPhotoBatchAppliesPercentOnceBeforeHalfSizeGainMapTrim() throws {
+        let native = ImageSize(width: 402, height: 242)
+        for (percent, cap, hdr, width, height) in [(50, true, true, 200, 120),
+                                                   (50, true, false, 201, 121),
+                                                   (150, false, false, 603, 363),
+                                                   (150, true, false, 402, 242)] {
+            let sheet = model()
+            sheet.preset = ExportPreset(format: hdr ? .heic : .png, bitDepth: hdr ? 10 : 8,
+                hdr: HDRExport(enabled: hdr, gainMap: .iso, halfSize: true),
+                sizingMode: .percent, noUpscale: cap, percent: percent, metadataLevel: .none)
+            let name = "test-\(percent)-\(cap)-\(hdr)"
+            let item = ExportItem(id: name, name: name)
+            let expected = ImageSize(width: width, height: height)
+            XCTAssertEqual(sheet.predictedOutputSize(native: native), expected, name)
+            let report = sheet.batchRun([item], sheet.effectivePreset, scratch, CancellationToken()) { _, preset in
+                let size = ExportSizing.outputSize(content: native, scale: preset.renderScale(content: native))
+                let pixels = [Float16](repeating: 1, count: size.width * size.height * 4)
+                return DisplayImage(width: size.width, height: size.height, rgba: pixels,
+                                    primaries: preset.colorSpace, bitDepth: preset.effectiveBitDepth)
+            }
+            let row = try XCTUnwrap(report.outcomes.first)
+            let url = try XCTUnwrap(row.fileURL, row.error ?? name)
+            let io = try XCTUnwrap(CGImageSourceCreateWithURL(url as CFURL, nil))
+            let decoded = try XCTUnwrap(CGImageSourceCreateImageAtIndex(io, 0, nil))
+            XCTAssertEqual(decoded.width, width, name)
+            XCTAssertEqual(decoded.height, height, name)
+            XCTAssertEqual(row.pixelSize, expected, name)
+            XCTAssertFalse(row.warnings.contains { $0.contains("resampled to") }, name)
+        }
     }
 
     // MARK: §4 — the summary goes back to the parameters
