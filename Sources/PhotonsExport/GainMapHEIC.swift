@@ -458,18 +458,24 @@ public enum GainMapHEIC {
             throw GainMapHEICError.gainMapFailed(
                 "color space unavailable: \(sdr.primaries.displayName)")
         }
-        let format: CIFormat = baseCG.bitsPerComponent == 16 ? .RGBA16 : .RGBA8
         var ciOptions: [CIImageRepresentationOption: Any] = [.hdrGainMapImage: gainCI]
         ciOptions[CIImageRepresentationOption(
             rawValue: kCGImageDestinationLossyCompressionQuality as String)] = options.quality
         let context = CIContext()
         do {
-            try context.writeHEIFRepresentation(of: baseCI, to: url, format: format,
-                                                colorSpace: space, options: ciOptions)
+            // RGBA16 describes the input buffer. The generic HEIF writer still encodes
+            // an 8-bit primary item even with that buffer and an Apple gain map.
+            if options.bitDepth == 10 {
+                try context.writeHEIF10Representation(of: baseCI, to: url,
+                                                      colorSpace: space, options: ciOptions)
+            } else {
+                try context.writeHEIFRepresentation(of: baseCI, to: url, format: .RGBA8,
+                                                    colorSpace: space, options: ciOptions)
+            }
         } catch {
             throw GainMapHEICError.writeFailed(url, error.localizedDescription)
         }
-        // `writeHEIFRepresentation` honours `CIImage.properties` but not
+        // Both HEIF writers honour `CIImage.properties` but not
         // `kCGImageDestinationMetadata`, so the XMP packet is merged into the finished container.
         // Copy-image-source keeps the primary image and its gain-map auxiliary image untouched.
         if let xmp = metadata.xmpMetadata(outputWidth: sdr.width, outputHeight: sdr.height) {

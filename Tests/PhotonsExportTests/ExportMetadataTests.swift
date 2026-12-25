@@ -264,19 +264,24 @@ final class ExportMetadataTests: XCTestCase {
 
     func testHDRHEICCarriesMetadataOnTheApplePath() throws {
         let source = try makeSource()
-        let out = scratch.appendingPathComponent("hdr-apple.heic")
         let image = hdrPair()
-        let options = ExportOptions(format: .heic, quality: 0.9, bitDepth: 8,
-                                    hdr: HDRExport(enabled: true, gainMap: .apple))
-        try Exporter.write(image, to: out, options: options,
-                           metadata: metadataContext(source, edit: .neutral, embedXMP: true))
+        for depth in [8, 10] {
+            let out = scratch.appendingPathComponent("hdr-apple-\(depth).heic")
+            let options = ExportOptions(format: .heic, quality: 0.9, bitDepth: depth,
+                                        hdr: HDRExport(enabled: true, gainMap: .apple))
+            try Exporter.write(image, to: out, options: options,
+                               metadata: metadataContext(source, edit: .neutral, embedXMP: true))
 
-        let props = try properties(of: out)
-        assertCameraBlocks(props, width: 64, height: 48)
-        let headroom = try XCTUnwrap(GainMapHEIC.readHeadroom(at: out))
-        XCTAssertGreaterThan(headroom, 1.05, "the metadata pass must not drop the gain map")
-        let metadata = try XCTUnwrap(XMPReadback.metadata(of: out))
-        XCTAssertEqual(XMPReadback.string(metadata, "crs:Version"), XMPNamespace.crsVersion)
+            let props = try properties(of: out)
+            XCTAssertEqual(props[kCGImagePropertyDepth as String] as? Int, depth)
+            let file = try XCTUnwrap(CGImageSourceCreateWithURL(out as CFURL, nil))
+            XCTAssertNotNil(CGImageSourceCopyAuxiliaryDataInfoAtIndex(file, 0, kCGImageAuxiliaryDataTypeHDRGainMap))
+            assertCameraBlocks(props, width: 64, height: 48)
+            let headroom = try XCTUnwrap(GainMapHEIC.readHeadroom(at: out))
+            XCTAssertGreaterThan(headroom, 1.05, "the metadata pass must not drop the gain map")
+            let metadata = try XCTUnwrap(XMPReadback.metadata(of: out))
+            XCTAssertEqual(XMPReadback.string(metadata, "crs:Version"), XMPNamespace.crsVersion)
+        }
     }
 
     // MARK: - 3. metadataLevel
