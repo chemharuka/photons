@@ -12,6 +12,13 @@
 local/*
 !local/README.md
 
+# Local film inputs and per-build activation material.
+*.film
+*.mtf
+FilmVault.key
+PhotonsFilm.pfp
+PhotonsFilm.beta
+
 # decoded image caches (large, regenerable)
 .cache/
 out/
@@ -53,7 +60,3 @@ docs/tasks/
 
 # Vendored GPLv3 source builds its own binary; do not track the products.
 Vendor/hdrmerge-swift/.build/
-
-# Per-build beta activation material must never be checked in.
-PhotonsFilm.pfp
-PhotonsFilm.beta
