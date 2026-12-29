@@ -10,6 +10,8 @@ import ImageIO
 public struct RotationPanoramaOptions: Equatable, Sendable {
     public var projection: RotationPanoramaProjection = .perspective
     public var refineFocal: Bool = true
+    /// 所有源焦距均来自 EXIF 时，全局 logK 的约束半径（默认 ±log(1.05)，即 hfov ±5%）。
+    public var focalRefineMaxLogDelta: Double = log(1.05)
     public var matchExposure: Bool = true
     public var seamSoftness: Double = 16.0
     public var outputScale: Double = 1.0

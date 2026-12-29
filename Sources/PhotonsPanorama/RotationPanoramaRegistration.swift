@@ -237,6 +237,12 @@ public enum RotationPanoramaRegistration {
         }
 
         let refineFocal = options.refineFocal
+        // 仅当所有源焦距均来自 EXIF 时，把全局焦距比例约束在 ±log(1.05)。
+        let exifFocalLock = refineFocal && sources.allSatisfy { $0.focalFromEXIF }
+        let configuredBound = options.focalRefineMaxLogDelta
+        let focalLogBound: Double? = exifFocalLock
+            ? (configuredBound.isFinite ? abs(configuredBound) : log(1.05))
+            : nil
         let pairScales = records.map { log(max(1e-9, $0.match.focalScale)) }
         let k0: Double
         if refineFocal && !pairScales.isEmpty {
@@ -254,11 +260,15 @@ public enum RotationPanoramaRegistration {
         var globalResult = try runGlobalLM(records: records, baseF: baseF,
                                            initialR: treeR, initialLogK: initialLogK,
                                            optimizeFocal: refineFocal, w: workW, h: workH,
+                                           focalLogBound: focalLogBound,
                                            cancellation: cancellation)
         currentR = globalResult.R
         logK = globalResult.logK
 
-        if refineFocal {
+        if exifFocalLock {
+            // 全局优化已在每步投影回 ±focalLogBound，直接接受，避免因夹住触发回退。
+            finalFocalScale = exp(logK)
+        } else if refineFocal {
             var bad = false
             var badDescription = ""
             for i in 0..<n {
@@ -284,6 +294,7 @@ public enum RotationPanoramaRegistration {
                 let fallback = try runGlobalLM(records: records, baseF: baseF,
                                                initialR: treeR, initialLogK: fallbackLogK,
                                                optimizeFocal: false, w: workW, h: workH,
+                                               focalLogBound: nil,
                                                cancellation: cancellation)
                 currentR = fallback.R
                 logK = fallbackLogK
@@ -1289,13 +1300,19 @@ public enum RotationPanoramaRegistration {
     static func runGlobalLM(records: [PairRecord], baseF: [Double],
                             initialR: [[Double]], initialLogK: Double,
                             optimizeFocal: Bool, w: [Int], h: [Int],
+                            focalLogBound: Double?,
                             cancellation: PanoramaCancellation) throws -> GlobalLMResult {
         let n = baseF.count
         let P = 3 * (n - 1) + (optimizeFocal ? 1 : 0)
         var R = initialR
         // 固定规范：帧 0 为单位阵。
         R[0] = RotationPanoramaGeometry.identity()
+        let logBound: Double? = (optimizeFocal && focalLogBound != nil && focalLogBound!.isFinite)
+            ? abs(focalLogBound!) : nil
         var logK = initialLogK
+        if let bound = logBound {
+            logK = min(bound, max(-bound, logK))
+        }
         var lambda = 1e-3
         let eps = 1e-6
         var curCost = globalCost(records: records, R: R, baseF: baseF, logK: logK, w: w, h: h)
@@ -1385,7 +1402,11 @@ public enum RotationPanoramaRegistration {
                 let inc = SIMD3<Double>(step[wi], step[wi + 1], step[wi + 2])
                 candR[frame] = RotationPanoramaGeometry.mul(expMap(inc), R[frame])
             }
-            let candLogK = optimizeFocal ? logK + step[P - 1] : logK
+            var candLogK = optimizeFocal ? logK + step[P - 1] : logK
+            if let bound = logBound {
+                // 在优化里投影回约束区间，再计算 cost / 收敛。
+                candLogK = min(bound, max(-bound, candLogK))
+            }
             guard candLogK.isFinite, candLogK > -10, candLogK < 10 else {
                 lambda *= 10
                 continue
