@@ -79,14 +79,14 @@ final class PresetSnapshotTests: XCTestCase {
               + "  groups \(snapshot.groups.map(\.rawValue).sorted())")
         // 442: geometry now includes the four perspective leaves and cropSpace; color includes the
         // ninth selector's three numbers.
-        XCTAssertEqual(EditSnapshot.fullDocumentFieldCount, 102,
+        XCTAssertEqual(EditSnapshot.fullDocumentFieldCount, 103,
                        "14 geometry (4 crop edges + angle + 2 flips + lock + quarterTurns"
                        + " + 4 perspective + cropSpace)"
                        + " + 10 light (7 tone + 2 balance + 黑电平; 高光恢复 is wire-only) + 4 curve"
                        + " + 38 color (2 + switch + 8 bands × 4 + global 3) + 9 色彩分级"
                        + " + 5 detail + 2 校正 (色差 R/B) + 7 校准"
                        + " + 13 effects (暗角 3 + 颗粒 + 纹理/清晰度/去雾 3 + 去噪/去彩噪 2"
-                       + " + 锐化 4)")
+                       + " + 锐化 4) + 1 film simulation")
         XCTAssertEqual(snapshot.fieldCount, EditSnapshot.fullDocumentFieldCount)
     }
 

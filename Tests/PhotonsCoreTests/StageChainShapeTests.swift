@@ -22,14 +22,14 @@ enum StageChainShape {
     /// `RenderStage.order`, verbatim, in execution order.
     static let full: [RenderStage] = [
         .heal, .geometry, .sceneLinear, .sharpen, .maskAtlas, .localApply, .curve, .dehaze,
-        .vignette, .toneMap, .contrast, .color, .bw, .localColor, .hsl,
+        .vignette, .film, .toneMap, .contrast, .color, .bw, .localColor, .hsl,
         .pointColour, .grade, .detailFX, .grain, .display,
     ]
 
     /// Stages that exist only when a document value says so — `RenderStage.pipeline`'s switch.
     static let conditional: Set<RenderStage> = [
         .maskAtlas, .localApply, .heal, .contrast, .dehaze, .bw, .localColor,
-        .hsl, .pointColour, .grade, .detailFX, .sharpen, .grain,
+        .hsl, .pointColour, .grade, .detailFX, .sharpen, .grain, .film,
     ]
 
     /// The passes every document runs, in execution order. 116: `vignette` is before S2, not S3c.

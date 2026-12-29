@@ -56,6 +56,8 @@ final class ThumbFingerprintScope405Tests: XCTestCase {
             e.light.contrast = 20
         case .dehaze:
             e.effects.dehaze = 50
+        case .film:
+            e.film.stock = .portra400
         case .toneMap:
             e.light.highlights = -20
         case .color:
@@ -173,6 +175,19 @@ final class ThumbFingerprintScope405Tests: XCTestCase {
     }
 
     // MARK: - ⑦ the version segment names every stage the document runs
+
+    func testFilmExposureInvalidatesOldFilmThumbnailsOnly() {
+        let old = { (stage: RenderStage) in
+            stage == .film ? 1 : StageAlgorithmVersion.version(of: stage)
+        }
+        let film = EditModel(film: .init(stock: .portra400, exposure: 1))
+        for spec in [ThumbSpec.hd, .hdJPEG] {
+            XCTAssertNotEqual(ThumbRecipe.editFingerprint(film, spec: spec, versions: old),
+                              ThumbRecipe.editFingerprint(film, spec: spec))
+            XCTAssertEqual(ThumbRecipe.editFingerprint(cropped, spec: spec, versions: old),
+                           ThumbRecipe.editFingerprint(cropped, spec: spec))
+        }
+    }
 
     func testEveryStageAppearsInTheVersionSegmentWhenTheDocumentUsesIt() {
         for stage in RenderStage.order {

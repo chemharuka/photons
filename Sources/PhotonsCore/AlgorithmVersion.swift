@@ -394,6 +394,9 @@ public enum StageAlgorithmVersion {
     public static let vignette = 3
     /// Unchanged.
     public static let grain = 1
+    /// 2 — FL-07 replaces the per-pixel luminance lock with inverse EV after development.
+    /// 3 — FL-09 maps the rendered frame onto a virtual format and extends the MTF bank.
+    public static let film = 3
     /// Unchanged (the OETF/encode).
     public static let display = 1
 
@@ -408,6 +411,7 @@ public enum StageAlgorithmVersion {
         case .heal: return heal
         case .curve: return curve
         case .contrast: return contrast
+        case .film: return film
         case .toneMap: return toneMap
         case .color: return color
         case .bw: return bw

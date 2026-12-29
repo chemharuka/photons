@@ -13,8 +13,7 @@ import PhotonsCore
 ///   1. **类别**：`.linear` —— 面板里的第一个线性域参数，红 `#FF375F`（`SliderStyleTests` 量像素）。
 ///   2. **单位**：滑杆是整数 −10…+10，文档是 `n/1000` 的 Double。行显示整数，模型存小数，翻译只在
 ///      `LightGroup` 的两个映射函数里发生一次。
-///   3. **位置**：Light 之后、Color 之前 —— 它是线性域的色调修整，紧挨着 Light 的七根滑杆，
-///      但**不是**它们的第八根（`lightRows` 是七行，Lex 的复位语义因此不变）。
+///   3. **位置**：白平衡下方、胶片模拟上方，黑电平仍使用独立的卡片。
 @MainActor
 final class BlackLevelCardTests: XCTestCase {
 
@@ -27,10 +26,13 @@ final class BlackLevelCardTests: XCTestCase {
         }
         // 用户 2026-10-27：「黑电平移动到白平衡下方」。
         XCTAssertEqual(titles[wb + 1], "黑电平", "黑电平必须紧跟 白平衡，实际 \(titles)")
-        guard let black = titles.firstIndex(of: "黑电平"), let light = titles.firstIndex(of: "明暗") else {
-            return XCTFail("missing 黑电平/Light in \(titles)")
+        guard let black = titles.firstIndex(of: "黑电平"),
+              let film = titles.firstIndex(of: "胶片模拟"),
+              let light = titles.firstIndex(of: "明暗") else {
+            return XCTFail("missing 黑电平/胶片模拟/明暗 in \(titles)")
         }
-        XCTAssertEqual(black + 1, light, "黑电平在白平衡与 Light 之间，实际 \(titles)")
+        XCTAssertEqual(black + 1, film, "胶片模拟必须紧跟黑电平，实际 \(titles)")
+        XCTAssertEqual(film + 1, light, "明暗必须紧跟胶片模拟，实际 \(titles)")
         XCTAssertEqual(titles.filter { $0 == "黑电平" }.count, 1, "一张黑电平卡，不是两张")
         XCTAssertEqual(InspectorView.Section.blackLevel.title, "黑电平", "标题 = 卡名 = 撤销标签")
         XCTAssertTrue(InspectorView.scrollingSections.contains(.blackLevel), "它跟随滚动，不属于钉住区")

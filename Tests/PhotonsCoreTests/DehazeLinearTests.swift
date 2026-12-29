@@ -295,7 +295,8 @@ final class DehazeLinearTests: XCTestCase {
         let order = RenderStage.order
         XCTAssertEqual(order[try XCTUnwrap(order.firstIndex(of: .dehaze)) - 1], .curve)
         XCTAssertEqual(order[try XCTUnwrap(order.firstIndex(of: .dehaze)) + 1], .vignette)
-        XCTAssertEqual(order[try XCTUnwrap(order.firstIndex(of: .vignette)) + 1], .toneMap)
+        XCTAssertEqual(order[try XCTUnwrap(order.firstIndex(of: .vignette)) + 1], .film)
+        XCTAssertEqual(order[try XCTUnwrap(order.firstIndex(of: .film)) + 1], .toneMap)
         XCTAssertEqual(RenderStage.dehaze.rawValue, "s1.9-dehaze")
         print("NEUTRAL · stages \(links.pipeline.count) · sha \(a.sha256().prefix(16))…")
     }
