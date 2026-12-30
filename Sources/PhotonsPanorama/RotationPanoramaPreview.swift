@@ -50,7 +50,8 @@ public final class RotationPanoramaPreviewSession {
     private let sources: [RotationPanoramaSource]
     private let poses: [RotationPose]
     private let previewFrames: [RotationPanoramaEngine.WorkingFrame]
-    private let previewMaxLongSide: Int
+    private let previewMaxLongSide: Int?
+    private let previewFrameScale: Double
     private let engine = RotationPanoramaEngine()
     private var caches: [RotationPanoramaProjection: ProjectionCache] = [:]
     private let storedDefaultProjection: RotationPanoramaProjection
@@ -64,7 +65,7 @@ public final class RotationPanoramaPreviewSession {
     public var residualPixels: Double { storedResidualPixels }
 
     public init(urls: [URL], options: RotationPanoramaOptions = .init(),
-                previewLongSide: Int = 640, previewMaxLongSide: Int = 1024,
+                previewLongSide: Int = 1024, previewMaxLongSide: Int? = nil,
                 cancellation: PanoramaCancellation = .init(),
                 progress: PanoramaEngine.Progress = { _ in }) throws {
         try cancellation.check()
@@ -128,7 +129,9 @@ public final class RotationPanoramaPreviewSession {
         self.sources = resolvedSources
         self.poses = registration.poses
         self.previewFrames = frames
-        self.previewMaxLongSide = min(2048, max(256, previewMaxLongSide))
+        self.previewMaxLongSide = previewMaxLongSide.map { min(2048, max(256, $0)) }
+        let sourceLong = resolvedSources.map { max($0.width, $0.height) }.max() ?? 1
+        self.previewFrameScale = min(1.0, Double(clampedPreviewLongSide) / Double(max(1, sourceLong)))
         self.storedDefaultProjection = resolvedDefault
         self.storedResidualPixels = registration.medianResidualPixels
         self.decodeCount = decodes
@@ -158,7 +161,12 @@ public final class RotationPanoramaPreviewSession {
         let fullW = fullCanvas.width
         let fullH = fullCanvas.height
         let fFull = poses.reduce(0.0) { $0 + $1.focalPixels } / Double(poses.count)
-        let previewScale = min(1.0, Double(previewMaxLongSide) / Double(max(fullW, fullH)))
+        let previewScale: Double
+        if let previewMaxLongSide {
+            previewScale = min(1.0, Double(previewMaxLongSide) / Double(max(fullW, fullH)))
+        } else {
+            previewScale = previewFrameScale
+        }
         let previewCanvas = try RotationPanoramaGeometry.fitCanvas(
             sources: sources, poses: poses, projection: projection,
             outputScale: previewScale)
