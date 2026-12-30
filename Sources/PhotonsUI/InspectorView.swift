@@ -2745,8 +2745,9 @@ public struct InspectorView: View {
     ///    of slider travel, and the pixels could never keep up with the thumb anyway.
     ///
     /// 047 makes the two rows one table (`whiteBalanceRows`) and gives them the panel's three common
-    /// interactions: the number is typeable (`commitWhiteBalanceValue` — the same quantization and the
-    /// same as-shot fold as a drag release), double-clicking the name puts **that axis** back to as
+    /// interactions: the number is typeable (`commitTypedWhiteBalance` — keyboard entry keeps whole
+    /// Kelvin exactly, with the same as-shot fold as a drag release; drag release / presets /
+    /// eyedropper stay on the mired grid), double-clicking the name puts **that axis** back to as
     /// shot, and double-clicking the card's title puts both back (`PanelResets.group(.whiteBalance)`).
     private func whiteBalanceRow(_ row: WhiteBalanceRow) -> some View {
         let isTemperature = row.isTemperature
@@ -2779,7 +2780,7 @@ public struct InspectorView: View {
                                   accessibilityID: "inspector.whiteBalance.\(row.title)",
                                   onCommit: { typed in
                                       let revisionBefore = session.editRevision
-                                      commitWhiteBalanceValue(typed, isTemperature: isTemperature)
+                                      commitTypedWhiteBalance(typed, isTemperature: isTemperature)
                                       if whiteBalancePreviewing {
                                           loupe?.releaseWhiteBalancePreview(
                                               awaiting: session.editRevision != revisionBefore
@@ -3028,14 +3029,16 @@ public struct InspectorView: View {
     }
 
     /// The one place a white-balance *number* becomes a document change — shared by a drag's release
-    /// and by a typed value (047), so both quantize (1 mired / 1), both fold a value that lands on the
-    /// file's own back to `nil` (assigning the reported Kelvin is not a no-op: 派单 006 measured
-    /// 0.15–0.40 % of samples moving), and both write exactly one snapshot.
+    /// and by a typed value (047). Keyboard input keeps whole Kelvin exactly (`snapToMired: false` →
+    /// `typed()`); drag release / presets / eyedropper stay on the mired grid (`quantized()`). Both
+    /// fold a value that lands on the file's own back to `nil` (assigning the reported Kelvin is not
+    /// a no-op: 派单 006 measured 0.15–0.40 % of samples moving), and both write exactly one snapshot.
     /// Internal (not private) for 568's tests: this is the one place a drag release and a typed value
     /// both end, so driving it exercises the production path.
-    func commitWhiteBalanceValue(_ value: Double, isTemperature: Bool) {
-        var wb = WhiteBalance(temperature: isTemperature ? value : session.edit.light.temperature,
-                              tint: isTemperature ? session.edit.light.tint : value).quantized()
+    func commitWhiteBalanceValue(_ value: Double, isTemperature: Bool, snapToMired: Bool = true) {
+        let raw = WhiteBalance(temperature: isTemperature ? value : session.edit.light.temperature,
+                               tint: isTemperature ? session.edit.light.tint : value)
+        var wb = snapToMired ? raw.quantized() : raw.typed()
         let shot = asShotWhiteBalance
         if isTemperature, let v = wb.temperature, let s = shot.temperature,
            TemperatureScale.isWithinOneStep(v, s) {
@@ -3044,9 +3047,15 @@ public struct InspectorView: View {
         if !isTemperature, let v = wb.tint, let s = shot.tint, abs(v - s) <= WhiteBalance.tintStep / 2 {
             wb.tint = nil
         }
-        commands.commit(wb, label: isTemperature ? Loc.t("色温") : Loc.t("色调"))
+        commands.commit(wb, label: isTemperature ? Loc.t("色温") : Loc.t("色调"),
+                        snapToMired: snapToMired)
         presetMenu.markManualEdit()
         hint = nil
+    }
+
+    /// 819 — keyboard entry: keep whole Kelvin exactly instead of snapping to the mired grid.
+    func commitTypedWhiteBalance(_ value: Double, isTemperature: Bool) {
+        commitWhiteBalanceValue(value, isTemperature: isTemperature, snapToMired: false)
     }
 
     // MARK: 派单 047: the panel's resets
@@ -3571,8 +3580,9 @@ public struct WhiteBalanceCommands {
     /// contradict the click. The slider keeps the fold, because there the user's thumb — not a
     /// preset — produced the number.
     @discardableResult
-    public func commit(_ whiteBalance: WhiteBalance, label: String) -> WhiteBalance {
-        let wb = whiteBalance.quantized()
+    public func commit(_ whiteBalance: WhiteBalance, label: String,
+                       snapToMired: Bool = true) -> WhiteBalance {
+        let wb = snapToMired ? whiteBalance.quantized() : whiteBalance.typed()
         session.applyEdit { model in
             model.light.temperature = wb.temperature
             model.light.tint = wb.tint

@@ -70,6 +70,15 @@ public enum TemperatureScale {
         return min(max(k.rounded(), kelvinRange.lowerBound), kelvinRange.upperBound)
     }
 
+    /// 819 — clamp a **keyboard-typed** Kelvin value to the range and round it to whole Kelvin,
+    /// without snapping it onto the mired grid. Typed input keeps the exact whole-Kelvin value the
+    /// user asked for (4500 stays 4500); only slider-travel gestures (drag release, presets,
+    /// eyedropper) use `quantizedKelvin`.
+    public static func typedKelvin(_ kelvin: Double) -> Double {
+        guard kelvin.isFinite else { return kelvinRange.lowerBound }
+        return min(max(kelvin.rounded(), kelvinRange.lowerBound), kelvinRange.upperBound)
+    }
+
     /// Are two Kelvin values within one quantization step of each other? Used where the contract is
     /// "same bucket", not "same number": preset matching and the as-shot fold.
     public static func isWithinOneStep(_ a: Double, _ b: Double, step: Double = miredStep) -> Bool {

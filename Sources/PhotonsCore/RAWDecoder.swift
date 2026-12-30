@@ -70,6 +70,15 @@ public struct WhiteBalance: Sendable, Hashable, Codable {
                             tint: tint.map { step($0, Self.tintStep) }).clamped()
     }
 
+    /// 819 — the typed form: whole-Kelvin temperature kept exact (no mired grid), tint still on its
+    /// one-unit step, then clamped. Used only for keyboard entry; slider travel and presets keep
+    /// `quantized()`.
+    public func typed() -> WhiteBalance {
+        func step(_ v: Double, _ q: Double) -> Double { (v / q).rounded() * q }
+        return WhiteBalance(temperature: temperature.map { TemperatureScale.typedKelvin($0) },
+                            tint: tint.map { step($0, Self.tintStep) }).clamped()
+    }
+
     /// The component this value contributes to a decode cache key, a rung identity or a log line.
     /// `nil` for as shot — deliberately, so the as-shot digest stays exactly the pre-006 one and
     /// every linear buffer already on disk keeps hitting.
