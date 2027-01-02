@@ -29,11 +29,18 @@ final class ExportNamingHelpButton: NSButton {
         helpPopover.contentViewController = ExportNamingHelpContentController(text: Self.text)
         target = self
         action = #selector(toggleHelp(_:))
+        setContentHuggingPriority(.required, for: .horizontal)
+        setContentHuggingPriority(.required, for: .vertical)
+        setContentCompressionResistancePriority(.required, for: .horizontal)
+        setContentCompressionResistancePriority(.required, for: .vertical)
     }
 
     required init?(coder: NSCoder) { fatalError("no nibs in this app") }
 
     override var intrinsicContentSize: NSSize { NSSize(width: 16, height: 16) }
+
+    // NSButton 默认的 alignmentRectInsets 会把 16 pt alignment rect 撑成 21.5 pt frame；归零锁 16×16。
+    override var alignmentRectInsets: NSEdgeInsets { NSEdgeInsets(top: 0, left: 0, bottom: 0, right: 0) }
 
     @objc func toggleHelp(_ sender: Any?) {
         if helpPopover.isShown {
@@ -87,5 +94,10 @@ struct ExportNamingHelp: NSViewRepresentable {
 
     func updateNSView(_ nsView: ExportNamingHelpButton, context: Context) {
         nsView.toolTip = ExportNamingHelpButton.text
+    }
+
+    func sizeThatFits(_ proposal: ProposedViewSize, nsView: ExportNamingHelpButton,
+                      context: Context) -> CGSize? {
+        CGSize(width: 16, height: 16)
     }
 }
