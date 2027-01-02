@@ -1814,6 +1814,7 @@ public struct ExportSheetView: View {
                         .frame(maxWidth: .infinity)
                         .disabled(model.phase == .running)
                     ExportNamingHelp()
+                        .frame(width: 16, height: 16)
                 }
             },
             value: { EmptyView() },
