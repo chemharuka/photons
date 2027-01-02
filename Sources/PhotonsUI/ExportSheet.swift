@@ -1813,11 +1813,7 @@ public struct ExportSheetView: View {
                                            design: .monospaced)
                         .frame(maxWidth: .infinity)
                         .disabled(model.phase == .running)
-                    Image(systemName: "questionmark.circle")
-                        .font(.system(size: 12))
-                        .foregroundStyle(.secondary)
-                        .help(Loc.t("支持的命名占位符：\n{name}：原名\n{date}：拍摄日期（UTC，yyyyMMdd）\n{localdate}：拍摄日期（本地时间，yyyyMMdd）\n{time}：拍摄时间（本地时间，HHmmss）\n{seq}：序号（从 1 起，4 位）\n{rating}：星级（0–5）\n{camera}：相机型号"))
-                        .accessibilityIdentifier("export.naming.help")
+                    ExportNamingHelp()
                 }
             },
             value: { EmptyView() },
