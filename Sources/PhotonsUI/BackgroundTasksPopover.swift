@@ -55,6 +55,11 @@ public final class BackgroundTasksPopover: NSViewController, NSTableViewDataSour
     /// «取不到就保留现在的占位块（并 assert 级别地记一条计数，别静默）» — this is the counter.
     public private(set) var thumbnailMissCount = 0
 
+    /// 821 — how many times the panel actually called `reloadData()`. Progress-only updates reuse
+    /// the existing rows and do not increment it.
+    public private(set) var reloadDataCountForTesting = 0
+    private var lastReloadTaskIDs: [UUID] = []
+
     private let tableView = NSTableView()
     private let scrollView = NSScrollView()
     private let emptyLabel = NSTextField(labelWithString: Loc.t("没有后台任务"))
@@ -194,7 +199,22 @@ public final class BackgroundTasksPopover: NSViewController, NSTableViewDataSour
         emptyLabel.isHidden = !isEmpty
         scrollView.isHidden = isEmpty
         clearFinishedButton.isHidden = !hasFinishedTasks
-        tableView.reloadData()
+        let tasks = displayTasks
+        let ids = tasks.map(\.id)
+        if ids == lastReloadTaskIDs && tableView.numberOfRows == ids.count {
+            // 821 — same rows, only progress/text changed: refresh the visible cells in place so a
+            // progress tick never rebuilds the row (and never wipes/re-requests its thumbnail).
+            for row in 0..<ids.count {
+                if let cell = tableView.view(atColumn: 0, row: row, makeIfNecessary: false)
+                    as? BackgroundTaskRowView {
+                    configureCell(cell, tasks[row])
+                }
+            }
+        } else {
+            lastReloadTaskIDs = ids
+            reloadDataCountForTesting += 1
+            tableView.reloadData()
+        }
         view.needsLayout = true
     }
 
@@ -255,6 +275,16 @@ public final class BackgroundTasksPopover: NSViewController, NSTableViewDataSour
         rowView(at: row)?.isShowingPlaceholderForTesting
     }
 
+    /// 821 — how many times the row actually cleared a displayed thumbnail back to the placeholder,
+    /// and how many times it actually started a thumbnail request.
+    public func rowThumbnailClearCountForTesting(at row: Int) -> Int? {
+        rowView(at: row)?.thumbnailClearCount
+    }
+
+    public func rowThumbnailRequestCountForTesting(at row: Int) -> Int? {
+        rowView(at: row)?.thumbnailRequestCount
+    }
+
     /// 「口径修正（覆盖 504）」2026-11-23 — the panel reads `queueOrderedTasks`:
     /// 正在进行 → 排队中（先派的在前）→ 已完成（刚完成的在前）。The panel still never reorders
     /// `tasks` itself; the store owns the order.
@@ -276,14 +306,18 @@ public final class BackgroundTasksPopover: NSViewController, NSTableViewDataSour
         guard displayTasks.indices.contains(row) else { return nil }
         let cell = tableView.makeView(withIdentifier: Self.rowIdentifier, owner: self)
             as? BackgroundTaskRowView ?? BackgroundTaskRowView()
+        configureCell(cell, displayTasks[row])
+        return cell
+    }
+
+    /// 821 — single assembly point shared by `viewFor` and `reload()`'s in-place refresh.
+    private func configureCell(_ cell: BackgroundTaskRowView, _ task: BackgroundTask) {
         cell.identifier = Self.rowIdentifier
-        let task = displayTasks[row]
         cell.configure(with: task, onCancel: { [weak self] in
             self?.backgroundTaskStore.cancel(id: task.id)
         }, thumbnailLoader: { [weak self] task, completion in
             self?.loadThumbnail(for: task, completion: completion)
         })
-        return cell
     }
 
     // MARK: 488 · thumbnail
@@ -399,6 +433,9 @@ private final class BackgroundTaskRowView: NSTableCellView {
     private let cancelButton = NSButton(title: Loc.t("取消"), target: nil, action: nil)
     private var onCancel: (() -> Void)?
     private var thumbnailGeneration = 0
+    private var lastThumbIdentity: String?
+    private(set) var thumbnailClearCount = 0
+    private(set) var thumbnailRequestCount = 0
 
     private static let inset: CGFloat = 8
     private static let thumbnailSide: CGFloat = 28
@@ -493,12 +530,19 @@ private final class BackgroundTaskRowView: NSTableCellView {
         toolTip = task.currentAssetID
 
         // A recycled cell must not keep the previous task's square while the new request runs.
-        thumbnailGeneration += 1
-        let generation = thumbnailGeneration
-        showThumbnail(nil, key: nil)
-        thumbnailLoader(task) { [weak self] key, image in
-            guard let self, self.thumbnailGeneration == generation else { return }
-            self.showThumbnail(image, key: key)
+        // 821 — but a plain progress tick has the same task + photo identity: skip the whole
+        // thumbnail section so it neither clears the square nor cancels/re-requests the image.
+        let thumbIdentity = "\(task.id.uuidString)|\(task.currentThumbKey ?? "")|\(task.currentAssetID ?? "")"
+        if lastThumbIdentity != thumbIdentity {
+            lastThumbIdentity = thumbIdentity
+            thumbnailGeneration += 1
+            let generation = thumbnailGeneration
+            showThumbnail(nil, key: nil)
+            thumbnailRequestCount += 1
+            thumbnailLoader(task) { [weak self] key, image in
+                guard let self, self.thumbnailGeneration == generation else { return }
+                self.showThumbnail(image, key: key)
+            }
         }
 
         needsLayout = true
@@ -509,6 +553,7 @@ private final class BackgroundTaskRowView: NSTableCellView {
     }
 
     private func showThumbnail(_ image: CGImage?, key: String?) {
+        let hadDisplayed = thumbnailImageView.image != nil || displayedThumbnailKey != nil
         displayedThumbnailKey = image == nil ? nil : key
         if let image {
             // 549 — a non-square photo is cropped from its centre (side = min(w, h)), so the 28 pt
@@ -520,6 +565,7 @@ private final class BackgroundTaskRowView: NSTableCellView {
                                                size: NSSize(width: square.width,
                                                             height: square.height))
         } else {
+            if hadDisplayed { thumbnailClearCount += 1 }
             thumbnail.layer?.backgroundColor = Self.placeholderColor.cgColor
             thumbnailImageView.image = nil
         }
